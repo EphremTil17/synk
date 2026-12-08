@@ -1,0 +1,24 @@
+[package]
+name = "synk-ffi"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+synk-core = { path = "../synk-core" }
+jni = "0.21"
+serde.workspace = true
+serde_json = "1"
+toml.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+sha2.workspace = true
+hex.workspace = true
+base64 = "0.22"
+
+[target.'cfg(target_os = "android")'.dependencies]
+tracing-android = "0.2"

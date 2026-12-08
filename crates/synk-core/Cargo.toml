@@ -1,0 +1,22 @@
+[package]
+name = "synk-core"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+thiserror.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+serde.workspace = true
+toml.workspace = true
+tokio.workspace = true
+socket2.workspace = true
+chacha20poly1305.workspace = true
+rcgen.workspace = true
+rustls.workspace = true
+tokio-rustls.workspace = true
+sha2.workspace = true
+rand.workspace = true
+hex.workspace = true
+image.workspace = true

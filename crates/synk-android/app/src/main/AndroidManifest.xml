@@ -1,0 +1,124 @@
+<?xml version="1.0" encoding="utf-8"?>
+<manifest xmlns:android="http://schemas.android.com/apk/res/android">
+
+    <!-- LAN networking + Android 17 (API 37) explicit local-network permission -->
+    <uses-permission android:name="android.permission.INTERNET" />
+    <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
+    <uses-permission android:name="android.permission.ACCESS_WIFI_STATE" />
+    <uses-permission android:name="android.permission.CHANGE_WIFI_MULTICAST_STATE" />
+    <uses-permission android:name="android.permission.ACCESS_LOCAL_NETWORK" />
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_CONNECTED_DEVICE" />
+    <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
+    <uses-permission android:name="android.permission.WAKE_LOCK" />
+
+    <application
+        android:name=".SynkApp"
+        android:allowBackup="false"
+        android:icon="@mipmap/ic_launcher"
+        android:roundIcon="@mipmap/ic_launcher_round"
+        android:label="Synk"
+        android:supportsRtl="true"
+        android:theme="@style/Theme.Synk">
+
+        <!-- Interactive Dashboard, Trackpad & Settings (protected by BiometricPrompt smart gate) -->
+        <activity
+            android:name=".ui.MainActivity"
+            android:exported="true"
+            android:launchMode="singleTask"
+            android:windowSoftInputMode="adjustResize">
+            <intent-filter>
+                <action android:name="android.intent.action.MAIN" />
+                <category android:name="android.intent.category.LAUNCHER" />
+            </intent-filter>
+        </activity>
+
+        <!-- Channel 2: 1-tap "Copy to PC" in Android's native text-selection floating menu -->
+        <activity
+            android:name=".clipboard.ProcessTextActivity"
+            android:exported="true"
+            android:label="Copy to PC"
+            android:theme="@style/Theme.Synk.Transparent"
+            android:excludeFromRecents="true"
+            android:noHistory="true">
+            <intent-filter>
+                <action android:name="android.intent.action.PROCESS_TEXT" />
+                <category android:name="android.intent.category.DEFAULT" />
+                <data android:mimeType="text/plain" />
+            </intent-filter>
+        </activity>
+
+        <!-- Channel 3: Android Share Sheet for Images -> PC Clipboard & Files -> Downloads\Synk -->
+        <activity
+            android:name=".clipboard.ShareReceiverActivity"
+            android:exported="true"
+            android:label="Copy to PC Clipboard"
+            android:theme="@style/Theme.Synk.Transparent"
+            android:excludeFromRecents="true"
+            android:noHistory="true">
+            <intent-filter>
+                <action android:name="android.intent.action.SEND" />
+                <category android:name="android.intent.category.DEFAULT" />
+                <data android:mimeType="image/*" />
+            </intent-filter>
+            <intent-filter>
+                <action android:name="android.intent.action.SEND" />
+                <category android:name="android.intent.category.DEFAULT" />
+                <data android:mimeType="text/plain" />
+            </intent-filter>
+            <intent-filter>
+                <action android:name="android.intent.action.SEND" />
+                <category android:name="android.intent.category.DEFAULT" />
+                <data android:mimeType="*/*" />
+            </intent-filter>
+        </activity>
+
+        <!-- Channel 4: Transparent 50ms foreground focus grabber for Quick Settings Tile / Notification -->
+        <activity
+            android:name=".clipboard.ClipboardGrabActivity"
+            android:exported="false"
+            android:theme="@style/Theme.Synk.Transparent"
+            android:excludeFromRecents="true"
+            android:noHistory="true" />
+
+        <!-- Persistent LAN link + Wi-Fi low-latency lock + incoming Windows clipboard handler -->
+        <service
+            android:name=".service.SynkForegroundService"
+            android:exported="false"
+            android:foregroundServiceType="connectedDevice" />
+
+        <!-- Channel 1: Opt-in 0-tap SMS/Email OTP extractor -->
+        <service
+            android:name=".clipboard.OtpNotificationListener"
+            android:exported="true"
+            android:label="Synk OTP Auto-Sync"
+            android:permission="android.permission.BIND_NOTIFICATION_LISTENER_SERVICE">
+            <intent-filter>
+                <action android:name="android.service.notification.NotificationListenerService" />
+            </intent-filter>
+        </service>
+
+        <!-- Quick Settings Tile for 1-tap clipboard push -->
+        <service
+            android:name=".clipboard.QuickClipboardTileService"
+            android:exported="true"
+            android:icon="@drawable/ic_synk_mark"
+            android:label="Send to PC"
+            android:permission="android.permission.BIND_QUICK_SETTINGS_TILE">
+            <intent-filter>
+                <action android:name="android.service.quicksettings.action.QS_TILE" />
+            </intent-filter>
+        </service>
+
+        <!-- FileProvider so incoming Windows PNG images can be inserted into Android's clipboard -->
+        <provider
+            android:name="androidx.core.content.FileProvider"
+            android:authorities="aa.synk.fileprovider"
+            android:exported="false"
+            android:grantUriPermissions="true">
+            <meta-data
+                android:name="android.support.FILE_PROVIDER_PATHS"
+                android:resource="@xml/file_paths" />
+        </provider>
+    </application>
+</manifest>

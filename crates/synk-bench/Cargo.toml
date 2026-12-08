@@ -1,0 +1,16 @@
+[package]
+name = "synk-bench"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+synk-core = { path = "../synk-core" }
+tokio.workspace = true
+tracing.workspace = true
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.59", features = [
+    "Win32_UI_Input_KeyboardAndMouse",
+    "Win32_System_Performance",
+] }

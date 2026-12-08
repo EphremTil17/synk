@@ -1,0 +1,28 @@
+<?xml version="1.0" encoding="utf-8"?>
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+    <!-- Subtle diagonal flow connector forming the kinetic S -->
+    <path
+        android:pathData="M68,42 L40,66"
+        android:strokeColor="#FFFFFF"
+        android:strokeAlpha="0.38"
+        android:strokeWidth="6.5"
+        android:strokeLineCap="round" />
+    <!-- Top right-pointing kinetic ribbon -->
+    <path
+        android:pathData="M32,42 L68,42 L57,31"
+        android:strokeColor="#FFFFFF"
+        android:strokeWidth="8"
+        android:strokeLineCap="round"
+        android:strokeLineJoin="round" />
+    <!-- Bottom left-pointing kinetic ribbon -->
+    <path
+        android:pathData="M76,66 L40,66 L51,77"
+        android:strokeColor="#FFFFFF"
+        android:strokeWidth="8"
+        android:strokeLineCap="round"
+        android:strokeLineJoin="round" />
+</vector>

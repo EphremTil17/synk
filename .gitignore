@@ -1,0 +1,30 @@
+# Rust build outputs
+/target
+**/*.rs.bk
+crates/synk-windows/gen/
+
+# Project-local isolated tools & caches (zero global pollution)
+/.toolchain/
+
+# Local secrets & runtime state
+*.key
+*.pem
+*.crt
+*.toml.local
+/logs/
+
+# Android / Gradle
+crates/synk-android/.gradle/
+crates/synk-android/local.properties
+crates/synk-android/**/build/
+crates/synk-android/app/src/main/jniLibs/
+
+# Node / Web UI (when added)
+node_modules/
+dist/
+
+# OS & editor
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
