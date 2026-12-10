@@ -1,53 +1,52 @@
-use crate::runner::SweepMetrics;
+//! The sweep table.
 
-/// Render a clean ASCII table and recommend the safest high-rate polling target.
-pub fn print_report(results: &[SweepMetrics], send_input_enabled: bool) {
+use crate::sweep::Step;
+
+pub(crate) fn print_sweep(steps: &[Step], inject: bool) {
     println!();
-    println!("Synk Input Pipeline Benchmark (ChaCha20-Poly1305 UDP + Binary Codec)");
+    println!("host-side processing cost on loopback: UDP + AEAD + replay + HostInputProcessor + SendInput");
     println!(
-        "Win32 SendInput kernel path: {}",
-        if send_input_enabled { "ENABLED (0-delta)" } else { "SKIPPED" }
+        "SendInput: {}. Latency = send instant -> end of the inject call for that packet's burst.",
+        if inject {
+            "real (alternating +8/-8 motion units, +-2 px per packet; pointer acceleration may leave the cursor a few px from where it started)"
+        } else {
+            "skipped (counting sink)"
+        }
     );
-    println!("------------------------------------------------------------------------------------------------------");
+    println!("{}", "-".repeat(121));
     println!(
-        "{:>8} | {:>9} | {:>11} | {:>7} | {:>8} | {:>8} | {:>8} | {:>8} | {:>8}",
-        "Target", "Achieved", "Recv/Sent", "Drop %", "p50 (us)", "p95 (us)", "p99 (us)", "Max (us)", "SendIn"
+        "{:>7} | {:>6} | {:>6} | {:>5} | {:>5} | {:>9} | {:>9} | {:>9} | {:>9} | {:>11} | {:>6} | note",
+        "rate", "sent", "recv", "lost", "reord", "p50 us", "p99 us", "p99.9 us", "max us", "pace p99 us", "fails"
     );
-    println!("------------------------------------------------------------------------------------------------------");
-
-    for r in results {
-        println!(
-            "{:>5} Hz | {:>6.1} Hz | {:>5}/{:<5} | {:>6.2}% | {:>8} | {:>8} | {:>8} | {:>8} | {:>8}",
-            r.target_hz,
-            r.achieved_hz,
-            r.received_count,
-            r.sent_count,
-            r.drop_pct,
-            r.p50_us,
-            r.p95_us,
-            r.p99_us,
-            r.max_us,
-            r.os_inject_ok
+    println!("{}", "-".repeat(121));
+    for s in steps {
+        let row = format!(
+            "{:>4} Hz | {:>6} | {:>6} | {:>5} | {:>5} | {:>9} | {:>9} | {:>9} | {:>9} | {:>11} | {:>6} | {}",
+            s.hz,
+            s.sent,
+            s.received,
+            s.lost,
+            s.reordered,
+            us(s.p50_ns),
+            us(s.p99_ns),
+            s.p999_ns.map_or_else(|| "-".to_string(), us),
+            us(s.max_ns),
+            us(s.pacing_p99_ns),
+            s.inject_failures,
+            if s.pacing_limited { "pacing-limited" } else { "" },
         );
+        println!("{}", row.trim_end());
     }
-    println!("------------------------------------------------------------------------------------------------------");
-
-    let recommended = pick_recommended_rate(results);
-    println!(
-        "Recommended Windows host ceiling: {} Hz (comfortable LAN/phone default: {} Hz)",
-        recommended,
-        recommended.min(240)
-    );
+    println!("{}", "-".repeat(121));
+    println!("Loopback numbers say nothing about Wi-Fi latency. Real phone-to-cursor latency needs a camera or photodiode.");
     println!();
 }
 
-/// Select the highest rate with 0% drop and p99 latency under 2,000 us (2 ms).
-pub fn pick_recommended_rate(results: &[SweepMetrics]) -> u16 {
-    let mut best = 120u16;
-    for r in results {
-        if r.drop_pct == 0.0 && r.p99_us < 2_000 {
-            best = r.target_hz;
-        }
-    }
-    best
+/// Nanoseconds as microseconds with one decimal.
+#[expect(
+    clippy::cast_precision_loss,
+    reason = "nanosecond counts stay far below 2^52 (about 52 days)"
+)]
+pub(crate) fn us(ns: u64) -> String {
+    format!("{:.1}", ns as f64 / 1000.0)
 }
