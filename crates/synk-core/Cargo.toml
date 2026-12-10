@@ -3,6 +3,10 @@ name = "synk-core"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+rust-version.workspace = true
+
+[lints]
+workspace = true
 
 [dependencies]
 thiserror.workspace = true
@@ -12,11 +16,20 @@ serde.workspace = true
 toml.workspace = true
 tokio.workspace = true
 socket2.workspace = true
-chacha20poly1305.workspace = true
+ring.workspace = true
 rcgen.workspace = true
 rustls.workspace = true
 tokio-rustls.workspace = true
-sha2.workspace = true
-rand.workspace = true
 hex.workspace = true
-image.workspace = true
+image = { workspace = true, optional = true }
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { workspace = true, features = ["Win32_Networking_WinSock", "Win32_UI_Input_KeyboardAndMouse"] }
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
+[features]
+default = ["image-sanitize"]
+# Full decode + re-encode image sanitization. The Android FFI build disables it and only checks magic bytes.
+image-sanitize = ["dep:image"]

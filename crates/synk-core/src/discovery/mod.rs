@@ -2,4 +2,4 @@
 
 pub mod beacon;
 
-pub use beacon::{DiscoveryBeacon, DiscoverySocket, PeerAnnouncement};
+pub use beacon::{DiscoveryBeacon, DiscoverySocket, PeerAnnouncement, DEFAULT_DISCOVERY_PORT};

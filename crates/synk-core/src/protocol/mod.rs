@@ -1,17 +1,20 @@
 //! Compact versioned binary wire protocol for Synk.
 //!
-//! - `input_packet`: fixed-size zero-allocation UDP packets for mouse deltas & scroll
-//! - `control`: length-prefixed TCP frames for pairing, clicks, keys, clipboard, and files
+//! - `input_packet`: fixed-size zero-allocation UDP packet carrying pointer motion, wheel and button state
+//! - `control`: length-prefixed TCP frames for pairing, keys, clipboard, transfers and keepalive
 
 pub mod control;
 pub mod input_packet;
 
 pub const PROTOCOL_MAGIC: [u8; 2] = [0x53, 0x59]; // "SY"
-pub const PROTOCOL_VERSION: u8 = 1;
+pub const PROTOCOL_VERSION: u8 = 2;
+
+/// Largest data slice of one `TransferChunk`: the whole frame (header, ids, length, data) fits one
+/// 16 KiB TLS record.
+pub const TRANSFER_CHUNK_BYTES: usize = 16 * 1024 - 64;
 
 pub use control::{
-    decode_frame, encode_frame, read_frame, write_frame, ClipboardImageFrame, ClipboardTextFrame,
-    ControlFrame, FileChunkFrame, FileCompleteFrame, FileOfferFrame, KeyEventFrame,
-    MouseButtonAction, MouseButtonFrame, MAX_CONTROL_FRAME_BYTES,
+    decode_frame, encode_chunk_into, encode_frame, encode_into, ClipboardTextFrame, ControlFrame,
+    KeyEventFrame, TransferKind, MAX_RESULT_REASON_BYTES,
 };
-pub use input_packet::{InputDatagram, INPUT_DATAGRAM_PLAIN_LEN, INPUT_DATAGRAM_WIRE_LEN};
+pub use input_packet::{InputState, INPUT_STATE_PLAIN_LEN, INPUT_STATE_WIRE_LEN};

@@ -8,14 +8,20 @@
 //! - `sanitize`: magic-byte image inspection and NTFS-safe path guards
 //! - `discovery`: LAN UDP device discovery beacons
 //! - `transport`: hybrid TCP (reliable control/clipboard/files) + UDP (low-latency mouse)
+//! - `host_input`: (Windows only) the `SendInput` injector and the input state machine shared by the daemon and the benchmark
+//! - `session`: handshake and pairing, the cancel-safe session runner, and streaming transfers
 
 pub mod config;
 pub mod crypto;
 pub mod discovery;
 pub mod error;
+pub mod fsutil;
+#[cfg(windows)]
+pub mod host_input;
 pub mod logging;
 pub mod protocol;
 pub mod sanitize;
+pub mod session;
 pub mod transport;
 
 pub use error::{SynkError, SynkResult};

@@ -3,35 +3,33 @@
 //! Features:
 //! - Live runtime log-level switching (`set_runtime_level`) via `tracing_subscriber::reload`
 //! - Bounded rotating log file (`synk.log` -> `synk.log.prev` at 2 MiB, zero disk bloat)
-//! - Redacted diagnostic bug-report builder (never includes keys or clipboard text)
+//! - Console output only in debug builds or when stdout is a terminal
+//! - Diagnostic bug-report builder that masks IP addresses and long hex strings (fingerprints)
 
 pub mod file_sink;
 pub mod report;
 
+use std::io::IsTerminal;
 use std::path::PathBuf;
 use std::sync::OnceLock;
 
+use tracing_subscriber::filter::Targets;
 use tracing_subscriber::layer::SubscriberExt;
 use tracing_subscriber::reload;
 use tracing_subscriber::util::SubscriberInitExt;
-use tracing_subscriber::EnvFilter;
 
 use crate::config::LogConfig;
 use file_sink::RotatingFileWriter;
 
-type ReloadHandle = reload::Handle<EnvFilter, tracing_subscriber::Registry>;
+type ReloadHandle = reload::Handle<Targets, tracing_subscriber::Registry>;
 
 static RELOAD_HANDLE: OnceLock<ReloadHandle> = OnceLock::new();
 static LOG_FILE_PATH: OnceLock<PathBuf> = OnceLock::new();
 
-/// Initialize the global Synk logger (terminal + optional bounded file sink).
+/// Initialize the global Synk logger (terminal when one exists, plus an optional bounded rotating
+/// file log at `log_path`).
 ///
 /// Safe to call more than once (subsequent calls become no-ops).
-pub fn init_logging(config: &LogConfig) {
-    init_logging_with_file(config, None);
-}
-
-/// Initialize the global Synk logger with a persistent rotating file log at `log_path`.
 pub fn init_logging_with_file(config: &LogConfig, log_path: Option<PathBuf>) {
     if RELOAD_HANDLE.get().is_some() {
         return;
@@ -40,16 +38,19 @@ pub fn init_logging_with_file(config: &LogConfig, log_path: Option<PathBuf>) {
     let filter = build_env_filter(&config.level);
     let (filter_layer, handle) = reload::Layer::new(filter);
 
-    let console_layer = tracing_subscriber::fmt::layer()
-        .with_ansi(config.color)
-        .with_target(config.show_targets)
-        .with_file(config.show_targets)
-        .with_line_number(config.show_targets)
-        .compact();
+    let stdout_is_terminal = std::io::stdout().is_terminal();
+    let console_layer = (cfg!(debug_assertions) || stdout_is_terminal).then(|| {
+        tracing_subscriber::fmt::layer()
+            .with_ansi(config.color && stdout_is_terminal)
+            .with_target(config.show_targets)
+            .with_file(config.show_targets)
+            .with_line_number(config.show_targets)
+            .compact()
+    });
 
-    let file_layer = log_path.as_ref().map(|path| {
+    let file_layer = log_path.map(|path| {
         let _ = LOG_FILE_PATH.set(path.clone());
-        let writer = RotatingFileWriter::new(path.clone());
+        let writer = RotatingFileWriter::new(path);
         tracing_subscriber::fmt::layer()
             .with_ansi(false)
             .with_target(true)
@@ -79,7 +80,7 @@ pub fn register_external_logger(handle: ReloadHandle, log_path: PathBuf) {
 /// Dynamically change log verbosity at runtime without restarting the application.
 pub fn set_runtime_level(level: &str) -> bool {
     let directive = make_directive(level);
-    let Ok(new_filter) = EnvFilter::try_new(&directive) else {
+    let Ok(new_filter) = directive.parse::<Targets>() else {
         return false;
     };
     if let Some(handle) = RELOAD_HANDLE.get() {
@@ -93,19 +94,24 @@ pub fn current_log_file() -> Option<PathBuf> {
     LOG_FILE_PATH.get().cloned()
 }
 
-/// Build an `EnvFilter` prioritizing `RUST_LOG`, falling back to `config_level`
-/// while suppressing noisy third-party JNI/TLS trace spam unless explicitly requested.
-pub fn build_env_filter(config_level: &str) -> EnvFilter {
+/// Build the level filter: `RUST_LOG` when it holds valid `target=level` directives, else
+/// `config_level`.
+///
+/// Noisy third-party JNI/TLS trace spam is suppressed unless explicitly requested. The result is a
+/// `Targets` filter, not an `EnvFilter`.
+pub fn build_env_filter(config_level: &str) -> Targets {
     if let Ok(env_value) = std::env::var("RUST_LOG") {
-        if !env_value.trim().is_empty() {
-            if let Ok(parsed) = EnvFilter::try_new(env_value) {
+        let env_value = env_value.trim();
+        if !env_value.is_empty() {
+            if let Ok(parsed) = env_value.parse() {
                 return parsed;
             }
         }
     }
 
-    let directive = make_directive(config_level);
-    EnvFilter::try_new(directive).unwrap_or_else(|_| EnvFilter::new("info"))
+    make_directive(config_level)
+        .parse()
+        .unwrap_or_else(|_| Targets::new().with_default(tracing::Level::INFO))
 }
 
 fn make_directive(level: &str) -> String {
@@ -130,9 +136,15 @@ mod tests {
             color: true,
             show_targets: true,
         };
-        init_logging(&cfg);
-        init_logging(&cfg);
-        let _ = set_runtime_level("debug");
-        let _ = set_runtime_level("info");
+        init_logging_with_file(&cfg, None);
+        init_logging_with_file(&cfg, None);
+        assert!(set_runtime_level("info"));
+        assert!(!tracing::enabled!(tracing::Level::DEBUG));
+        assert!(tracing::enabled!(tracing::Level::INFO));
+        assert!(set_runtime_level("debug"));
+        assert!(tracing::enabled!(tracing::Level::DEBUG));
+        assert!(set_runtime_level("error"));
+        assert!(!tracing::enabled!(tracing::Level::INFO));
+        assert!(set_runtime_level("info"));
     }
 }
