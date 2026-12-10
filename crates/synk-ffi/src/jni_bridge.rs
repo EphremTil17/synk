@@ -1,30 +1,240 @@
-//! Thin JNI exports bridging Kotlin (`aa.synk.nativebridge.SynkNative`) to `MobileEngine`.
+//! The JNI surface of `aa.synk.nativebridge.SynkNative`.
+//!
+//! Each `Java_*` export is a thin wrapper: it converts arguments, runs a plain Rust function from
+//! `calls` under `guarded` (a panic must never unwind into the JVM), and converts the result.
+//! The plain functions are what the tests exercise.
 
-use std::path::{Path, PathBuf};
-use std::sync::{Arc, OnceLock};
+use std::panic::{catch_unwind, AssertUnwindSafe};
 
-use jni::objects::{JByteArray, JClass, JString};
-use jni::sys::{jboolean, jint, jshort, jstring, JNI_FALSE, JNI_TRUE};
+use jni::objects::{JClass, JString};
+use jni::sys::{jboolean, jint, jlong, jshort, jstring, JNI_FALSE, JNI_TRUE};
 use jni::JNIEnv;
-use synk_core::logging::file_sink::RotatingFileWriter;
-use synk_core::logging::report::write_bug_report;
-use tracing::{error, info};
+use tracing::error;
 
-use crate::engine::MobileEngine;
+/// Run `f`, returning `fallback` if it panics.
+fn guarded<R>(entry: &str, fallback: R, f: impl FnOnce() -> R) -> R {
+    catch_unwind(AssertUnwindSafe(f)).unwrap_or_else(|_| {
+        error!(entry, "panic caught at the JNI boundary");
+        fallback
+    })
+}
 
-static ENGINE: OnceLock<Arc<MobileEngine>> = OnceLock::new();
-static DATA_DIR: OnceLock<PathBuf> = OnceLock::new();
+/// Like `guarded`, for the entries that return a Java string: a panic yields `fallback`, never null,
+/// because Kotlin declares those results non-null.
+fn guarded_text(entry: &str, fallback: &str, f: impl FnOnce() -> String) -> String {
+    guarded(entry, fallback.to_owned(), f)
+}
 
-fn init_android_logging(data_dir: &Path) {
-    let log_path = data_dir.join("logs").join("synk.log");
+const fn jbool(value: bool) -> jboolean {
+    if value {
+        JNI_TRUE
+    } else {
+        JNI_FALSE
+    }
+}
+
+fn read_string(env: &mut JNIEnv<'_>, s: &JString<'_>) -> Option<String> {
+    env.get_string(s).ok().map(Into::into)
+}
+
+/// Null only when the string cannot be created, in which case a Java exception is pending.
+fn new_jstring(env: &JNIEnv<'_>, text: &str) -> jstring {
+    env.new_string(text)
+        .map_or(std::ptr::null_mut(), JString::into_raw)
+}
+
+/// Plain-Rust implementation of every JNI call, over the process-wide engine.
+pub mod calls {
+    use std::fs::File;
+    use std::path::{Path, PathBuf};
+    use std::sync::{Arc, OnceLock, RwLock};
+
+    use synk_core::logging::report::write_bug_report;
+    use tracing::{error, info};
+
+    use crate::engine::Engine;
+    use crate::{read, write};
+
+    static ENGINE: RwLock<Option<Arc<Engine>>> = RwLock::new(None);
+    static DATA_DIR: OnceLock<PathBuf> = OnceLock::new();
+
+    fn engine() -> Option<Arc<Engine>> {
+        read(&ENGINE).clone()
+    }
+
+    /// Start the engine; true when it is running afterwards, including when it already was.
+    #[expect(
+        clippy::significant_drop_tightening,
+        reason = "the write lock stays held across the start, so two callers cannot both start an engine"
+    )]
+    pub fn init_engine(data_dir: &str, cache_dir: &str, device_name: &str) -> bool {
+        let mut slot = write(&ENGINE);
+        if slot.is_some() {
+            return true;
+        }
+        let data_dir = Path::new(data_dir);
+        let _ = DATA_DIR.set(data_dir.to_owned());
+        init_logging(data_dir);
+        match Engine::start(data_dir, Path::new(cache_dir), device_name) {
+            Ok(engine) => {
+                *slot = Some(Arc::new(engine));
+                true
+            }
+            Err(err) => {
+                error!(error = %err, "failed to start the engine");
+                false
+            }
+        }
+    }
+
+    /// Stop the engine and wake `wait_next_event_json`, which then returns `""` for good.
+    pub fn shutdown_engine() {
+        let engine = write(&ENGINE).take();
+        if let Some(engine) = engine {
+            engine.shutdown();
+        }
+    }
+
+    pub fn set_debug_logging(enabled: bool) -> bool {
+        let level = if enabled { "debug" } else { "info" };
+        let ok = synk_core::logging::set_runtime_level(level);
+        info!(level, ok, "updated the runtime log verbosity");
+        ok
+    }
+
+    /// Path of a fresh bug report, or `""` when none could be written.
+    pub fn export_bug_report() -> String {
+        let Some(dir) = DATA_DIR.get() else {
+            return String::new();
+        };
+        let (device_name, status) = match engine() {
+            Some(engine) => {
+                let snapshot = engine.snapshot();
+                let status = format!(
+                    "connected={}, trusted_hosts={}, discovered_hosts={}",
+                    snapshot.connected_host.is_some(),
+                    snapshot.trusted_hosts.len(),
+                    snapshot.discovered_hosts.len()
+                );
+                (snapshot.device_name, status)
+            }
+            None => ("Android".to_owned(), "engine_not_running".to_owned()),
+        };
+        let log_file = synk_core::logging::current_log_file();
+        let report = dir.join("logs").join("synk-bug-report.txt");
+        match write_bug_report(
+            "Android",
+            &device_name,
+            &status,
+            log_file.as_deref(),
+            &report,
+        ) {
+            Ok(path) => path.display().to_string(),
+            Err(err) => {
+                error!(error = %err, "failed to write the bug report");
+                String::new()
+            }
+        }
+    }
+
+    pub fn snapshot_json() -> String {
+        engine()
+            .and_then(|engine| serde_json::to_string(&engine.snapshot()).ok())
+            .unwrap_or_else(|| "{}".to_owned())
+    }
+
+    /// Block for the next event as JSON. `""` (immediately, every time) when the engine is not
+    /// running or was shut down; the caller's loop ends on it.
+    pub fn wait_next_event_json() -> String {
+        engine()
+            .and_then(|engine| engine.wait_next_event())
+            .map_or_default(|event| {
+                serde_json::to_string(&event).unwrap_or_else(|_| "{}".to_owned())
+            })
+    }
+
+    pub fn connect_host(ip: &str, port: u16, pairing_mode: bool) {
+        if let Some(engine) = engine() {
+            engine.connect(ip, port, pairing_mode);
+        }
+    }
+
+    pub fn respond_pairing(approve: bool) {
+        if let Some(engine) = engine() {
+            engine.respond_pairing(approve);
+        }
+    }
+
+    pub fn disconnect_host() {
+        if let Some(engine) = engine() {
+            engine.disconnect();
+        }
+    }
+
+    pub fn forget_host(device_id: &str) {
+        if let Some(engine) = engine() {
+            if let Err(err) = engine.forget_host(device_id) {
+                error!(error = %err, "failed to forget the host");
+            }
+        }
+    }
+
+    pub fn set_clipboard_receive(enabled: bool) {
+        if let Some(engine) = engine() {
+            engine.set_clipboard_receive(enabled);
+        }
+    }
+
+    #[expect(
+        clippy::cast_sign_loss,
+        reason = "JNI passes the unsigned MotionEvent time in a signed `long`; a negative value is never sent"
+    )]
+    pub fn send_pointer(dx8: i16, dy8: i16, wheel_x: i16, wheel_y: i16, event_nanos: i64) -> bool {
+        engine().is_some_and(|engine| {
+            engine.send_pointer(dx8, dy8, wheel_x, wheel_y, event_nanos as u64)
+        })
+    }
+
+    #[expect(
+        clippy::cast_sign_loss,
+        reason = "the mask is a bit set that JNI passes in a signed `int`; `set_buttons` keeps only its low three bits"
+    )]
+    pub fn set_buttons(mask: i32) -> bool {
+        engine().is_some_and(|engine| engine.set_buttons(mask as u32))
+    }
+
+    pub fn send_key_text(text: &str) -> bool {
+        engine().is_some_and(|engine| engine.send_key_text(text))
+    }
+
+    pub fn send_virtual_key(vk: i32, is_down: bool) -> bool {
+        u16::try_from(vk)
+            .is_ok_and(|vk| engine().is_some_and(|engine| engine.send_virtual_key(vk, is_down)))
+    }
+
+    #[must_use]
+    pub fn send_clipboard_text(text: String, sensitive: bool) -> bool {
+        engine().is_some_and(|engine| engine.send_clipboard_text(text, sensitive))
+    }
+
+    pub fn send_image(file: File, size_hint: i64) -> bool {
+        engine().is_some_and(|engine| engine.send_image(file, size_hint))
+    }
+
+    pub fn send_file(name: &str, file: File, size_hint: i64) -> bool {
+        engine().is_some_and(|engine| engine.send_file(name, file, size_hint))
+    }
+
     #[cfg(target_os = "android")]
-    {
+    fn init_logging(data_dir: &Path) {
+        use synk_core::logging::file_sink::RotatingFileWriter;
         use tracing_subscriber::layer::SubscriberExt;
         use tracing_subscriber::reload;
         use tracing_subscriber::util::SubscriberInitExt;
 
-        let filter = synk_core::logging::build_env_filter("info");
-        let (filter_layer, handle) = reload::Layer::new(filter);
+        let log_path = data_dir.join("logs").join("synk.log");
+        let (filter_layer, handle) =
+            reload::Layer::new(synk_core::logging::build_env_filter("info"));
         let file_layer = tracing_subscriber::fmt::layer()
             .with_ansi(false)
             .with_target(true)
@@ -32,7 +242,6 @@ fn init_android_logging(data_dir: &Path) {
             .with_line_number(true)
             .with_writer(RotatingFileWriter::new(log_path.clone()));
         let android_layer = tracing_android::layer("SynkRust").ok();
-
         if tracing_subscriber::registry()
             .with(filter_layer)
             .with(file_layer)
@@ -43,28 +252,31 @@ fn init_android_logging(data_dir: &Path) {
             synk_core::logging::register_external_logger(handle, log_path);
         }
     }
+
     #[cfg(not(target_os = "android"))]
-    {
-        let _ = RotatingFileWriter::new(log_path.clone());
+    fn init_logging(data_dir: &Path) {
         synk_core::logging::init_logging_with_file(
             &synk_core::config::LogConfig {
-                level: "info".to_string(),
+                level: "info".to_owned(),
                 color: true,
                 show_targets: false,
             },
-            Some(log_path),
+            Some(data_dir.join("logs").join("synk.log")),
         );
     }
 }
 
-fn get_string(env: &mut JNIEnv<'_>, s: JString<'_>) -> Option<String> {
-    env.get_string(&s).ok().map(|js| js.into())
+/// Take ownership of a descriptor Kotlin detached from its `ParcelFileDescriptor`.
+#[cfg(unix)]
+fn file_from_fd(fd: jint) -> Option<std::fs::File> {
+    use std::os::fd::FromRawFd;
+    // SAFETY: Kotlin hands over a detached, open descriptor that nothing else will close.
+    (fd >= 0).then(|| unsafe { std::fs::File::from_raw_fd(fd) })
 }
 
-fn to_jstring(env: &mut JNIEnv<'_>, text: &str) -> jstring {
-    env.new_string(text)
-        .map(|s| s.into_raw())
-        .unwrap_or(std::ptr::null_mut())
+#[cfg(not(unix))]
+const fn file_from_fd(_fd: jint) -> Option<std::fs::File> {
+    None
 }
 
 #[no_mangle]
@@ -72,31 +284,27 @@ pub extern "system" fn Java_aa_synk_nativebridge_SynkNative_initEngine(
     mut env: JNIEnv<'_>,
     _class: JClass<'_>,
     data_dir: JString<'_>,
+    cache_dir: JString<'_>,
     device_name: JString<'_>,
 ) -> jboolean {
-    if ENGINE.get().is_some() {
-        return JNI_TRUE;
-    }
+    guarded("initEngine", JNI_FALSE, || {
+        let (Some(data_dir), Some(cache_dir)) = (
+            read_string(&mut env, &data_dir),
+            read_string(&mut env, &cache_dir),
+        ) else {
+            return JNI_FALSE;
+        };
+        let name = read_string(&mut env, &device_name).unwrap_or_else(|| "Android".to_owned());
+        jbool(calls::init_engine(&data_dir, &cache_dir, &name))
+    })
+}
 
-    let Some(dir) = get_string(&mut env, data_dir) else {
-        return JNI_FALSE;
-    };
-    let dir_path = PathBuf::from(&dir);
-    let _ = DATA_DIR.set(dir_path.clone());
-    init_android_logging(&dir_path);
-
-    let name = get_string(&mut env, device_name).unwrap_or_else(|| "Android-Device".to_string());
-
-    match MobileEngine::start(dir_path, name) {
-        Ok(engine) => {
-            let _ = ENGINE.set(engine);
-            JNI_TRUE
-        }
-        Err(err) => {
-            error!(error = %err, "failed to initialize MobileEngine");
-            JNI_FALSE
-        }
-    }
+#[no_mangle]
+pub extern "system" fn Java_aa_synk_nativebridge_SynkNative_shutdownEngine(
+    _env: JNIEnv<'_>,
+    _class: JClass<'_>,
+) {
+    guarded("shutdownEngine", (), calls::shutdown_engine);
 }
 
 #[no_mangle]
@@ -105,90 +313,36 @@ pub extern "system" fn Java_aa_synk_nativebridge_SynkNative_setDebugLogging(
     _class: JClass<'_>,
     enabled: jboolean,
 ) -> jboolean {
-    let level = if enabled == JNI_TRUE { "debug" } else { "info" };
-    let ok = synk_core::logging::set_runtime_level(level);
-    info!(level, ok, "updated Android runtime log verbosity");
-    if ok { JNI_TRUE } else { JNI_FALSE }
+    guarded("setDebugLogging", JNI_FALSE, || {
+        jbool(calls::set_debug_logging(enabled == JNI_TRUE))
+    })
 }
 
 #[no_mangle]
 pub extern "system" fn Java_aa_synk_nativebridge_SynkNative_exportBugReport(
-    mut env: JNIEnv<'_>,
+    env: JNIEnv<'_>,
     _class: JClass<'_>,
 ) -> jstring {
-    let Some(dir) = DATA_DIR.get() else {
-        return to_jstring(&mut env, "");
-    };
-    let (device_name, status) = match ENGINE.get() {
-        Some(engine) => {
-            let snap = engine.snapshot();
-            let summary = format!(
-                "connected_host={:?}, trusted_hosts={}, discovered_hosts={}",
-                snap.connected_host,
-                snap.trusted_hosts.len(),
-                snap.discovered_hosts.len()
-            );
-            (snap.device_name, summary)
-        }
-        None => ("Android".to_string(), "engine_uninitialized".to_string()),
-    };
-
-    let log_file = synk_core::logging::current_log_file();
-    let report_path = dir.join("logs").join("synk-bug-report.txt");
-    match write_bug_report(
-        "Android",
-        &device_name,
-        &status,
-        log_file.as_deref(),
-        &report_path,
-    ) {
-        Ok(path) => to_jstring(&mut env, &path.display().to_string()),
-        Err(err) => {
-            error!(error = %err, "failed to write Android bug report");
-            to_jstring(&mut env, "")
-        }
-    }
+    let path = guarded_text("exportBugReport", "", calls::export_bug_report);
+    new_jstring(&env, &path)
 }
 
 #[no_mangle]
 pub extern "system" fn Java_aa_synk_nativebridge_SynkNative_getSnapshotJson(
-    mut env: JNIEnv<'_>,
+    env: JNIEnv<'_>,
     _class: JClass<'_>,
 ) -> jstring {
-    let json = match ENGINE.get() {
-        Some(engine) => serde_json::to_string(&engine.snapshot()).unwrap_or_else(|_| "{}".into()),
-        None => "{}".into(),
-    };
-    to_jstring(&mut env, &json)
-}
-
-#[no_mangle]
-pub extern "system" fn Java_aa_synk_nativebridge_SynkNative_drainEventsJson(
-    mut env: JNIEnv<'_>,
-    _class: JClass<'_>,
-) -> jstring {
-    let json = match ENGINE.get() {
-        Some(engine) => {
-            serde_json::to_string(&engine.drain_events()).unwrap_or_else(|_| "[]".into())
-        }
-        None => "[]".into(),
-    };
-    to_jstring(&mut env, &json)
+    let json = guarded_text("getSnapshotJson", "{}", calls::snapshot_json);
+    new_jstring(&env, &json)
 }
 
 #[no_mangle]
 pub extern "system" fn Java_aa_synk_nativebridge_SynkNative_waitNextEventJson(
-    mut env: JNIEnv<'_>,
+    env: JNIEnv<'_>,
     _class: JClass<'_>,
 ) -> jstring {
-    let json = match ENGINE.get() {
-        Some(engine) => {
-            let ev = engine.wait_next_event();
-            serde_json::to_string(&ev).unwrap_or_else(|_| "{}".into())
-        }
-        None => "{}".into(),
-    };
-    to_jstring(&mut env, &json)
+    let json = guarded_text("waitNextEventJson", "", calls::wait_next_event_json);
+    new_jstring(&env, &json)
 }
 
 #[no_mangle]
@@ -199,9 +353,11 @@ pub extern "system" fn Java_aa_synk_nativebridge_SynkNative_connectHost(
     port: jint,
     pairing_mode: jboolean,
 ) {
-    if let (Some(engine), Some(ip_str)) = (ENGINE.get(), get_string(&mut env, ip)) {
-        engine.connect(ip_str, port as u16, pairing_mode == JNI_TRUE);
-    }
+    guarded("connectHost", (), || {
+        if let (Some(ip), Ok(port)) = (read_string(&mut env, &ip), u16::try_from(port)) {
+            calls::connect_host(&ip, port, pairing_mode == JNI_TRUE);
+        }
+    });
 }
 
 #[no_mangle]
@@ -210,9 +366,9 @@ pub extern "system" fn Java_aa_synk_nativebridge_SynkNative_respondPairing(
     _class: JClass<'_>,
     approve: jboolean,
 ) {
-    if let Some(engine) = ENGINE.get() {
-        engine.respond_pairing(approve == JNI_TRUE);
-    }
+    guarded("respondPairing", (), || {
+        calls::respond_pairing(approve == JNI_TRUE);
+    });
 }
 
 #[no_mangle]
@@ -220,9 +376,7 @@ pub extern "system" fn Java_aa_synk_nativebridge_SynkNative_disconnectHost(
     _env: JNIEnv<'_>,
     _class: JClass<'_>,
 ) {
-    if let Some(engine) = ENGINE.get() {
-        engine.disconnect();
-    }
+    guarded("disconnectHost", (), calls::disconnect_host);
 }
 
 #[no_mangle]
@@ -231,36 +385,52 @@ pub extern "system" fn Java_aa_synk_nativebridge_SynkNative_forgetHost(
     _class: JClass<'_>,
     device_id: JString<'_>,
 ) {
-    if let (Some(engine), Some(id)) = (ENGINE.get(), get_string(&mut env, device_id)) {
-        let _ = engine.forget_host(&id);
-    }
+    guarded("forgetHost", (), || {
+        if let Some(id) = read_string(&mut env, &device_id) {
+            calls::forget_host(&id);
+        }
+    });
 }
 
 #[no_mangle]
-pub extern "system" fn Java_aa_synk_nativebridge_SynkNative_sendPointerDelta(
+pub extern "system" fn Java_aa_synk_nativebridge_SynkNative_setClipboardReceive(
     _env: JNIEnv<'_>,
     _class: JClass<'_>,
-    dx: jshort,
-    dy: jshort,
-    scroll_x: jshort,
-    scroll_y: jshort,
-) -> jboolean {
-    match ENGINE.get() {
-        Some(engine) if engine.send_pointer_delta(dx, dy, scroll_x, scroll_y) => JNI_TRUE,
-        _ => JNI_FALSE,
-    }
+    enabled: jboolean,
+) {
+    guarded("setClipboardReceive", (), || {
+        calls::set_clipboard_receive(enabled == JNI_TRUE);
+    });
 }
 
 #[no_mangle]
-pub extern "system" fn Java_aa_synk_nativebridge_SynkNative_sendMouseButton(
+pub extern "system" fn Java_aa_synk_nativebridge_SynkNative_sendPointer(
     _env: JNIEnv<'_>,
     _class: JClass<'_>,
-    action_code: jint,
+    dx8: jshort,
+    dy8: jshort,
+    wheel_x: jshort,
+    wheel_y: jshort,
+    event_time_nanos: jlong,
 ) -> jboolean {
-    match ENGINE.get() {
-        Some(engine) if engine.send_mouse_button(action_code as u8) => JNI_TRUE,
-        _ => JNI_FALSE,
-    }
+    guarded("sendPointer", JNI_FALSE, || {
+        jbool(calls::send_pointer(
+            dx8,
+            dy8,
+            wheel_x,
+            wheel_y,
+            event_time_nanos,
+        ))
+    })
+}
+
+#[no_mangle]
+pub extern "system" fn Java_aa_synk_nativebridge_SynkNative_setButtons(
+    _env: JNIEnv<'_>,
+    _class: JClass<'_>,
+    mask: jint,
+) -> jboolean {
+    guarded("setButtons", JNI_FALSE, || jbool(calls::set_buttons(mask)))
 }
 
 #[no_mangle]
@@ -269,12 +439,9 @@ pub extern "system" fn Java_aa_synk_nativebridge_SynkNative_sendKeyText(
     _class: JClass<'_>,
     text: JString<'_>,
 ) -> jboolean {
-    if let (Some(engine), Some(s)) = (ENGINE.get(), get_string(&mut env, text)) {
-        if engine.send_key_text(s) {
-            return JNI_TRUE;
-        }
-    }
-    JNI_FALSE
+    guarded("sendKeyText", JNI_FALSE, || {
+        jbool(read_string(&mut env, &text).is_some_and(|text| calls::send_key_text(&text)))
+    })
 }
 
 #[no_mangle]
@@ -284,10 +451,9 @@ pub extern "system" fn Java_aa_synk_nativebridge_SynkNative_sendVirtualKey(
     vk: jint,
     is_down: jboolean,
 ) -> jboolean {
-    match ENGINE.get() {
-        Some(engine) if engine.send_virtual_key(vk as u16, is_down == JNI_TRUE) => JNI_TRUE,
-        _ => JNI_FALSE,
-    }
+    guarded("sendVirtualKey", JNI_FALSE, || {
+        jbool(calls::send_virtual_key(vk, is_down == JNI_TRUE))
+    })
 }
 
 #[no_mangle]
@@ -295,65 +461,116 @@ pub extern "system" fn Java_aa_synk_nativebridge_SynkNative_sendClipboardText(
     mut env: JNIEnv<'_>,
     _class: JClass<'_>,
     text: JString<'_>,
-    is_otp: jboolean,
+    sensitive: jboolean,
 ) -> jboolean {
-    if let (Some(engine), Some(s)) = (ENGINE.get(), get_string(&mut env, text)) {
-        if engine.send_clipboard_text(s, is_otp == JNI_TRUE).is_ok() {
-            return JNI_TRUE;
-        }
-    }
-    JNI_FALSE
+    guarded("sendClipboardText", JNI_FALSE, || {
+        jbool(
+            read_string(&mut env, &text)
+                .is_some_and(|text| calls::send_clipboard_text(text, sensitive == JNI_TRUE)),
+        )
+    })
 }
 
 #[no_mangle]
-pub extern "system" fn Java_aa_synk_nativebridge_SynkNative_sendClipboardImage(
-    env: JNIEnv<'_>,
+pub extern "system" fn Java_aa_synk_nativebridge_SynkNative_sendImageFd(
+    _env: JNIEnv<'_>,
     _class: JClass<'_>,
-    data: JByteArray<'_>,
+    fd: jint,
+    size_hint: jlong,
 ) -> jboolean {
-    let Some(engine) = ENGINE.get() else {
-        return JNI_FALSE;
-    };
-    let Ok(bytes) = env.convert_byte_array(data) else {
-        return JNI_FALSE;
-    };
-    if engine.send_clipboard_image(&bytes).is_ok() {
-        JNI_TRUE
-    } else {
-        JNI_FALSE
-    }
+    // The descriptor is owned (and so closed on every path) from this line on.
+    let file = file_from_fd(fd);
+    guarded("sendImageFd", JNI_FALSE, || {
+        jbool(file.is_some_and(|file| calls::send_image(file, size_hint)))
+    })
 }
 
 #[no_mangle]
-pub extern "system" fn Java_aa_synk_nativebridge_SynkNative_sendFileBytes(
+pub extern "system" fn Java_aa_synk_nativebridge_SynkNative_sendFileFd(
     mut env: JNIEnv<'_>,
     _class: JClass<'_>,
     file_name: JString<'_>,
-    data: JByteArray<'_>,
+    fd: jint,
+    size_hint: jlong,
 ) -> jboolean {
-    let Some(engine) = ENGINE.get() else {
-        return JNI_FALSE;
-    };
-    let Some(name) = get_string(&mut env, file_name) else {
-        return JNI_FALSE;
-    };
-    let Ok(bytes) = env.convert_byte_array(data) else {
-        return JNI_FALSE;
-    };
-    if engine.send_file_bytes(&name, &bytes).is_ok() {
-        JNI_TRUE
-    } else {
-        JNI_FALSE
-    }
+    let file = file_from_fd(fd);
+    guarded("sendFileFd", JNI_FALSE, || {
+        let Some(file) = file else {
+            return JNI_FALSE;
+        };
+        jbool(
+            read_string(&mut env, &file_name)
+                .is_some_and(|name| calls::send_file(&name, file, size_hint)),
+        )
+    })
 }
 
-#[no_mangle]
-pub extern "system" fn Java_aa_synk_nativebridge_SynkNative_sendPing(
-    _env: JNIEnv<'_>,
-    _class: JClass<'_>,
-) -> jboolean {
-    match ENGINE.get() {
-        Some(engine) if engine.send_ping() => JNI_TRUE,
-        _ => JNI_FALSE,
+#[cfg(test)]
+mod tests {
+    use std::time::{Duration, Instant};
+
+    use super::*;
+
+    #[test]
+    fn a_panic_inside_an_entry_point_is_caught_and_yields_the_fallback() {
+        assert!(!guarded("test", false, || panic!("injected")));
+        assert_eq!(guarded("test", 7, || 3), 3);
+    }
+
+    #[test]
+    fn a_panic_in_a_string_entry_yields_its_fallback_text_not_null() {
+        let panics = || -> String { panic!("injected") };
+        assert_eq!(guarded_text("exportBugReport", "", panics), "");
+        assert_eq!(guarded_text("getSnapshotJson", "{}", panics), "{}");
+        assert_eq!(guarded_text("waitNextEventJson", "", panics), "");
+        assert_eq!(
+            guarded_text("getSnapshotJson", "{}", || "{\"a\":1}".into()),
+            "{\"a\":1}"
+        );
+    }
+
+    /// The process-wide engine is shared state, so its whole lifecycle is one test.
+    #[test]
+    fn the_engine_lifecycle_never_blocks_or_spins_when_it_is_not_running() {
+        let started = Instant::now();
+        assert_eq!(calls::wait_next_event_json(), "");
+        assert_eq!(calls::wait_next_event_json(), "");
+        assert_eq!(calls::snapshot_json(), "{}");
+        assert!(!calls::send_pointer(1, 1, 0, 0, 0));
+        assert!(!calls::set_buttons(1));
+        assert!(!calls::send_key_text("x"));
+        calls::connect_host("127.0.0.1", 1, false);
+        calls::disconnect_host();
+        calls::shutdown_engine();
+        assert!(started.elapsed() < Duration::from_millis(500));
+
+        let root = std::env::temp_dir().join(format!("synk-ffi-jni-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let data = root.join("data").display().to_string();
+        let cache = root.join("cache").display().to_string();
+        assert!(calls::init_engine(&data, &cache, "Test phone"));
+        assert!(
+            calls::init_engine(&data, &cache, "Test phone"),
+            "idempotent"
+        );
+
+        let snapshot: serde_json::Value = serde_json::from_str(&calls::snapshot_json()).unwrap();
+        assert_eq!(snapshot["device_name"], "Test phone");
+        assert!(snapshot["connected_host"].is_null());
+
+        // A blocked waiter is released by shutdown, and stays released.
+        let waiter = std::thread::spawn(calls::wait_next_event_json);
+        std::thread::sleep(Duration::from_millis(100));
+        assert!(!waiter.is_finished());
+        calls::shutdown_engine();
+        assert_eq!(waiter.join().unwrap(), "");
+        let after = Instant::now();
+        assert_eq!(calls::wait_next_event_json(), "");
+        assert!(after.elapsed() < Duration::from_millis(100));
+
+        // The engine can be started again after a shutdown.
+        assert!(calls::init_engine(&data, &cache, "Test phone"));
+        calls::shutdown_engine();
+        let _ = std::fs::remove_dir_all(&root);
     }
 }
