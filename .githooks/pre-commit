@@ -1,0 +1,20 @@
+#!/bin/sh
+# Format and lint gate for Rust changes. Enabled with: git config core.hooksPath .githooks
+# Runs only when the commit stages Rust sources, manifests or toolchain files.
+
+if ! git diff --cached --name-only --diff-filter=ACMR \
+    | grep -qE '\.rs$|(^|/)Cargo\.(toml|lock)$|(^|/)rust-toolchain\.toml$'; then
+    exit 0
+fi
+
+echo "pre-commit: cargo fmt --check" >&2
+if ! cargo fmt --all -- --check; then
+    echo "pre-commit: formatting differs; run 'cargo fmt --all' and stage the result" >&2
+    exit 1
+fi
+
+echo "pre-commit: cargo clippy" >&2
+if ! cargo clippy --workspace --all-targets --quiet -- -D warnings; then
+    echo "pre-commit: clippy reported warnings; fix them before committing" >&2
+    exit 1
+fi
