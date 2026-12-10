@@ -3,17 +3,16 @@
 const isTauri = Boolean(window.__TAURI__ && window.__TAURI__.core);
 
 let mockState = {
-  host_name: "STUDIO-PC",
-  host_id: "8a4f2c91e0b37d12",
-  control_port: 41721,
-  input_udp_port: 41722,
+  listen_error: null,
   pairing_mode: false,
+  pairing_mode_expires_in_secs: null,
   autostart_enabled: true,
   connected_peer: {
     device_id: "pixel10proxl",
     device_name: "Pixel 10 Pro XL",
     ip: "192.168.1.36",
     udp_packets_received: 14820,
+    udp_packets_lost: 3,
     last_rtt_us: 1420,
   },
   pending_pairing: null,
@@ -32,7 +31,7 @@ let mockState = {
   ],
   config: {
     device: { id: "8a4f2c91e0b37d12", name: "STUDIO-PC" },
-    network: { discovery_port: 41720, control_port: 41721, input_udp_port: 41722 },
+    network: { control_port: 41721, input_udp_port: 41722 },
     clipboard: {
       receive_enabled: true,
       send_enabled: true,
@@ -42,9 +41,9 @@ let mockState = {
     },
     input: {
       remote_input_enabled: true,
-      target_polling_hz: 240,
       pointer_sensitivity: 1.2,
     },
+    files: { receive_enabled: true, max_file_mb: 4096 },
     logging: { level: "info", color: true, show_targets: false },
   },
 };
@@ -64,20 +63,23 @@ function handleMock(cmd, args) {
     if (p.send_enabled !== undefined) mockState.config.clipboard.send_enabled = p.send_enabled;
     if (p.allow_images !== undefined) mockState.config.clipboard.allow_images = p.allow_images;
     if (p.otp_auto_clear_secs !== undefined) mockState.config.clipboard.otp_auto_clear_secs = p.otp_auto_clear_secs;
+    if (p.files_receive_enabled !== undefined) mockState.config.files.receive_enabled = p.files_receive_enabled;
     if (p.remote_input_enabled !== undefined) mockState.config.input.remote_input_enabled = p.remote_input_enabled;
-    if (p.target_polling_hz !== undefined) mockState.config.input.target_polling_hz = p.target_polling_hz;
     if (p.pointer_sensitivity !== undefined) mockState.config.input.pointer_sensitivity = p.pointer_sensitivity;
     if (p.log_level !== undefined) mockState.config.logging.level = p.log_level;
     return structuredClone(mockState);
   }
   if (cmd === "set_pairing_mode") {
     mockState.pairing_mode = Boolean(args.enabled);
+    mockState.pairing_mode_expires_in_secs = mockState.pairing_mode ? 300 : null;
     if (mockState.pairing_mode && new URLSearchParams(location.search).get("demoPair") === "1") {
       mockState.pending_pairing = {
+        request_id: 7,
         device_id: "pixel10-new",
         device_name: "Pixel 10 Pro XL",
         sas_code: "482910",
         fingerprint_short: "9b41e820f3c7",
+        expires_in_secs: 60,
       };
     } else if (!mockState.pairing_mode) {
       mockState.pending_pairing = null;
@@ -87,6 +89,7 @@ function handleMock(cmd, args) {
   if (cmd === "respond_pairing") {
     mockState.pending_pairing = null;
     mockState.pairing_mode = false;
+    mockState.pairing_mode_expires_in_secs = null;
     return structuredClone(mockState);
   }
   if (cmd === "remove_peer") {
@@ -104,10 +107,9 @@ export const api = {
   getSnapshot: () => invoke("get_snapshot"),
   updateSettings: (patch) => invoke("update_settings", { patch }),
   setPairingMode: (enabled) => invoke("set_pairing_mode", { enabled }),
-  respondPairing: (approve) => invoke("respond_pairing", { approve }),
+  respondPairing: (requestId, approve) => invoke("respond_pairing", { requestId, approve }),
   removePeer: (deviceId) => invoke("remove_peer", { deviceId }),
-  setAutostart: (enabled, highestPrivileges = false) =>
-    invoke("set_autostart", { enabled, highestPrivileges }),
+  setAutostart: (enabled) => invoke("set_autostart", { enabled }),
   openDownloads: () => invoke("open_downloads_folder"),
   exportBugReport: () => invoke("export_bug_report"),
   minimizeWindow: () => {

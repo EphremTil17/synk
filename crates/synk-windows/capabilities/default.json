@@ -1,14 +1,14 @@
 {
   "$schema": "https://schema.tauri.app/config/2",
   "identifier": "default",
-  "description": "Minimal permissions for Synk custom frameless window controls",
+  "description": "Least privilege for Synk's frameless window: state events and custom title bar controls",
   "windows": ["main"],
   "permissions": [
-    "core:default",
+    "core:event:allow-listen",
+    "core:event:allow-unlisten",
     "core:window:allow-start-dragging",
+    "core:window:allow-internal-toggle-maximize",
     "core:window:allow-minimize",
-    "core:window:allow-close",
-    "core:window:allow-show",
-    "core:window:allow-set-focus"
+    "core:window:allow-close"
   ]
 }

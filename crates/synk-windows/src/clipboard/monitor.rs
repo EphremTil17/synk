@@ -1,37 +1,43 @@
 use std::ptr::{null, null_mut};
-use std::sync::OnceLock;
+use std::sync::Arc;
 use std::thread;
 
-use tokio::sync::mpsc;
+use tokio::sync::Notify;
 use tracing::{debug, error};
-use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
+use windows_sys::w;
+use windows_sys::Win32::Foundation::{
+    GetLastError, ERROR_CLASS_ALREADY_EXISTS, HWND, LPARAM, LRESULT, WPARAM,
+};
 use windows_sys::Win32::System::DataExchange::{
     AddClipboardFormatListener, RemoveClipboardFormatListener,
 };
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DefWindowProcW, DispatchMessageW, GetMessageW, RegisterClassW,
-    TranslateMessage, HWND_MESSAGE, MSG, WM_CLIPBOARDUPDATE, WNDCLASSW,
+    CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetMessageW,
+    GetWindowLongPtrW, RegisterClassW, SetWindowLongPtrW, GWLP_USERDATA, HWND_MESSAGE, MSG,
+    WM_CLIPBOARDUPDATE, WNDCLASSW,
 };
 
-static NOTIFY_TX: OnceLock<mpsc::UnboundedSender<()>> = OnceLock::new();
-
-/// Spawn a zero-polling hidden Win32 message-only window that fires whenever Windows clipboard changes.
-pub fn spawn_clipboard_listener() -> mpsc::UnboundedReceiver<()> {
-    let (tx, rx) = mpsc::unbounded_channel();
-    let _ = NOTIFY_TX.set(tx);
-
+/// Spawn a zero-polling hidden Win32 message-only window that signals whenever the clipboard changes.
+///
+/// The returned `Notify` coalesces: any number of updates between two `notified().await` calls wake the
+/// waiter once. If the window cannot be created the error is logged and the signal never fires.
+#[expect(
+    clippy::expect_used,
+    reason = "a process that cannot spawn one thread is out of resources and nothing can recover"
+)]
+pub(crate) fn spawn_clipboard_listener() -> Arc<Notify> {
+    let notify = Arc::new(Notify::new());
+    let thread_notify = Arc::clone(&notify);
     thread::Builder::new()
         .name("synk-clipboard-monitor".to_string())
-        .spawn(run_message_loop)
+        .spawn(move || run_message_loop(thread_notify))
         .expect("failed to spawn Windows clipboard listener thread");
-
-    rx
+    notify
 }
 
-fn run_message_loop() {
-    let class_name: Vec<u16> = "SynkClipboardWatcher\0".encode_utf16().collect();
-
+fn run_message_loop(notify: Arc<Notify>) {
+    // SAFETY: every pointer handed to Win32 below is a live local or a null the API accepts, and the window is created and destroyed on this thread. `raw` comes from `Arc::into_raw` and is reclaimed exactly once, after the window is destroyed, so `window_proc` never sees it freed.
     unsafe {
         let hinstance = GetModuleHandleW(null());
         let wc = WNDCLASSW {
@@ -44,15 +50,20 @@ fn run_message_loop() {
             hCursor: null_mut(),
             hbrBackground: null_mut(),
             lpszMenuName: null(),
-            lpszClassName: class_name.as_ptr(),
+            lpszClassName: w!("SynkClipboardWatcher"),
         };
-
-        RegisterClassW(&wc);
+        if RegisterClassW(&raw const wc) == 0 && GetLastError() != ERROR_CLASS_ALREADY_EXISTS {
+            error!(
+                code = GetLastError(),
+                "RegisterClassW failed for the clipboard watcher"
+            );
+            return;
+        }
 
         let hwnd = CreateWindowExW(
             0,
-            class_name.as_ptr(),
-            class_name.as_ptr(),
+            w!("SynkClipboardWatcher"),
+            w!("SynkClipboardWatcher"),
             0,
             0,
             0,
@@ -63,26 +74,32 @@ fn run_message_loop() {
             hinstance,
             null(),
         );
-
         if hwnd.is_null() {
-            error!("failed to create hidden clipboard watcher window");
+            error!(
+                code = GetLastError(),
+                "failed to create hidden clipboard watcher window"
+            );
             return;
         }
+
+        // The window procedure borrows the Notify through GWLP_USERDATA; this thread owns the Arc
+        // behind that pointer until the window is destroyed below.
+        let raw = Arc::into_raw(notify);
+        SetWindowLongPtrW(hwnd, GWLP_USERDATA, raw as isize);
 
         if AddClipboardFormatListener(hwnd) == 0 {
-            error!("AddClipboardFormatListener failed");
-            return;
+            error!(code = GetLastError(), "AddClipboardFormatListener failed");
+        } else {
+            debug!("Win32 WM_CLIPBOARDUPDATE listener active");
+            let mut msg: MSG = std::mem::zeroed();
+            while GetMessageW(&raw mut msg, null_mut(), 0, 0) > 0 {
+                DispatchMessageW(&raw const msg);
+            }
+            RemoveClipboardFormatListener(hwnd);
         }
 
-        debug!("Win32 WM_CLIPBOARDUPDATE listener active");
-
-        let mut msg: MSG = std::mem::zeroed();
-        while GetMessageW(&mut msg, null_mut(), 0, 0) > 0 {
-            TranslateMessage(&msg);
-            DispatchMessageW(&msg);
-        }
-
-        RemoveClipboardFormatListener(hwnd);
+        DestroyWindow(hwnd);
+        drop(Arc::from_raw(raw));
     }
 }
 
@@ -92,11 +109,15 @@ unsafe extern "system" fn window_proc(
     wparam: WPARAM,
     lparam: LPARAM,
 ) -> LRESULT {
-    if msg == WM_CLIPBOARDUPDATE {
-        if let Some(tx) = NOTIFY_TX.get() {
-            let _ = tx.send(());
+    // SAFETY: Windows calls this with the window this thread created, whose `GWLP_USERDATA` is null or the `Arc<Notify>` pointer stored by `run_message_loop`, which stays alive until the window is destroyed.
+    unsafe {
+        if msg == WM_CLIPBOARDUPDATE {
+            let notify = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *const Notify;
+            if !notify.is_null() {
+                (*notify).notify_one();
+            }
+            return 0;
         }
-        return 0;
+        DefWindowProcW(hwnd, msg, wparam, lparam)
     }
-    DefWindowProcW(hwnd, msg, wparam, lparam)
 }

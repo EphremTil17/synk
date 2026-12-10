@@ -1,5 +1,5 @@
-//! Chunked SHA-256 verified file transfer receiver branch.
+//! Incoming file storage.
 
-pub mod receiver;
+pub(crate) mod receiver;
 
-pub use receiver::FileTransferManager;
+pub(crate) use receiver::{image_extension, remove_stale_partials, FileSink};

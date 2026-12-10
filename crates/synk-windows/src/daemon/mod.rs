@@ -1,59 +1,98 @@
 //! Background daemon state, filesystem layout, pairing coordination, and telemetry.
 
-pub mod server;
-pub mod trust_store;
+mod foreground;
+pub(crate) mod input;
+mod net;
+pub(crate) mod pairing;
+pub(crate) mod server;
+pub(crate) mod sessions;
+mod transfers;
+pub(crate) mod trust_store;
+mod wifi;
 
 use std::collections::VecDeque;
-use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, RwLock};
+use std::ffi::OsString;
+use std::fs;
+use std::io;
+use std::os::windows::ffi::OsStringExt;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError, RwLock, RwLockReadGuard, RwLockWriteGuard};
+use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
-use synk_core::config::{store, SynkConfig};
-use synk_core::crypto::DeviceIdentity;
-use synk_core::error::SynkResult;
-use tauri::{AppHandle, Emitter};
-use tokio::sync::oneshot;
+use synk_core::config::{store, ClipboardConfig, SynkConfig};
+use synk_core::crypto::{build_server_config, random_bytes, DeviceIdentity, PeerTrustMode};
+use synk_core::error::{SynkError, SynkResult};
+use tauri::{AppHandle, Emitter, Manager};
+use tracing::{info, warn};
+use windows_sys::core::GUID;
+use windows_sys::Win32::System::Com::CoTaskMemFree;
+use windows_sys::Win32::UI::Shell::{
+    FOLDERID_Downloads, FOLDERID_LocalAppData, FOLDERID_RoamingAppData, SHGetKnownFolderPath,
+};
 
-use crate::autostart;
 use crate::clipboard::WindowsClipboard;
+use input::InputHub;
+use pairing::{Pairing, PendingPairingView, PAIRING_MODE_WINDOW, PROMPT_WINDOW};
+use sessions::SessionRegistry;
 use trust_store::{TrustStore, TrustedPeer};
 
 const MAX_RECENT_EVENTS: usize = 20;
 
-/// Pending 6-digit SAS pairing request awaiting user approval in the Windows UI.
-#[derive(Debug, Clone, Serialize)]
-pub struct PendingPairingView {
-    pub device_id: String,
-    pub device_name: String,
-    pub sas_code: String,
-    pub fingerprint_short: String,
+/// A kind of report about unauthenticated or refused peers is shown (activity entry and warn line)
+/// at most once per this long, so such a peer cannot flood the log or the activity list.
+const NOTICE_EVERY: Duration = Duration::from_secs(10);
+
+/// What a rate-limited report is about; each kind has its own clock.
+#[derive(Debug, Clone, Copy)]
+enum Notice {
+    UntrustedDevice,
+    PairingFailed,
+    IncompatibleVersion,
+    HandshakeCapacity,
+    PairingBusy,
+}
+
+const NOTICE_KINDS: usize = 5;
+
+/// Locks here never leave data half-updated across a panic, so a poisoned lock is still usable.
+pub(crate) fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+pub(crate) fn read_lock<T>(lock: &RwLock<T>) -> RwLockReadGuard<'_, T> {
+    lock.read().unwrap_or_else(PoisonError::into_inner)
+}
+
+pub(crate) fn write_lock<T>(lock: &RwLock<T>) -> RwLockWriteGuard<'_, T> {
+    lock.write().unwrap_or_else(PoisonError::into_inner)
 }
 
 #[derive(Debug, Clone, Serialize)]
-pub struct ActivityItem {
+pub(crate) struct ActivityItem {
     pub kind: String,
     pub summary: String,
     pub timestamp_unix: u64,
 }
 
 #[derive(Debug, Clone, Serialize)]
-pub struct ConnectedPeerView {
+pub(crate) struct ConnectedPeerView {
     pub device_id: String,
     pub device_name: String,
     pub ip: String,
     pub udp_packets_received: u64,
+    pub udp_packets_lost: u64,
     pub last_rtt_us: u64,
 }
 
 /// Complete read-only UI state snapshot returned to the minimal frontend via Tauri IPC.
 #[derive(Debug, Clone, Serialize)]
-pub struct DaemonSnapshot {
-    pub host_name: String,
-    pub host_id: String,
-    pub control_port: u16,
-    pub input_udp_port: u16,
+pub(crate) struct DaemonSnapshot {
+    /// Set when the control or input socket could not be bound; the message names the port.
+    pub listen_error: Option<String>,
     pub pairing_mode: bool,
+    pub pairing_mode_expires_in_secs: Option<u32>,
     pub autostart_enabled: bool,
     pub connected_peer: Option<ConnectedPeerView>,
     pub pending_pairing: Option<PendingPairingView>,
@@ -63,27 +102,28 @@ pub struct DaemonSnapshot {
 }
 
 /// Subset of user-editable settings pushed from the Settings UI.
-#[derive(Debug, Clone, Deserialize)]
-pub struct SettingsPatch {
-    pub device_name: Option<String>,
+#[derive(Debug, Clone, Default, Deserialize)]
+pub(crate) struct SettingsPatch {
     pub receive_enabled: Option<bool>,
     pub send_enabled: Option<bool>,
     pub allow_images: Option<bool>,
-    pub max_image_mb: Option<u32>,
     pub otp_auto_clear_secs: Option<u32>,
     pub remote_input_enabled: Option<bool>,
-    pub target_polling_hz: Option<u16>,
     pub pointer_sensitivity: Option<f32>,
+    pub files_receive_enabled: Option<bool>,
     pub log_level: Option<String>,
 }
 
-pub struct PendingPairingSlot {
-    pub view: PendingPairingView,
-    pub responder: oneshot::Sender<bool>,
+const LOG_LEVELS: [&str; 5] = ["trace", "debug", "info", "warn", "error"];
+
+struct CachedServerConfig {
+    pairing_open: bool,
+    trust_revision: u64,
+    config: Arc<rustls::ServerConfig>,
 }
 
 /// Shared application state owned by the background Rust daemon.
-pub struct DaemonState {
+pub(crate) struct DaemonState {
     pub data_dir: PathBuf,
     pub config_path: PathBuf,
     pub downloads_dir: PathBuf,
@@ -91,24 +131,96 @@ pub struct DaemonState {
     pub clipboard: WindowsClipboard,
     pub config: RwLock<SynkConfig>,
     pub trust_store: RwLock<TrustStore>,
-    pub pairing_mode: RwLock<bool>,
+    pub pairing: Pairing,
+    pub input: Arc<InputHub>,
+    pub sessions: SessionRegistry,
+    pub files_receive_enabled: Arc<AtomicBool>,
     pub autostart_enabled: AtomicBool,
-    pub connected_peer: RwLock<Option<ConnectedPeerView>>,
-    pub pending_pairing: tokio::sync::Mutex<Option<PendingPairingSlot>>,
-    pub recent_activity: RwLock<VecDeque<ActivityItem>>,
+    /// Serializes settings edits so two concurrent patches cannot overwrite each other.
+    settings_gate: Mutex<()>,
+    server_config: Mutex<Option<CachedServerConfig>>,
+    recent_activity: Mutex<VecDeque<ActivityItem>>,
     ui_handle: RwLock<Option<AppHandle>>,
+    next_transfer_id: AtomicU64,
+    listen_error: Mutex<Option<String>>,
+    /// When each kind of rate-limited report was last shown.
+    notices: Mutex<[Option<Instant>; NOTICE_KINDS]>,
+    /// How many times the UI was asked to refresh, window or not.
+    #[cfg(test)]
+    ui_refreshes: AtomicU64,
+}
+
+/// Where the daemon keeps its files.
+pub(crate) struct Dirs {
+    /// Identity, config, trust store and logs.
+    pub data: PathBuf,
+    /// Where versions before 0.2.0 kept their data.
+    pub legacy_data: Option<PathBuf>,
+    /// Where received files go.
+    pub downloads: PathBuf,
+}
+
+impl Dirs {
+    /// The folders Windows assigns to this user. Fails, rather than falling back to the working
+    /// directory, when Windows does not name one of them.
+    pub(crate) fn resolve() -> SynkResult<Self> {
+        let data = std::env::var_os("LOCALAPPDATA")
+            .map(PathBuf::from)
+            .or_else(|| known_folder(&FOLDERID_LocalAppData))
+            .ok_or_else(|| {
+                SynkError::Config("Windows did not name the local application data folder".into())
+            })?
+            .join("Synk");
+        let legacy_data = std::env::var_os("APPDATA")
+            .map(PathBuf::from)
+            .or_else(|| known_folder(&FOLDERID_RoamingAppData))
+            .map(|dir| dir.join("Synk"));
+        let downloads = downloads_dir(
+            known_folder(&FOLDERID_Downloads),
+            std::env::var_os("USERPROFILE"),
+        )?;
+        Ok(Self {
+            data,
+            legacy_data,
+            downloads,
+        })
+    }
+
+    /// Move the old Roaming data folder over, if there is one. Call before the logger starts (the
+    /// move needs the new folder to be absent) and `log` the result once it runs.
+    pub(crate) fn migrate_legacy(&self) -> LegacyMove {
+        let Some(old) = &self.legacy_data else {
+            return LegacyMove::Nothing;
+        };
+        migrate_legacy_dir(old, &self.data).unwrap_or_else(LegacyMove::Failed)
+    }
+
+    /// The log folder, which the startup error message points the user to.
+    pub(crate) fn log_dir(&self) -> PathBuf {
+        self.data.join("logs")
+    }
+
+    pub(crate) fn log_file(&self) -> PathBuf {
+        self.log_dir().join("synk.log")
+    }
 }
 
 impl DaemonState {
-    pub fn initialize() -> SynkResult<Arc<Self>> {
-        let data_dir = resolve_data_dir();
+    /// State rooted in the given folders. The autostart flag starts false and the registry is not
+    /// read (`main` fills the flag in), so tests that call this never touch real system state.
+    pub(crate) fn with_dirs(data_dir: PathBuf, downloads_dir: PathBuf) -> SynkResult<Arc<Self>> {
         let config_path = data_dir.join("config.toml");
         let trust_path = data_dir.join("trusted_peers.toml");
-        let downloads_dir = resolve_downloads_dir();
 
         let config = store::load_or_create(&config_path)?;
-        let identity = DeviceIdentity::load_or_create(&data_dir.join("identity"), &config.device.id)?;
+        let identity =
+            DeviceIdentity::load_or_create(&data_dir.join("identity"), &config.device.id)?;
         let trust_store = TrustStore::load_or_create(trust_path)?;
+        let input = Arc::new(InputHub::new(
+            config.input.remote_input_enabled,
+            config.input.pointer_sensitivity,
+        ));
+        let files_receive_enabled = Arc::new(AtomicBool::new(config.files.receive_enabled));
 
         Ok(Arc::new(Self {
             data_dir,
@@ -118,132 +230,374 @@ impl DaemonState {
             clipboard: WindowsClipboard::new(),
             config: RwLock::new(config),
             trust_store: RwLock::new(trust_store),
-            pairing_mode: RwLock::new(false),
-            autostart_enabled: AtomicBool::new(autostart::is_enabled()),
-            connected_peer: RwLock::new(None),
-            pending_pairing: tokio::sync::Mutex::new(None),
-            recent_activity: RwLock::new(VecDeque::with_capacity(MAX_RECENT_EVENTS)),
+            pairing: Pairing::new(PAIRING_MODE_WINDOW, PROMPT_WINDOW),
+            input,
+            sessions: SessionRegistry::default(),
+            files_receive_enabled,
+            autostart_enabled: AtomicBool::new(false),
+            settings_gate: Mutex::new(()),
+            server_config: Mutex::new(None),
+            recent_activity: Mutex::new(VecDeque::with_capacity(MAX_RECENT_EVENTS)),
             ui_handle: RwLock::new(None),
+            next_transfer_id: AtomicU64::new(first_transfer_id()),
+            listen_error: Mutex::new(None),
+            notices: Mutex::new([None; NOTICE_KINDS]),
+            #[cfg(test)]
+            ui_refreshes: AtomicU64::new(0),
         }))
     }
 
     /// Attach the Tauri `AppHandle` once at startup so backend state transitions push directly to the UI.
-    pub fn attach_app_handle(&self, handle: AppHandle) {
-        if let Ok(mut slot) = self.ui_handle.write() {
-            *slot = Some(handle);
-        }
+    pub(crate) fn attach_app_handle(&self, handle: AppHandle) {
+        *write_lock(&self.ui_handle) = Some(handle);
     }
 
-    /// Push a fresh state snapshot to the UI window (no-op when closed to tray; zero polling).
-    pub fn notify_ui(&self) {
-        let handle = self.ui_handle.read().ok().and_then(|slot| slot.clone());
-        if let Some(app) = handle {
+    /// Push a fresh state snapshot to the UI window. Does nothing, and builds nothing, while the
+    /// window is closed to the tray.
+    pub(crate) fn notify_ui(&self) {
+        #[cfg(test)]
+        self.ui_refreshes.fetch_add(1, Ordering::Relaxed);
+        let Some(app) = read_lock(&self.ui_handle).clone() else {
+            return;
+        };
+        if app.get_webview_window("main").is_some() {
             let _ = app.emit("synk://state", self.snapshot());
         }
     }
 
-    pub fn snapshot(&self) -> DaemonSnapshot {
-        let cfg = self.config.read().unwrap().clone();
-        let trusted = self.trust_store.read().unwrap().list();
-        let pairing_mode = *self.pairing_mode.read().unwrap();
-        let connected = self.connected_peer.read().unwrap().clone();
-        let recent: Vec<ActivityItem> = self
-            .recent_activity
-            .read()
-            .unwrap()
-            .iter()
-            .cloned()
-            .collect();
+    fn app_handle(&self) -> Option<AppHandle> {
+        read_lock(&self.ui_handle).clone()
+    }
 
-        let pending_pairing = self
-            .pending_pairing
-            .try_lock()
-            .ok()
-            .and_then(|slot| slot.as_ref().map(|s| s.view.clone()));
+    /// Create or focus the main window (a pairing request needs the user's eyes).
+    pub(crate) fn show_main_window(&self) {
+        let Some(app) = read_lock(&self.ui_handle).clone() else {
+            return;
+        };
+        let handle = app.clone();
+        let _ = app.run_on_main_thread(move || crate::tray::show_main_window(&handle));
+    }
+
+    pub(crate) fn config_snapshot(&self) -> SynkConfig {
+        read_lock(&self.config).clone()
+    }
+
+    /// The clipboard settings alone: a copy of a few numbers instead of the whole config.
+    pub(crate) fn clipboard_config(&self) -> ClipboardConfig {
+        read_lock(&self.config).clipboard.clone()
+    }
+
+    /// Remember that a socket could not be bound, and tell the user once.
+    pub(crate) fn set_listen_error(&self, message: String) {
+        *lock(&self.listen_error) = Some(message.clone());
+        self.push_activity("error", message);
+    }
+
+    pub(crate) fn snapshot(&self) -> DaemonSnapshot {
+        let cfg = self.config_snapshot();
+        let trusted = read_lock(&self.trust_store).list();
+        let recent: Vec<ActivityItem> = lock(&self.recent_activity).iter().cloned().collect();
+        let connected_peer = self.sessions.current().map(|s| ConnectedPeerView {
+            device_id: s.device_id.clone(),
+            device_name: s.device_name.clone(),
+            ip: s.ip.to_string(),
+            udp_packets_received: self.input.packets(),
+            udp_packets_lost: self.input.lost(),
+            last_rtt_us: s.rtt_us.load(Ordering::Relaxed),
+        });
 
         DaemonSnapshot {
-            host_name: cfg.device.name.clone(),
-            host_id: cfg.device.id.clone(),
-            control_port: cfg.network.control_port,
-            input_udp_port: cfg.network.input_udp_port,
-            pairing_mode,
+            listen_error: lock(&self.listen_error).clone(),
+            pairing_mode: self.pairing.mode_open(),
+            pairing_mode_expires_in_secs: self.pairing.mode_remaining_secs(),
             autostart_enabled: self.autostart_enabled.load(Ordering::Relaxed),
-            connected_peer: connected,
-            pending_pairing,
+            connected_peer,
+            pending_pairing: self.pairing.pending_view(),
             trusted_peers: trusted,
             recent_activity: recent,
             config: cfg,
         }
     }
 
-    pub fn push_activity(&self, kind: &str, summary: impl Into<String>) {
-        let mut list = self.recent_activity.write().unwrap();
-        if list.len() >= MAX_RECENT_EVENTS {
-            list.pop_back();
+    pub(crate) fn push_activity(&self, kind: &str, summary: impl Into<String>) {
+        {
+            let mut list = lock(&self.recent_activity);
+            if list.len() >= MAX_RECENT_EVENTS {
+                list.pop_back();
+            }
+            list.push_front(ActivityItem {
+                kind: kind.to_string(),
+                summary: summary.into(),
+                timestamp_unix: std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map_or(0, |d| d.as_secs()),
+            });
         }
-        list.push_front(ActivityItem {
-            kind: kind.to_string(),
-            summary: summary.into(),
-            timestamp_unix: std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map(|d| d.as_secs())
-                .unwrap_or(0),
-        });
-        drop(list);
         self.notify_ui();
     }
 
-    pub fn apply_settings_patch(&self, patch: SettingsPatch) -> SynkResult<SynkConfig> {
-        let mut cfg = self.config.write().unwrap();
-        if let Some(name) = patch.device_name {
-            if !name.trim().is_empty() {
-                cfg.device.name = name.trim().to_string();
+    /// Turn pairing mode on (it closes itself after two minutes) or off. Turning it off also turns
+    /// down a pairing request that is on screen.
+    pub(crate) fn set_pairing_mode(self: &Arc<Self>, enabled: bool) {
+        if enabled {
+            self.pairing.open_mode();
+            let state = Arc::clone(self);
+            tauri::async_runtime::spawn(async move {
+                tokio::time::sleep(PAIRING_MODE_WINDOW + Duration::from_millis(200)).await;
+                state.notify_ui();
+            });
+        } else {
+            self.pairing.close_mode();
+            self.pairing.cancel_pending();
+        }
+        self.notify_ui();
+    }
+
+    /// The TLS server config for the current trust set and pairing mode, rebuilt only when either
+    /// has changed since it was last built.
+    pub(crate) fn server_config(&self) -> SynkResult<Arc<rustls::ServerConfig>> {
+        let pairing_open = self.pairing.mode_open();
+        let trust = read_lock(&self.trust_store);
+        let mut cached = lock(&self.server_config);
+        if let Some(hit) = cached
+            .as_ref()
+            .filter(|c| c.pairing_open == pairing_open && c.trust_revision == trust.revision())
+        {
+            return Ok(Arc::clone(&hit.config));
+        }
+        let mode = if pairing_open {
+            PeerTrustMode::PairingOnly
+        } else {
+            PeerTrustMode::Pinned(trust.fingerprints().clone())
+        };
+        let config = build_server_config(&self.identity, mode)?;
+        *cached = Some(CachedServerConfig {
+            pairing_open,
+            trust_revision: trust.revision(),
+            config: Arc::clone(&config),
+        });
+        drop(cached);
+        drop(trust);
+        Ok(config)
+    }
+
+    /// Pin the peer a handshake just paired with, and close pairing mode.
+    pub(crate) fn pin_peer(
+        &self,
+        device_id: String,
+        device_name: String,
+        fp: [u8; 32],
+    ) -> SynkResult<()> {
+        let activity = format!("Paired with {device_name}");
+        write_lock(&self.trust_store).pin_peer(device_id, device_name, fp)?;
+        self.pairing.close_mode();
+        self.push_activity("pair", activity);
+        Ok(())
+    }
+
+    /// Forget a paired device and end its live session, if any.
+    pub(crate) fn remove_peer(&self, device_id: &str) -> SynkResult<()> {
+        let removed = write_lock(&self.trust_store).remove_by_id(device_id)?;
+        if let Some(peer) = removed {
+            if let Some(fp) = peer.fingerprint() {
+                self.sessions.close_peer(&fp);
+            }
+            self.push_activity("forget", format!("Removed {}", peer.device_name));
+        }
+        Ok(())
+    }
+
+    /// Called as the app exits: end the live session, let go of any input it holds down and stop
+    /// the input thread.
+    pub(crate) fn shutdown(&self) {
+        self.input.stop();
+        if let Some(session) = self.sessions.current() {
+            lock(&session.processor).release_all();
+            session.closed.close();
+        }
+    }
+
+    pub(crate) fn next_transfer_id(&self) -> u64 {
+        self.next_transfer_id.fetch_add(1, Ordering::Relaxed)
+    }
+
+    /// True at most once per `NOTICE_EVERY` for each kind: whether a report about a refused or
+    /// failed peer deserves an activity entry and a warn line now.
+    fn notice_due(&self, kind: Notice) -> bool {
+        let now = Instant::now();
+        let mut notices = lock(&self.notices);
+        let last = &mut notices[kind as usize];
+        let due = last.is_none_or(|at| now.saturating_duration_since(at) >= NOTICE_EVERY);
+        if due {
+            *last = Some(now);
+        }
+        drop(notices);
+        due
+    }
+
+    /// Apply a settings change from the UI or the tray. The new config is built and validated on a
+    /// copy and written to disk without holding the config lock; readers only wait for the swap.
+    pub(crate) fn apply_settings_patch(&self, patch: &SettingsPatch) -> SynkResult<SynkConfig> {
+        if let Some(level) = &patch.log_level {
+            if !LOG_LEVELS.contains(&level.as_str()) {
+                return Err(SynkError::Config(format!("unknown log level {level:?}")));
             }
         }
-        if let Some(v) = patch.receive_enabled {
-            cfg.clipboard.receive_enabled = v;
-        }
-        if let Some(v) = patch.send_enabled {
-            cfg.clipboard.send_enabled = v;
-        }
-        if let Some(v) = patch.allow_images {
-            cfg.clipboard.allow_images = v;
-        }
-        if let Some(v) = patch.max_image_mb {
-            cfg.clipboard.max_image_mb = v;
-        }
-        if let Some(v) = patch.otp_auto_clear_secs {
-            cfg.clipboard.otp_auto_clear_secs = v;
-        }
-        if let Some(v) = patch.remote_input_enabled {
-            cfg.input.remote_input_enabled = v;
-        }
-        if let Some(v) = patch.target_polling_hz {
-            cfg.input.target_polling_hz = v;
-        }
-        if let Some(v) = patch.pointer_sensitivity {
-            cfg.input.pointer_sensitivity = v;
-        }
-        if let Some(v) = patch.log_level {
-            synk_core::logging::set_runtime_level(&v);
-            cfg.logging.level = v;
-        }
+        let _one_at_a_time = lock(&self.settings_gate);
+        let current = self.config_snapshot();
+        let next = store::update(&self.config_path, &current, |cfg| {
+            if let Some(v) = patch.receive_enabled {
+                cfg.clipboard.receive_enabled = v;
+            }
+            if let Some(v) = patch.send_enabled {
+                cfg.clipboard.send_enabled = v;
+            }
+            if let Some(v) = patch.allow_images {
+                cfg.clipboard.allow_images = v;
+            }
+            if let Some(v) = patch.otp_auto_clear_secs {
+                cfg.clipboard.otp_auto_clear_secs = v;
+            }
+            if let Some(v) = patch.remote_input_enabled {
+                cfg.input.remote_input_enabled = v;
+            }
+            if let Some(v) = patch.pointer_sensitivity {
+                cfg.input.pointer_sensitivity = v;
+            }
+            if let Some(v) = patch.files_receive_enabled {
+                cfg.files.receive_enabled = v;
+            }
+            if let Some(v) = &patch.log_level {
+                cfg.logging.level.clone_from(v);
+            }
+        })?;
 
-        store::save(&self.config_path, &cfg)?;
-        Ok(cfg.clone())
+        *write_lock(&self.config) = next.clone();
+        self.input.set_enabled(next.input.remote_input_enabled);
+        self.input.set_sensitivity(next.input.pointer_sensitivity);
+        self.files_receive_enabled
+            .store(next.files.receive_enabled, Ordering::Relaxed);
+        if patch.log_level.is_some() {
+            synk_core::logging::set_runtime_level(&next.logging.level);
+        }
+        Ok(next)
     }
 }
 
-fn resolve_data_dir() -> PathBuf {
-    if let Ok(appdata) = std::env::var("APPDATA") {
-        return PathBuf::from(appdata).join("Synk");
-    }
-    PathBuf::from(".").join(".synk-data")
+/// Where this host's outbound transfer ids start: random and never 0, so a cancel for the phone's
+/// transfer never hits ours (the phone picks its own random start the same way).
+fn first_transfer_id() -> u64 {
+    u64::from_be_bytes(random_bytes::<8>()).max(1)
 }
 
-fn resolve_downloads_dir() -> PathBuf {
-    if let Ok(profile) = std::env::var("USERPROFILE") {
-        return PathBuf::from(profile).join("Downloads").join("Synk");
-    }
-    PathBuf::from(".").join("Downloads").join("Synk")
+/// The user's Downloads folder (wherever it was relocated to, else under the profile) plus `\Synk`.
+fn downloads_dir(known: Option<PathBuf>, profile: Option<OsString>) -> SynkResult<PathBuf> {
+    known
+        .or_else(|| profile.map(|p| PathBuf::from(p).join("Downloads")))
+        .map(|dir| dir.join("Synk"))
+        .ok_or_else(|| SynkError::Config("Windows did not name the Downloads folder".into()))
 }
+
+fn known_folder(id: &GUID) -> Option<PathBuf> {
+    let mut raw: *mut u16 = std::ptr::null_mut();
+    // SAFETY: on success `raw` points to a NUL-terminated wide string that is freed below.
+    unsafe {
+        let hr = SHGetKnownFolderPath(id, 0, std::ptr::null_mut(), &raw mut raw);
+        let path = (hr >= 0 && !raw.is_null()).then(|| {
+            let mut len = 0;
+            while *raw.add(len) != 0 {
+                len += 1;
+            }
+            PathBuf::from(OsString::from_wide(std::slice::from_raw_parts(raw, len)))
+        });
+        CoTaskMemFree(raw.cast());
+        path
+    }
+}
+
+/// What the one-time move of the old data folder did. It happens before the logger starts, so it
+/// is logged afterwards with `log`.
+#[derive(Debug)]
+pub(crate) enum LegacyMove {
+    Nothing,
+    Moved {
+        from: PathBuf,
+        to: PathBuf,
+    },
+    Copied {
+        from: PathBuf,
+        to: PathBuf,
+        old_removed: bool,
+    },
+    Failed(io::Error),
+}
+
+impl LegacyMove {
+    pub(crate) fn log(&self) {
+        match self {
+            Self::Nothing => {}
+            Self::Moved { from, to } => {
+                info!(from = %from.display(), to = %to.display(), "moved the Synk data folder");
+            }
+            Self::Copied {
+                from,
+                to,
+                old_removed,
+            } => {
+                info!(from = %from.display(), to = %to.display(), "copied the Synk data folder");
+                if !old_removed {
+                    warn!(path = %from.display(), "could not remove the old Synk data folder");
+                }
+            }
+            Self::Failed(err) => {
+                warn!(error = %err, "could not move the old Synk data folder; starting fresh");
+            }
+        }
+    }
+}
+
+/// One-time move of an existing data folder from `old` (Roaming) to `new` (Local). Does nothing
+/// unless `old` exists and `new` does not; `old` is left in place if only a copy was possible.
+#[expect(
+    clippy::suspicious_operation_groupings,
+    reason = "the comparison `old == new` is the intent: the move is skipped when both paths are the same"
+)]
+fn migrate_legacy_dir(old: &Path, new: &Path) -> io::Result<LegacyMove> {
+    if !old.is_dir() || new.exists() || old == new {
+        return Ok(LegacyMove::Nothing);
+    }
+    if let Some(parent) = new.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    if fs::rename(old, new).is_ok() {
+        return Ok(LegacyMove::Moved {
+            from: old.to_owned(),
+            to: new.to_owned(),
+        });
+    }
+    copy_dir(old, new).inspect_err(|_| {
+        let _ = fs::remove_dir_all(new);
+    })?;
+    Ok(LegacyMove::Copied {
+        from: old.to_owned(),
+        to: new.to_owned(),
+        old_removed: fs::remove_dir_all(old).is_ok(),
+    })
+}
+
+fn copy_dir(from: &Path, to: &Path) -> io::Result<()> {
+    fs::create_dir_all(to)?;
+    for entry in fs::read_dir(from)? {
+        let entry = entry?;
+        let target = to.join(entry.file_name());
+        if entry.file_type()?.is_dir() {
+            copy_dir(&entry.path(), &target)?;
+        } else {
+            fs::copy(entry.path(), target)?;
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests;
