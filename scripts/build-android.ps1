@@ -1,6 +1,8 @@
-# Builds Rust arm64-v8a `libsynk_ffi.so` + Android `aa.synk` APK using isolated `.toolchain/`.
+# Builds Rust arm64-v8a `libsynk_ffi.so` + the Android `aa.synk` release APK (minified, not debuggable,
+# signed with the debug key for sideloading) using isolated `.toolchain/`. Pass -Debug for a debug APK.
 param(
     [switch]$Install,
+    [switch]$Debug,
     [string]$Device = ""
 )
 
@@ -16,18 +18,20 @@ $env:JAVA_HOME = $jdkDir
 $env:GRADLE_USER_HOME = "$repoRoot\.toolchain\gradle-home"
 $env:PATH = "$repoRoot\.toolchain\cargo-bin\bin;$jdkDir\bin;$env:PATH"
 
+$variant = if ($Debug) { "debug" } else { "release" }
+
 Write-Host "[1/2] Building libsynk_ffi.so (arm64-v8a release)..." -ForegroundColor Cyan
 cargo ndk -t arm64-v8a -P 30 -o "crates\synk-android\app\src\main\jniLibs" build -p synk-ffi --release
 if ($LASTEXITCODE -ne 0) { Pop-Location; exit $LASTEXITCODE }
 
-Write-Host "[2/2] Assembling Android APK..." -ForegroundColor Cyan
+Write-Host "[2/2] Assembling Android $variant APK..." -ForegroundColor Cyan
 Push-Location "crates\synk-android"
-& $gradleBin assembleDebug --no-daemon
+& $gradleBin "assemble$($variant.Substring(0, 1).ToUpper() + $variant.Substring(1))" --no-daemon
 $gradleExit = $LASTEXITCODE
 Pop-Location
 if ($gradleExit -ne 0) { Pop-Location; exit $gradleExit }
 
-$apk = "$repoRoot\crates\synk-android\app\build\outputs\apk\debug\app-debug.apk"
+$apk = "$repoRoot\crates\synk-android\app\build\outputs\apk\$variant\app-$variant.apk"
 Write-Host "APK ready: $apk ($((Get-Item $apk).Length) bytes)" -ForegroundColor Green
 
 if ($Install) {

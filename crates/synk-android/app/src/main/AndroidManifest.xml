@@ -1,30 +1,40 @@
 <?xml version="1.0" encoding="utf-8"?>
-<manifest xmlns:android="http://schemas.android.com/apk/res/android">
+<manifest xmlns:android="http://schemas.android.com/apk/res/android"
+    xmlns:tools="http://schemas.android.com/tools">
 
-    <!-- LAN networking + Android 17 (API 37) explicit local-network permission -->
+    <!-- LAN networking. ACCESS_LOCAL_NETWORK only exists from API 37 and is requested at runtime there. -->
     <uses-permission android:name="android.permission.INTERNET" />
     <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
     <uses-permission android:name="android.permission.ACCESS_WIFI_STATE" />
+    <!-- Also satisfies the connectedDevice foreground-service prerequisite on Android 14+: do not remove. -->
     <uses-permission android:name="android.permission.CHANGE_WIFI_MULTICAST_STATE" />
     <uses-permission android:name="android.permission.ACCESS_LOCAL_NETWORK" />
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE_CONNECTED_DEVICE" />
     <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
     <uses-permission android:name="android.permission.WAKE_LOCK" />
+    <uses-permission android:name="android.permission.RECEIVE_BOOT_COMPLETED" />
+    <uses-permission android:name="android.permission.USE_BIOMETRIC" />
+    <!-- Android 15+ redacts OTP notifications for listeners unless this is granted (harmless otherwise). -->
+    <uses-permission android:name="android.permission.RECEIVE_SENSITIVE_NOTIFICATIONS" />
 
     <application
         android:name=".SynkApp"
         android:allowBackup="false"
+        android:dataExtractionRules="@xml/data_extraction_rules"
+        android:fullBackupContent="@xml/backup_rules"
         android:icon="@mipmap/ic_launcher"
         android:roundIcon="@mipmap/ic_launcher_round"
         android:label="Synk"
         android:supportsRtl="true"
         android:theme="@style/Theme.Synk">
 
-        <!-- Interactive Dashboard, Trackpad & Settings (protected by BiometricPrompt smart gate) -->
+        <!-- Devices, Trackpad & Settings (behind the unlock gate). Handles configuration changes itself
+             so rotation or a theme change keeps the current tab and the pairing dialog. -->
         <activity
             android:name=".ui.MainActivity"
             android:exported="true"
+            android:configChanges="orientation|screenSize|screenLayout|smallestScreenSize|uiMode|keyboard|keyboardHidden"
             android:launchMode="singleTask"
             android:windowSoftInputMode="adjustResize">
             <intent-filter>
@@ -33,7 +43,7 @@
             </intent-filter>
         </activity>
 
-        <!-- Channel 2: 1-tap "Copy to PC" in Android's native text-selection floating menu -->
+        <!-- Channel 2: "Copy to PC" in Android's text-selection menu -->
         <activity
             android:name=".clipboard.ProcessTextActivity"
             android:exported="true"
@@ -48,7 +58,7 @@
             </intent-filter>
         </activity>
 
-        <!-- Channel 3: Android Share Sheet for Images -> PC Clipboard & Files -> Downloads\Synk -->
+        <!-- Channel 3: share sheet. One image -> PC clipboard, other files -> Downloads\Synk, text -> PC clipboard -->
         <activity
             android:name=".clipboard.ShareReceiverActivity"
             android:exported="true"
@@ -56,38 +66,52 @@
             android:theme="@style/Theme.Synk.Transparent"
             android:excludeFromRecents="true"
             android:noHistory="true">
-            <intent-filter>
+            <intent-filter android:label="Copy image to PC">
                 <action android:name="android.intent.action.SEND" />
                 <category android:name="android.intent.category.DEFAULT" />
                 <data android:mimeType="image/*" />
             </intent-filter>
-            <intent-filter>
+            <intent-filter android:label="Copy text to PC">
                 <action android:name="android.intent.action.SEND" />
                 <category android:name="android.intent.category.DEFAULT" />
                 <data android:mimeType="text/plain" />
             </intent-filter>
-            <intent-filter>
+            <intent-filter android:label="Send to PC">
                 <action android:name="android.intent.action.SEND" />
+                <action android:name="android.intent.action.SEND_MULTIPLE" />
                 <category android:name="android.intent.category.DEFAULT" />
                 <data android:mimeType="*/*" />
             </intent-filter>
         </activity>
 
-        <!-- Channel 4: Transparent 50ms foreground focus grabber for Quick Settings Tile / Notification -->
+        <!-- Channel 4: transparent focus grabber (clipboard reads need focus) for the Quick Settings tile and notification button.
+             The empty task affinity puts it in a task of its own, so finishing returns to the app the user was in
+             instead of bringing MainActivity (or the unlock prompt) forward. -->
         <activity
             android:name=".clipboard.ClipboardGrabActivity"
             android:exported="false"
+            android:taskAffinity=""
             android:theme="@style/Theme.Synk.Transparent"
             android:excludeFromRecents="true"
             android:noHistory="true" />
 
-        <!-- Persistent LAN link + Wi-Fi low-latency lock + incoming Windows clipboard handler -->
+        <!-- Restarts the foreground service after a reboot if it was running before -->
+        <receiver
+            android:name=".service.BootReceiver"
+            android:exported="false">
+            <intent-filter>
+                <action android:name="android.intent.action.BOOT_COMPLETED" />
+            </intent-filter>
+        </receiver>
+
+        <!-- Persistent LAN link, engine event pump, reconnect, incoming Windows clipboard handler -->
         <service
             android:name=".service.SynkForegroundService"
             android:exported="false"
             android:foregroundServiceType="connectedDevice" />
 
-        <!-- Channel 1: Opt-in 0-tap SMS/Email OTP extractor -->
+        <!-- Channel 1: 0-tap SMS/Email OTP extractor. Needs the user's notification-access grant; the
+             "OTP auto-sync" setting enables and disables this component. -->
         <service
             android:name=".clipboard.OtpNotificationListener"
             android:exported="true"
@@ -96,6 +120,9 @@
             <intent-filter>
                 <action android:name="android.service.notification.NotificationListenerService" />
             </intent-filter>
+            <meta-data
+                android:name="android.service.notification.default_filter_types"
+                android:value="conversations|alerting" />
         </service>
 
         <!-- Quick Settings Tile for 1-tap clipboard push -->
@@ -108,6 +135,10 @@
             <intent-filter>
                 <action android:name="android.service.quicksettings.action.QS_TILE" />
             </intent-filter>
+            <!-- The tile has no state, so it does not need to be bound (and the process started) whenever the shade opens. -->
+            <meta-data
+                android:name="android.service.quicksettings.ACTIVE_TILE"
+                android:value="true" />
         </service>
 
         <!-- FileProvider so incoming Windows PNG images can be inserted into Android's clipboard -->
@@ -120,5 +151,11 @@
                 android:name="android.support.FILE_PROVIDER_PATHS"
                 android:resource="@xml/file_paths" />
         </provider>
+
+        <!-- Nothing here uses androidx.startup; keep its provider from running on every process start. -->
+        <provider
+            android:name="androidx.startup.InitializationProvider"
+            android:authorities="${applicationId}.androidx-startup"
+            tools:node="remove" />
     </application>
 </manifest>

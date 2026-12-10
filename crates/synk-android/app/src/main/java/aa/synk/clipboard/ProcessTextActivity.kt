@@ -1,35 +1,36 @@
 package aa.synk.clipboard
 
-import aa.synk.nativebridge.SynkNative
+import aa.synk.SynkApp
+import aa.synk.service.Outgoing
+import aa.synk.ui.Toasts
 import android.app.Activity
-import android.content.ClipData
-import android.content.ClipboardManager
 import android.content.Intent
 import android.os.Bundle
-import android.widget.Toast
 
 /**
- * Channel 2 (1 tap): Android native `ACTION_PROCESS_TEXT` toolbar action.
- *
- * Because this package is `aa.synk`, Android 17 ranks "Copy to PC" in the #1
- * third-party slot right below Google's system actions.
+ * Android's text-selection "Copy to PC" action (`ACTION_PROCESS_TEXT`). It sends the selected
+ * text to the PC clipboard and nothing else: the Android clipboard is left alone and no text is
+ * returned to the calling app. The text is flagged sensitive when it reads like a one-time code
+ * message or is a bare 6 or 8 digit code. Without a session it is sent once the service has
+ * connected to the paired PC.
  */
 class ProcessTextActivity : Activity() {
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
 
         val selected = intent?.getCharSequenceExtra(Intent.EXTRA_PROCESS_TEXT)?.toString()?.trim()
         if (!selected.isNullOrEmpty()) {
-            // Mirror locally on Android clipboard AND push straight to Windows.
-            val cm = getSystemService(ClipboardManager::class.java)
-            cm?.setPrimaryClip(ClipData.newPlainText("Synk", selected))
-
-            val isLikelyOtp = selected.length in 4..8 && selected.all { it.isDigit() }
-            val sent = SynkNative.sendClipboardText(selected, isLikelyOtp)
-            val msg = if (sent) "Copied to PC" else "Synk PC not connected"
-            Toast.makeText(applicationContext, msg, Toast.LENGTH_SHORT).show()
+            val app = application as SynkApp
+            if (app.ensureEngine()) {
+                val outcome = app.outbound.send(Outgoing.Text(selected, OtpExtractor.looksLikeOtp(selected)))
+                Toasts.show(this, ShareSummary.text(outcome, "Copied to PC"))
+            } else {
+                Toasts.show(this, "Synk could not start")
+            }
         }
 
+        setResult(RESULT_CANCELED)
         finish()
     }
 }

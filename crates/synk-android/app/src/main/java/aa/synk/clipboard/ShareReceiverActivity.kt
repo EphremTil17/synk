@@ -1,107 +1,144 @@
 package aa.synk.clipboard
 
-import aa.synk.nativebridge.SynkNative
+import aa.synk.SynkApp
+import aa.synk.service.Outbound
+import aa.synk.service.Outgoing
+import aa.synk.ui.Toasts
 import android.app.Activity
 import android.content.Intent
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
-import android.provider.OpenableColumns
-import android.widget.Toast
+import android.os.ParcelFileDescriptor
 import java.util.concurrent.Executors
 
 /**
- * Channel 3 (2 taps): Android Share Sheet receiver.
+ * Android share-sheet receiver (exported, so it treats every intent as untrusted input).
  *
- * - Images (image MIME types): pushed straight to Windows clipboard (PNG + CF_DIB, sanitized in Rust)
- * - Plain text: pushed straight to Windows clipboard
- * - Other media/files: streamed in 64 KB chunks with SHA-256 verification to `Downloads\Synk`
+ * - One image: copied to the PC clipboard.
+ * - Any other file, or several files: saved on the PC.
+ * - Text without a file: copied to the PC clipboard.
+ *
+ * Only `content://` URIs from other apps are read (never `file://`, never our own provider).
+ * Provider access happens off the main thread. Each stream is opened as a file descriptor
+ * before the activity finishes, so the share's temporary URI grant cannot expire mid-read; the
+ * descriptor is then handed to [Outbound], which gives it to the Rust engine (or holds it while
+ * the PC connects). Nothing is read into memory, and a share reports one summary toast.
  */
 class ShareReceiverActivity : Activity() {
 
     companion object {
-        private val ioExecutor = Executors.newSingleThreadExecutor()
-        private const val MAX_CLIPBOARD_IMAGE_BYTES = 25 * 1024 * 1024
-        private const val MAX_DIRECT_FILE_BYTES = 150 * 1024 * 1024
+        private val io = Executors.newSingleThreadExecutor()
     }
+
+    private class Item(val pfd: ParcelFileDescriptor, val name: String, val isImage: Boolean)
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
 
-        val incoming = intent
-        if (incoming?.action != Intent.ACTION_SEND) {
+        val shared = intent
+        val action = shared?.action
+        if (shared == null || (action != Intent.ACTION_SEND && action != Intent.ACTION_SEND_MULTIPLE)) {
             finish()
             return
         }
 
-        val mime = incoming.type.orEmpty()
-        if (mime == "text/plain") {
-            val text = incoming.getStringExtra(Intent.EXTRA_TEXT)
-            if (!text.isNullOrEmpty()) {
-                val ok = SynkNative.sendClipboardText(text, false)
-                showToast(if (ok) "Text copied to PC" else "Synk PC not connected")
+        val app = application as SynkApp
+        if (!app.ensureEngine()) {
+            Toasts.show(this, "Synk could not start")
+            finish()
+            return
+        }
+
+        val streams = streamUris(shared)
+        val acceptable = streams.filter { UriPolicy.isAcceptable(it.scheme, it.authority) }
+        if (streams.isNotEmpty() && acceptable.isEmpty()) {
+            Toasts.show(this, "That item can't be shared to Synk")
+            finish()
+            return
+        }
+
+        if (acceptable.isEmpty()) {
+            val text = shared.getCharSequenceExtra(Intent.EXTRA_TEXT)?.toString()
+            if (text.isNullOrEmpty()) {
+                Toasts.show(this, "Nothing to send")
+                finish()
+                return
             }
-            finish()
-            return
-        }
-
-        val uri: Uri? = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-            incoming.getParcelableExtra(Intent.EXTRA_STREAM, Uri::class.java)
-        } else {
-            @Suppress("DEPRECATION")
-            incoming.getParcelableExtra(Intent.EXTRA_STREAM)
-        }
-
-        if (uri == null) {
-            finish()
+            io.execute {
+                sendText(text)
+                runOnUiThread { finish() }
+            }
             return
         }
 
         val resolver = contentResolver
-        val fileName = queryFileName(uri) ?: "shared_file"
-        val isImage = mime.startsWith("image/")
-
-        ioExecutor.execute {
+        val intentMime = shared.type.orEmpty()
+        val multiple = action == Intent.ACTION_SEND_MULTIPLE
+        io.execute {
+            // Open everything first, while the activity (and with it the URI grant) is alive. The
+            // activity stays up until the send is handed over: while it is visible Android lets the
+            // app start the foreground service that connects to the PC.
+            val items = acceptable.map { uri ->
+                FdSender.open(resolver, uri)?.let { pfd ->
+                    val mime = resolver.getType(uri) ?: intentMime
+                    Item(pfd, FdSender.displayName(resolver, uri, mime), isImage = !multiple && mime.startsWith("image/"))
+                }
+            }
             try {
-                val bytes = resolver.openInputStream(uri)?.use { it.readBytes() }
-                if (bytes == null || bytes.isEmpty()) {
-                    showToast("Could not read shared item")
-                    return@execute
-                }
-
-                val sent = if (isImage && bytes.size <= MAX_CLIPBOARD_IMAGE_BYTES) {
-                    SynkNative.sendClipboardImage(bytes)
-                } else if (bytes.size <= MAX_DIRECT_FILE_BYTES) {
-                    SynkNative.sendFileBytes(fileName, bytes)
-                } else {
-                    showToast("File exceeds 150 MB limit")
-                    return@execute
-                }
-
-                val label = when {
-                    !sent -> "Synk PC not connected"
-                    isImage -> "Image copied to PC clipboard"
-                    else -> "Sent $fileName to PC"
-                }
-                showToast(label)
-            } catch (err: Exception) {
-                showToast("Share failed: ${err.message}")
+                sendAll(items)
+            } finally {
+                runOnUiThread { finish() }
             }
         }
-
-        finish()
     }
 
-    private fun queryFileName(uri: Uri): String? {
-        return contentResolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)
-            ?.use { cursor ->
-                if (cursor.moveToFirst()) cursor.getString(0) else null
-            }
+    private fun sendText(text: String) {
+        val outcome = (application as SynkApp).outbound.send(Outgoing.Text(text, OtpExtractor.looksLikeOtp(text)))
+        Toasts.show(this, ShareSummary.text(outcome, "Text copied to PC"))
     }
 
-    private fun showToast(message: String) {
-        runOnUiThread {
-            Toast.makeText(applicationContext, message, Toast.LENGTH_SHORT).show()
+    // An item that could not be opened is null. Outbound owns each descriptor once it has the item.
+    private fun sendAll(items: List<Item?>) {
+        val first = items.firstOrNull { it != null }
+        if (first == null) {
+            Toasts.show(this, "Could not read the shared item")
+            return
         }
+        val outbound = (application as SynkApp).outbound
+        val outcomes = ArrayList<Outbound.Outcome>(items.size)
+        try {
+            for (item in items) {
+                outcomes += when {
+                    item == null -> Outbound.Outcome.REJECTED
+                    item.isImage -> outbound.send(Outgoing.Image(item.pfd))
+                    else -> outbound.send(Outgoing.File(item.name, item.pfd))
+                }
+            }
+        } catch (err: Exception) {
+            items.drop(outcomes.size).forEach { it?.pfd?.close() }
+            Toasts.show(this, "Share failed: ${err.message}")
+            return
+        }
+        Toasts.show(this, ShareSummary.message(outcomes, first.name, first.isImage))
     }
+
+    private fun streamUris(shared: Intent): List<Uri> =
+        if (shared.action == Intent.ACTION_SEND_MULTIPLE) {
+            val list = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                shared.getParcelableArrayListExtra(Intent.EXTRA_STREAM, Uri::class.java)
+            } else {
+                @Suppress("DEPRECATION")
+                shared.getParcelableArrayListExtra(Intent.EXTRA_STREAM)
+            }
+            list.orEmpty()
+        } else {
+            val single = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                shared.getParcelableExtra(Intent.EXTRA_STREAM, Uri::class.java)
+            } else {
+                @Suppress("DEPRECATION")
+                shared.getParcelableExtra(Intent.EXTRA_STREAM)
+            }
+            listOfNotNull(single)
+        }
 }

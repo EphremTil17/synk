@@ -3,29 +3,50 @@ package aa.synk.trackpad
 import aa.synk.nativebridge.SynkNative
 import aa.synk.ui.components.SynkTheme
 import android.content.Context
+import android.graphics.Bitmap
+import android.graphics.BitmapShader
 import android.graphics.Canvas
 import android.graphics.Color
+import android.graphics.Matrix
 import android.graphics.Paint
 import android.graphics.Path
 import android.graphics.RadialGradient
 import android.graphics.RectF
 import android.graphics.Shader
+import android.os.Build
+import android.view.Choreographer
 import android.view.HapticFeedbackConstants
 import android.view.MotionEvent
 import android.view.View
-import kotlin.math.abs
-import kotlin.math.roundToInt
+import kotlin.math.ceil
 
 /**
- * Precision matte-black touch surface feeding Android's full digitizer sample stream
- * (including `MotionEvent` historical points) directly into Rust ChaCha20-Poly1305 UDP.
+ * Matte-black touch surface. Every digitizer sample, including the historical ones batched
+ * into a MotionEvent, goes to [TrackpadGestures] with its own timestamp and straight on to
+ * the Rust UDP sender. Gestures request unbuffered dispatch so samples arrive as the
+ * digitizer produces them instead of once per frame.
  *
- * Boundary guarantee: pointer movement and touch aura are strictly bound inside the
- * precision trackpad rectangle; sliding past any edge cuts off input immediately.
+ * Motion is strictly bound to the pad rectangle: sliding past an edge cuts input off, and
+ * re-entering re-anchors without a jump. A fast two-finger scroll keeps coasting, one step per
+ * frame, until it slows down, a touch starts, the link refuses a packet or the view goes away.
  */
 class TrackpadView(context: Context) : View(context) {
 
-    var onTelemetryUpdate: ((packetsPerSec: Int) -> Unit)? = null
+    private val density = resources.displayMetrics.density
+
+    private val gestures = TrackpadGestures(
+        density,
+        PointerSink { dx8, dy8, wheelX, wheelY, timeNanos ->
+            SynkNative.sendPointer(dx8, dy8, wheelX, wheelY, timeNanos)
+        },
+        Buttons.state,
+    )
+
+    private val flingFrame = object : Choreographer.FrameCallback {
+        override fun doFrame(frameTimeNanos: Long) {
+            if (gestures.flingStep(frameTimeNanos)) Choreographer.getInstance().postFrameCallback(this)
+        }
+    }
 
     private val fillPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
         color = Color.parseColor("#0F0F0F")
@@ -36,15 +57,6 @@ class TrackpadView(context: Context) : View(context) {
         color = Color.parseColor("#222222")
         style = Paint.Style.STROKE
         strokeWidth = SynkTheme.dp(context, 1).toFloat()
-    }
-
-    private val dotPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-        color = Color.parseColor("#1D1D1D")
-        style = Paint.Style.FILL
-    }
-
-    private val glowPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-        style = Paint.Style.FILL
     }
 
     private val hintTitlePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
@@ -62,28 +74,43 @@ class TrackpadView(context: Context) : View(context) {
     }
 
     private val boundsRect = RectF()
+    private val dotRect = RectF()
     private val clipPath = Path()
     private val cornerRadius = SynkTheme.dp(context, 18).toFloat()
     private val dotSpacing = SynkTheme.dp(context, 24).toFloat()
-    private val dotRadius = SynkTheme.dp(context, 1).toFloat() * 1.1f
     private val glowRadius = SynkTheme.dp(context, 72).toFloat()
+
+    // One dot per tile, repeated by a shader: the whole grid is a single draw call.
+    private val dotPaint = Paint().apply {
+        val tile = Bitmap.createBitmap(dotSpacing.toInt(), dotSpacing.toInt(), Bitmap.Config.ARGB_8888)
+        val dotPaintInTile = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = Color.parseColor("#1D1D1D") }
+        Canvas(tile).drawCircle(tile.width / 2f, tile.height / 2f, SynkTheme.dp(context, 1) * 1.1f, dotPaintInTile)
+        shader = BitmapShader(tile, Shader.TileMode.REPEAT, Shader.TileMode.REPEAT).apply {
+            setLocalMatrix(Matrix().apply { setTranslate(dotSpacing / 2f, dotSpacing / 2f) })
+        }
+    }
+
+    // Centred on the origin and moved with canvas.translate, so nothing is allocated per frame.
+    private val glowPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        style = Paint.Style.FILL
+        shader = RadialGradient(
+            0f,
+            0f,
+            glowRadius,
+            Color.argb(38, 255, 255, 255),
+            Color.TRANSPARENT,
+            Shader.TileMode.CLAMP,
+        )
+    }
 
     private var activeTouch = false
     private var outOfBounds = false
     private var touchX = 0f
     private var touchY = 0f
 
-    private var lastX = 0f
-    private var lastY = 0f
-    private var downTimeMs = 0L
-    private var maxPointers = 0
-    private var movedDistance = 0f
-
-    private var remX = 0f
-    private var remY = 0f
-
-    private var windowStartMs = System.currentTimeMillis()
-    private var packetsInWindow = 0
+    init {
+        isSoundEffectsEnabled = false
+    }
 
     override fun onSizeChanged(w: Int, h: Int, oldw: Int, oldh: Int) {
         super.onSizeChanged(w, h, oldw, oldh)
@@ -91,39 +118,27 @@ class TrackpadView(context: Context) : View(context) {
         boundsRect.set(inset, inset, w - inset, h - inset)
         clipPath.reset()
         clipPath.addRoundRect(boundsRect, cornerRadius, cornerRadius, Path.Direction.CW)
+
+        // Dots sit at multiples of the spacing, from one spacing in until 0.6 spacing short of the edge.
+        val lastCol = ceil(w / dotSpacing - 0.6f).toInt() - 1
+        val lastRow = ceil(h / dotSpacing - 0.6f).toInt() - 1
+        if (lastCol >= 1 && lastRow >= 1) {
+            dotRect.set(dotSpacing / 2f, dotSpacing / 2f, dotSpacing * lastCol + dotSpacing / 2f, dotSpacing * lastRow + dotSpacing / 2f)
+        } else {
+            dotRect.setEmpty()
+        }
     }
 
     override fun onDraw(canvas: Canvas) {
-        super.onDraw(canvas)
-        val save = canvas.save()
-        canvas.clipPath(clipPath)
-
         canvas.drawRoundRect(boundsRect, cornerRadius, cornerRadius, fillPaint)
+        if (!dotRect.isEmpty) canvas.drawRect(dotRect, dotPaint)
 
-        // Subtle precision micro-dot matrix
-        val startX = dotSpacing
-        val startY = dotSpacing
-        var y = startY
-        while (y < height - dotSpacing * 0.6f) {
-            var x = startX
-            while (x < width - dotSpacing * 0.6f) {
-                canvas.drawCircle(x, y, dotRadius, dotPaint)
-                x += dotSpacing
-            }
-            y += dotSpacing
-        }
-
-        // Soft radial touch aura clipped cleanly inside the rounded pad boundary
         if (activeTouch && !outOfBounds) {
-            glowPaint.shader = RadialGradient(
-                touchX,
-                touchY,
-                glowRadius,
-                Color.argb(38, 255, 255, 255),
-                Color.TRANSPARENT,
-                Shader.TileMode.CLAMP,
-            )
-            canvas.drawCircle(touchX, touchY, glowRadius, glowPaint)
+            val save = canvas.save()
+            canvas.clipPath(clipPath)
+            canvas.translate(touchX, touchY)
+            canvas.drawCircle(0f, 0f, glowRadius, glowPaint)
+            canvas.restoreToCount(save)
         } else {
             val cy = height / 2f
             canvas.drawText("Precision Trackpad", width / 2f, cy - SynkTheme.dp(context, 6), hintTitlePaint)
@@ -135,103 +150,71 @@ class TrackpadView(context: Context) : View(context) {
             )
         }
 
-        canvas.restoreToCount(save)
         canvas.drawRoundRect(boundsRect, cornerRadius, cornerRadius, borderPaint)
     }
 
     override fun onTouchEvent(event: MotionEvent): Boolean {
         when (event.actionMasked) {
             MotionEvent.ACTION_DOWN -> {
+                stopFling()
                 if (!isInsideBounds(event.x, event.y)) {
                     activeTouch = false
                     outOfBounds = true
                     return false
                 }
+                requestUnbufferedDispatch(event)
                 activeTouch = true
                 outOfBounds = false
                 touchX = event.x
                 touchY = event.y
-                lastX = event.x
-                lastY = event.y
-                downTimeMs = event.eventTime
-                maxPointers = 1
-                movedDistance = 0f
-                remX = 0f
-                remY = 0f
+                gestures.down(event.x, event.y, event.eventTime)
                 parent?.requestDisallowInterceptTouchEvent(true)
                 invalidate()
                 return true
             }
 
             MotionEvent.ACTION_POINTER_DOWN -> {
-                if (!isInsideBounds(event.x, event.y)) return true
-                if (event.pointerCount > maxPointers) {
-                    maxPointers = event.pointerCount
-                }
-                lastX = event.x
-                lastY = event.y
+                reanchor(event, skip = -1)
+                return true
+            }
+
+            MotionEvent.ACTION_POINTER_UP -> {
+                reanchor(event, skip = event.actionIndex)
                 return true
             }
 
             MotionEvent.ACTION_MOVE -> {
-                if (event.pointerCount >= 2) {
-                    if (!isInsideBounds(event.x, event.y)) {
-                        outOfBounds = true
-                        remX = 0f
-                        remY = 0f
-                        invalidate()
-                        return true
+                val wasOutside = outOfBounds
+                val count = event.pointerCount
+                for (h in 0 until event.historySize) {
+                    var sumX = 0f
+                    var sumY = 0f
+                    for (p in 0 until count) {
+                        sumX += event.getHistoricalX(p, h)
+                        sumY += event.getHistoricalY(p, h)
                     }
-                    if (outOfBounds) {
-                        outOfBounds = false
-                        lastX = event.x
-                        lastY = event.y
-                        return true
-                    }
-                    val dy = event.y - lastY
-                    val dx = event.x - lastX
-                    lastX = event.x
-                    lastY = event.y
-                    touchX = event.x
-                    touchY = event.y
-                    movedDistance += abs(dx) + abs(dy)
-
-                    val scrollY = (dy * 3.2f).roundToInt().coerceIn(-3000, 3000).toShort()
-                    val scrollX = (-dx * 2.5f).roundToInt().coerceIn(-3000, 3000).toShort()
-                    if (scrollX.toInt() != 0 || scrollY.toInt() != 0) {
-                        emitUdp(0, 0, scrollX, scrollY)
-                    }
-                    invalidate()
-                    return true
+                    sample(sumX / count, sumY / count, count, historicalNanos(event, h))
                 }
+                sample(centroidX(event, -1), centroidY(event, -1), count, currentNanos(event))
 
-                // Unpack ALL batched historical samples while strictly enforcing trackpad boundaries.
-                val historySize = event.historySize
-                for (h in 0 until historySize) {
-                    processMoveSample(event.getHistoricalX(0, h), event.getHistoricalY(0, h))
-                }
-                processMoveSample(event.x, event.y)
-                invalidate()
+                // One redraw per event, and none while the finger stays outside the pad.
+                if (!(wasOutside && outOfBounds)) invalidate()
                 return true
             }
 
             MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
-                val wasInside = !outOfBounds && isInsideBounds(event.x, event.y)
+                val cancelled = event.actionMasked == MotionEvent.ACTION_CANCEL
                 activeTouch = false
+                val clicked = gestures.up(event.eventTime, cancelled, isInsideBounds(event.x, event.y))
                 outOfBounds = false
-                val duration = event.eventTime - downTimeMs
-                if (event.actionMasked == MotionEvent.ACTION_UP && wasInside && duration < 220L && movedDistance < 24f) {
+                if (!cancelled && gestures.startFling(currentNanos(event))) {
+                    Choreographer.getInstance().postFrameCallback(flingFrame)
+                }
+                if (clicked) {
                     performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK)
-                    if (maxPointers >= 2) {
-                        SynkNative.sendMouseButton(SynkNative.BTN_RIGHT_DOWN)
-                        SynkNative.sendMouseButton(SynkNative.BTN_RIGHT_UP)
-                    } else {
-                        SynkNative.sendMouseButton(SynkNative.BTN_LEFT_DOWN)
-                        SynkNative.sendMouseButton(SynkNative.BTN_LEFT_UP)
-                    }
+                    performClick()
                 }
                 invalidate()
-                performClick()
                 return true
             }
         }
@@ -240,67 +223,80 @@ class TrackpadView(context: Context) : View(context) {
 
     override fun performClick(): Boolean = super.performClick()
 
+    override fun onDetachedFromWindow() {
+        Choreographer.getInstance().removeFrameCallback(flingFrame)
+        gestures.abort()
+        super.onDetachedFromWindow()
+    }
+
+    private fun stopFling() {
+        Choreographer.getInstance().removeFrameCallback(flingFrame)
+        gestures.stopFling()
+    }
+
+    private fun sample(x: Float, y: Float, count: Int, timeNanos: Long) {
+        val inside = isInsideBounds(x, y)
+        outOfBounds = !inside
+        if (inside) {
+            touchX = x
+            touchY = y
+        }
+        gestures.move(x, y, count, inside, timeNanos)
+    }
+
+    private fun reanchor(event: MotionEvent, skip: Int) {
+        val x = centroidX(event, skip)
+        val y = centroidY(event, skip)
+        val remaining = event.pointerCount - (if (skip >= 0) 1 else 0)
+        val inside = isInsideBounds(x, y)
+        outOfBounds = !inside
+        if (inside) {
+            touchX = x
+            touchY = y
+        }
+        gestures.pointerCountChanged(x, y, remaining, inside)
+    }
+
+    private fun centroidX(event: MotionEvent, skip: Int): Float {
+        var sum = 0f
+        var n = 0
+        for (i in 0 until event.pointerCount) {
+            if (i == skip) continue
+            sum += event.getX(i)
+            n++
+        }
+        return sum / n
+    }
+
+    private fun centroidY(event: MotionEvent, skip: Int): Float {
+        var sum = 0f
+        var n = 0
+        for (i in 0 until event.pointerCount) {
+            if (i == skip) continue
+            sum += event.getY(i)
+            n++
+        }
+        return sum / n
+    }
+
+    private fun currentNanos(event: MotionEvent): Long =
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+            event.eventTimeNanos
+        } else {
+            event.eventTime * 1_000_000L
+        }
+
+    private fun historicalNanos(event: MotionEvent, index: Int): Long =
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+            event.getHistoricalEventTimeNanos(index)
+        } else {
+            event.getHistoricalEventTime(index) * 1_000_000L
+        }
+
     private fun isInsideBounds(x: Float, y: Float): Boolean {
         return x >= boundsRect.left &&
             x <= boundsRect.right &&
             y >= boundsRect.top &&
             y <= boundsRect.bottom
-    }
-
-    private fun processMoveSample(x: Float, y: Float) {
-        if (!isInsideBounds(x, y)) {
-            // Immediately cut off pointer movement once touch exits the trackpad boundary.
-            outOfBounds = true
-            remX = 0f
-            remY = 0f
-            return
-        }
-
-        touchX = x
-        touchY = y
-
-        // Re-anchor cleanly if finger re-enters without sending a jump delta.
-        if (outOfBounds) {
-            outOfBounds = false
-            lastX = x
-            lastY = y
-            remX = 0f
-            remY = 0f
-            return
-        }
-
-        val rawDx = (x - lastX) + remX
-        val rawDy = (y - lastY) + remY
-        lastX = x
-        lastY = y
-
-        val ix = rawDx.toInt()
-        val iy = rawDy.toInt()
-        remX = rawDx - ix
-        remY = rawDy - iy
-        movedDistance += abs(rawDx) + abs(rawDy)
-
-        if (ix != 0 || iy != 0) {
-            emitUdp(
-                ix.coerceIn(-4000, 4000).toShort(),
-                iy.coerceIn(-4000, 4000).toShort(),
-                0,
-                0,
-            )
-        }
-    }
-
-    private fun emitUdp(dx: Short, dy: Short, scrollX: Short, scrollY: Short) {
-        if (SynkNative.sendPointerDelta(dx, dy, scrollX, scrollY)) {
-            packetsInWindow += 1
-        }
-        val now = System.currentTimeMillis()
-        val elapsed = now - windowStartMs
-        if (elapsed >= 500L) {
-            val hz = ((packetsInWindow * 1000L) / elapsed).toInt()
-            packetsInWindow = 0
-            windowStartMs = now
-            onTelemetryUpdate?.invoke(hz)
-        }
     }
 }

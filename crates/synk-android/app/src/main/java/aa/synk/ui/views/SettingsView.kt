@@ -102,7 +102,7 @@ object SettingsView {
                 ctx = ctx,
                 iconRes = R.drawable.ic_clipboard,
                 title = "Share bug report",
-                subtitle = "Email or save redacted trace log (no keys/clipboard)",
+                subtitle = "Email or save the trace log (it never contains keys or clipboard text)",
                 badge = "Export",
                 onClick = { shareBugReport(ctx) },
             ),
@@ -123,7 +123,7 @@ object SettingsView {
         val intent = Intent(Intent.ACTION_SEND).apply {
             type = "text/plain"
             putExtra(Intent.EXTRA_SUBJECT, "Synk Android Bug Report")
-            putExtra(Intent.EXTRA_TEXT, "Attached redacted Synk diagnostic log.")
+            putExtra(Intent.EXTRA_TEXT, "Attached Synk diagnostic log (it never contains keys or clipboard text).")
             putExtra(Intent.EXTRA_STREAM, uri)
             addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
         }

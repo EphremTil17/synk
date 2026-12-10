@@ -1,6 +1,7 @@
 package aa.synk.ui.views
 
 import aa.synk.nativebridge.SynkNative
+import aa.synk.trackpad.Buttons
 import aa.synk.trackpad.StreamingKeyEditText
 import aa.synk.trackpad.TrackpadView
 import aa.synk.ui.components.SynkRows
@@ -9,22 +10,22 @@ import android.content.Context
 import android.graphics.drawable.GradientDrawable
 import android.text.InputType
 import android.view.Gravity
-import android.view.HapticFeedbackConstants
 import android.view.View
 import android.view.ViewGroup
 import android.view.inputmethod.InputMethodManager
 import android.widget.LinearLayout
 
 /**
- * Full-height precision trackpad + tactile click pads + live-streaming keyboard bar.
+ * Full-height precision trackpad, press-and-hold mouse buttons, and a live-streaming keyboard bar.
  *
- * The typing bar rises flush above Gboard when focused (via IME window insets in MainActivity)
- * and streams keystrokes, swipe typing, autocorrect, and voice dictation automatically—no
- * dedicated Send button needed.
+ * The buttons press on touch-down and release on touch-up, so holding one while moving a
+ * finger on the pad drags. The typing bar rises flush above the keyboard when focused (via IME
+ * window insets in MainActivity) and streams keystrokes, swipe typing, autocorrect and voice
+ * dictation automatically, with no Send button.
  */
 object TrackpadScreen {
 
-    fun build(ctx: Context, onTelemetryUpdate: (Int) -> Unit): View {
+    fun build(ctx: Context): View {
         val col = LinearLayout(ctx).apply {
             orientation = LinearLayout.VERTICAL
             layoutParams = ViewGroup.LayoutParams(
@@ -54,9 +55,10 @@ object TrackpadScreen {
                 0,
                 1f,
             )
-            this.onTelemetryUpdate = onTelemetryUpdate
+            // The phone is a remote control here: the screen must not sleep while the pad is shown.
+            keepScreenOn = true
+            // A tap on the pad dismisses the soft keyboard if it is open.
             setOnClickListener {
-                // Tapping the trackpad dismisses the soft keyboard cleanly if open.
                 if (keyInput.hasFocus()) {
                     keyInput.clearFocus()
                     val imm = ctx.getSystemService(Context.INPUT_METHOD_SERVICE) as? InputMethodManager
@@ -66,36 +68,15 @@ object TrackpadScreen {
         }
         col.addView(pad)
 
-        // Tactile Left / Right mouse buttons
         val clickRow = LinearLayout(ctx).apply {
             orientation = LinearLayout.HORIZONTAL
             setPadding(0, SynkTheme.dp(ctx, 10), 0, SynkTheme.dp(ctx, 10))
         }
-        clickRow.addView(
-            SynkRows.secondaryButton(ctx, "Left Click") { }.apply {
-                setOnClickListener {
-                    performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK)
-                    SynkNative.sendMouseButton(SynkNative.BTN_LEFT_DOWN)
-                    SynkNative.sendMouseButton(SynkNative.BTN_LEFT_UP)
-                }
-                layoutParams = LinearLayout.LayoutParams(0, SynkTheme.dp(ctx, 46), 1f).apply {
-                    marginEnd = SynkTheme.dp(ctx, 8)
-                }
-            },
-        )
-        clickRow.addView(
-            SynkRows.secondaryButton(ctx, "Right Click") { }.apply {
-                setOnClickListener {
-                    performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK)
-                    SynkNative.sendMouseButton(SynkNative.BTN_RIGHT_DOWN)
-                    SynkNative.sendMouseButton(SynkNative.BTN_RIGHT_UP)
-                }
-                layoutParams = LinearLayout.LayoutParams(0, SynkTheme.dp(ctx, 46), 1f)
-            },
-        )
+        clickRow.addView(mouseButton(ctx, "Left", SynkNative.BUTTON_LEFT, endMargin = 8))
+        clickRow.addView(mouseButton(ctx, "Middle", SynkNative.BUTTON_MIDDLE, endMargin = 8))
+        clickRow.addView(mouseButton(ctx, "Right", SynkNative.BUTTON_RIGHT, endMargin = 0))
         col.addView(clickRow)
 
-        // Sleek floating live-streaming keyboard bar (rises directly above Gboard when focused)
         val keyBar = LinearLayout(ctx).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
@@ -108,7 +89,6 @@ object TrackpadScreen {
             )
         }
 
-        // Subtle live streaming indicator dot
         keyBar.addView(View(ctx).apply {
             val size = SynkTheme.dp(ctx, 7)
             layoutParams = LinearLayout.LayoutParams(size, size)
@@ -119,10 +99,7 @@ object TrackpadScreen {
         })
         keyBar.addView(keyInput)
         keyBar.addView(
-            SynkRows.secondaryButton(ctx, "⌫") {
-                SynkNative.sendVirtualKey(0x08, true)
-                SynkNative.sendVirtualKey(0x08, false)
-            }.apply {
+            SynkRows.secondaryButton(ctx, "⌫") { keyInput.sendBackspace() }.apply {
                 setPadding(SynkTheme.dp(ctx, 12), SynkTheme.dp(ctx, 8), SynkTheme.dp(ctx, 12), SynkTheme.dp(ctx, 8))
                 layoutParams = LinearLayout.LayoutParams(
                     ViewGroup.LayoutParams.WRAP_CONTENT,
@@ -133,16 +110,25 @@ object TrackpadScreen {
             },
         )
         keyBar.addView(
-            SynkRows.secondaryButton(ctx, "↵") {
-                SynkNative.sendVirtualKey(0x0D, true)
-                SynkNative.sendVirtualKey(0x0D, false)
-                keyInput.clearLocalBufferSilently()
-            }.apply {
+            SynkRows.secondaryButton(ctx, "↵") { keyInput.sendEnter() }.apply {
                 setPadding(SynkTheme.dp(ctx, 12), SynkTheme.dp(ctx, 8), SynkTheme.dp(ctx, 12), SynkTheme.dp(ctx, 8))
             },
         )
 
         col.addView(keyBar)
         return col
+    }
+
+    private fun mouseButton(ctx: Context, label: String, bit: Int, endMargin: Int): View {
+        return SynkRows.holdButton(
+            ctx,
+            label,
+            onPress = { Buttons.state.press(bit) },
+            onRelease = { Buttons.state.release(bit) },
+        ).apply {
+            layoutParams = LinearLayout.LayoutParams(0, SynkTheme.dp(ctx, 46), 1f).apply {
+                marginEnd = SynkTheme.dp(ctx, endMargin)
+            }
+        }
     }
 }

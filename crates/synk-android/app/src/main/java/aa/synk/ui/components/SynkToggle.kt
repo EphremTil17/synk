@@ -41,21 +41,16 @@ class SynkToggle(
         isFocusable = true
         setOnClickListener {
             performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK)
-            setChecked(!isChecked, animate = true)
+            setChecked(!isChecked)
             onToggle(isChecked)
         }
     }
 
-    fun setChecked(checked: Boolean, animate: Boolean) {
+    private fun setChecked(checked: Boolean) {
         if (isChecked == checked) return
         isChecked = checked
         animator?.cancel()
         val target = if (checked) 1f else 0f
-        if (!animate) {
-            progress = target
-            invalidate()
-            return
-        }
         animator = ValueAnimator.ofFloat(progress, target).apply {
             duration = 190L
             interpolator = DecelerateInterpolator(1.6f)

@@ -1,46 +1,61 @@
 package aa.synk.security
 
 import aa.synk.SynkApp
-import androidx.biometric.BiometricManager
-import androidx.biometric.BiometricPrompt
-import androidx.core.content.ContextCompat
-import androidx.fragment.app.FragmentActivity
+import android.app.Activity
+import android.hardware.biometrics.BiometricManager
+import android.hardware.biometrics.BiometricPrompt
+import android.os.CancellationSignal
 
 /**
- * Smart BiometricPrompt gate for interactive UI (`MainActivity`) only.
+ * Unlock gate for the interactive UI (`MainActivity`) only, using the platform prompt.
  *
- * Headless background components (OTP extractor, PROCESS_TEXT, Share Sheet, ForegroundService)
- * bypass this gate intentionally so background sync and sharing stay zero-friction.
+ * The session counts as unlocked after the keyguard is passed (`SynkApp` marks it on
+ * ACTION_USER_PRESENT) and relocks on screen-off, so the prompt only appears when the app is
+ * opened without a recent keyguard unlock. Headless components (OTP listener, PROCESS_TEXT,
+ * share sheet, tile, foreground service) bypass the gate on purpose so they stay zero-friction.
  */
 object BiometricGate {
 
     private const val ALLOWED_AUTH =
-        BiometricManager.Authenticators.BIOMETRIC_STRONG or
-            BiometricManager.Authenticators.DEVICE_CREDENTIAL
+        BiometricManager.Authenticators.BIOMETRIC_STRONG or BiometricManager.Authenticators.DEVICE_CREDENTIAL
 
+    /**
+     * Calls [onUnlocked] now if the session is already unlocked (or the device has no lock
+     * screen), otherwise shows the prompt. [onUserCancelled] is only for a deliberate cancel;
+     * any other failure (prompt dismissed by the system, lockout, activity paused) calls
+     * [onInterrupted], which should keep the content hidden and prompt again on the next resume.
+     * Returns the signal that cancels a visible prompt, or null if none was shown.
+     */
     fun ensureUnlocked(
-        activity: FragmentActivity,
+        activity: Activity,
         onUnlocked: () -> Unit,
-        onCancelled: () -> Unit,
-    ) {
+        onUserCancelled: () -> Unit,
+        onInterrupted: () -> Unit,
+    ): CancellationSignal? {
         val app = activity.application as SynkApp
         if (app.isSessionUnlocked) {
             onUnlocked()
-            return
+            return null
         }
 
-        val manager = BiometricManager.from(activity)
-        if (manager.canAuthenticate(ALLOWED_AUTH) != BiometricManager.BIOMETRIC_SUCCESS) {
-            // Device has no lock screen configured; avoid deadlocking the user.
+        val manager = activity.getSystemService(BiometricManager::class.java)
+        if (manager == null || manager.canAuthenticate(ALLOWED_AUTH) != BiometricManager.BIOMETRIC_SUCCESS) {
+            // No lock screen configured; avoid locking the user out.
             app.markUnlocked()
             onUnlocked()
-            return
+            return null
         }
 
-        val executor = ContextCompat.getMainExecutor(activity)
-        val prompt = BiometricPrompt(
-            activity,
-            executor,
+        val prompt = BiometricPrompt.Builder(activity)
+            .setTitle("Unlock Synk")
+            .setSubtitle("Verify identity to access trackpad and device controls")
+            .setAllowedAuthenticators(ALLOWED_AUTH)
+            .build()
+
+        val signal = CancellationSignal()
+        prompt.authenticate(
+            signal,
+            activity.mainExecutor,
             object : BiometricPrompt.AuthenticationCallback() {
                 override fun onAuthenticationSucceeded(result: BiometricPrompt.AuthenticationResult) {
                     app.markUnlocked()
@@ -48,17 +63,10 @@ object BiometricGate {
                 }
 
                 override fun onAuthenticationError(errorCode: Int, errString: CharSequence) {
-                    onCancelled()
+                    if (errorCode == BiometricPrompt.BIOMETRIC_ERROR_USER_CANCELED) onUserCancelled() else onInterrupted()
                 }
             },
         )
-
-        val info = BiometricPrompt.PromptInfo.Builder()
-            .setTitle("Unlock Synk")
-            .setSubtitle("Verify identity to access trackpad and device controls")
-            .setAllowedAuthenticators(ALLOWED_AUTH)
-            .build()
-
-        prompt.authenticate(info)
+        return signal
     }
 }

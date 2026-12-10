@@ -1,9 +1,11 @@
 package aa.synk.ui
 
+import aa.synk.PairingInfo
 import aa.synk.SynkApp
 import aa.synk.nativebridge.SynkNative
 import aa.synk.security.BiometricGate
 import aa.synk.service.SynkForegroundService
+import aa.synk.trackpad.Buttons
 import aa.synk.ui.components.SynkRows
 import aa.synk.ui.components.SynkTheme
 import aa.synk.ui.views.DevicesView
@@ -11,34 +13,37 @@ import aa.synk.ui.views.PairingSheet
 import aa.synk.ui.views.SettingsView
 import aa.synk.ui.views.TrackpadScreen
 import android.Manifest
+import android.app.Activity
 import android.app.Dialog
 import android.content.pm.PackageManager
 import android.graphics.drawable.GradientDrawable
 import android.os.Build
 import android.os.Bundle
+import android.os.CancellationSignal
+import android.os.Handler
+import android.os.Looper
 import android.view.Gravity
 import android.view.View
 import android.view.ViewGroup
+import android.view.WindowInsets
+import android.view.inputmethod.InputMethodManager
+import android.widget.EditText
 import android.widget.FrameLayout
 import android.widget.LinearLayout
 import android.widget.TextView
 import android.widget.Toast
-import androidx.appcompat.app.AppCompatActivity
-import androidx.core.app.ActivityCompat
-import androidx.core.content.ContextCompat
-import androidx.core.view.ViewCompat
-import androidx.core.view.WindowInsetsCompat
 import org.json.JSONObject
+import java.util.Locale
 
 /**
- * Thin tree-branch root activity coordinating:
- * - Edge-to-edge WindowInsets & matte-black Outfit chrome
- * - Smart BiometricGate unlock flow
- * - Event-driven Rust engine updates (zero polling timers)
- * - Clean tab navigation across Devices, Trackpad, and Settings views
+ * Root activity: edge-to-edge shell, unlock gate, tab navigation between Devices, Trackpad and
+ * Settings, and the pairing dialog. It is driven by engine events (no polling except a
+ * once-per-second latency read while the trackpad is on screen) and handles configuration
+ * changes itself, so rotation or a theme change keeps the current tab and the pairing dialog.
  */
-class MainActivity : AppCompatActivity() {
+class MainActivity : Activity() {
 
+    private lateinit var app: SynkApp
     private lateinit var contentContainer: FrameLayout
     private lateinit var navBar: LinearLayout
     private lateinit var statusDot: View
@@ -48,10 +53,25 @@ class MainActivity : AppCompatActivity() {
     private lateinit var tabTrackpad: TextView
     private lateinit var tabSettings: TextView
 
+    private val main = Handler(Looper.getMainLooper())
+    private var engineReady = false
+    private var resumed = false
     private var currentTab = Tab.DEVICES
-    private var latestRttUs: Long = 0L
-    private var liveTrackpadHz: Int = 0
+    private var tabBuilt = false
+    private var latestRttUs = 0L
+    private var latencyText = LATENCY_PLACEHOLDER
     private var pairingDialog: Dialog? = null
+    private var shownPairing: PairingInfo? = null
+    private var ipField: EditText? = null
+    private var promptSignal: CancellationSignal? = null
+    private var prompting = false
+
+    private val latencyPoll = object : Runnable {
+        override fun run() {
+            readLatency()
+            main.postDelayed(this, LATENCY_POLL_MS)
+        }
+    }
 
     private enum class Tab(val label: String) {
         DEVICES("Devices"),
@@ -59,35 +79,55 @@ class MainActivity : AppCompatActivity() {
         SETTINGS("Settings"),
     }
 
+    companion object {
+        private const val LATENCY_POLL_MS = 1000L
+        private const val LATENCY_PLACEHOLDER = "-- / -- ms"
+    }
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        app = application as SynkApp
+        @Suppress("DEPRECATION") // still needed below API 35; edge-to-edge is the default from 35
+        window.setDecorFitsSystemWindows(false)
         requestRuntimePermissions()
-        SynkForegroundService.start(this)
 
-        setContentView(buildShellLayout())
-        SynkForegroundService.uiEventListener = { ev -> runOnUiThread { onEngineEvent(ev) } }
+        engineReady = app.ensureEngine()
+        if (engineReady) {
+            SynkForegroundService.start(this)
+            setContentView(buildShellLayout())
+        } else {
+            setContentView(engineFailureView())
+        }
     }
 
     override fun onResume() {
         super.onResume()
-        BiometricGate.ensureUnlocked(
-            activity = this,
-            onUnlocked = {
-                contentContainer.visibility = View.VISIBLE
-                showTab(currentTab)
-                updateHeaderStatus()
-            },
-            onCancelled = { finish() },
-        )
+        if (!engineReady) return
+        resumed = true
+        SynkForegroundService.uiEventListener = { onEngineEvent(it) }
+        // Closes a dialog whose prompt ended while paused, even if the unlock prompt comes first.
+        showPendingPairing()
+        if (app.isSessionUnlocked) {
+            revealContent()
+        } else {
+            contentContainer.visibility = View.INVISIBLE
+            syncVisibility()
+            promptUnlock()
+        }
     }
 
     override fun onPause() {
         super.onPause()
-        SynkForegroundService.setLowLatencyMode(this, false)
+        if (!engineReady) return
+        resumed = false
+        promptSignal?.cancel()
+        promptSignal = null
+        Buttons.state.releaseAll()
+        SynkForegroundService.uiEventListener = null
+        syncVisibility()
     }
 
     override fun onDestroy() {
-        SynkForegroundService.uiEventListener = null
         pairingDialog?.dismiss()
         super.onDestroy()
     }
@@ -97,13 +137,65 @@ class MainActivity : AppCompatActivity() {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
             perms.add(Manifest.permission.POST_NOTIFICATIONS)
         }
-        perms.add("android.permission.ACCESS_LOCAL_NETWORK")
-
-        val missing = perms.filter {
-            ContextCompat.checkSelfPermission(this, it) != PackageManager.PERMISSION_GRANTED
+        if (Build.VERSION.SDK_INT >= 37) {
+            perms.add("android.permission.ACCESS_LOCAL_NETWORK")
         }
+
+        val missing = perms.filter { checkSelfPermission(it) != PackageManager.PERMISSION_GRANTED }
         if (missing.isNotEmpty()) {
-            ActivityCompat.requestPermissions(this, missing.toTypedArray(), 42)
+            requestPermissions(missing.toTypedArray(), 42)
+        }
+    }
+
+    private fun engineFailureView(): View = TextView(this).apply {
+        text = "Synk could not start its engine. Restart the app, or clear its storage if this repeats."
+        textSize = 15f
+        setTextColor(SynkTheme.TEXT_PRIMARY)
+        setBackgroundColor(SynkTheme.BG_CANVAS)
+        gravity = Gravity.CENTER
+        setPadding(SynkTheme.dp(this@MainActivity, 24), 0, SynkTheme.dp(this@MainActivity, 24), 0)
+    }
+
+    private fun promptUnlock() {
+        if (prompting) return
+        prompting = true
+        promptSignal = BiometricGate.ensureUnlocked(
+            activity = this,
+            onUnlocked = {
+                prompting = false
+                promptSignal = null
+                revealContent()
+            },
+            onUserCancelled = {
+                prompting = false
+                finish()
+            },
+            onInterrupted = { prompting = false },
+        )
+    }
+
+    private fun revealContent() {
+        contentContainer.visibility = View.VISIBLE
+        if (!tabBuilt || (app.uiStale && currentTab == Tab.DEVICES)) {
+            showTab(currentTab)
+        }
+        app.uiStale = false
+        updateHeaderStatus()
+        showPendingPairing()
+        syncVisibility()
+    }
+
+    // Wi-Fi locks and the latency poll follow what is actually on screen.
+    private fun syncVisibility() {
+        val visible = resumed && app.isSessionUnlocked
+        val onTrackpad = visible && currentTab == Tab.TRACKPAD
+        app.netLocks.setTrackpadVisible(onTrackpad)
+        app.netLocks.setDevicesVisible(visible && currentTab == Tab.DEVICES)
+
+        main.removeCallbacks(latencyPoll)
+        if (onTrackpad) {
+            readLatency()
+            main.postDelayed(latencyPoll, LATENCY_POLL_MS)
         }
     }
 
@@ -117,11 +209,11 @@ class MainActivity : AppCompatActivity() {
             )
         }
 
-        // Respect Pixel 10 Pro XL status bar, gesture nav, AND soft keyboard (IME) insets cleanly.
-        ViewCompat.setOnApplyWindowInsetsListener(root) { v, insets ->
-            val sysBars = insets.getInsets(WindowInsetsCompat.Type.systemBars())
-            val ime = insets.getInsets(WindowInsetsCompat.Type.ime())
-            val imeVisible = insets.isVisible(WindowInsetsCompat.Type.ime())
+        // Respect status bar, gesture nav, and the soft keyboard (IME) insets.
+        root.setOnApplyWindowInsetsListener { v, insets ->
+            val sysBars = insets.getInsets(WindowInsets.Type.systemBars())
+            val ime = insets.getInsets(WindowInsets.Type.ime())
+            val imeVisible = insets.isVisible(WindowInsets.Type.ime())
             val hPad = SynkTheme.dp(this, 20)
             val bottomInset = maxOf(sysBars.bottom, ime.bottom)
 
@@ -132,13 +224,13 @@ class MainActivity : AppCompatActivity() {
                 bottomInset + SynkTheme.dp(this, 10),
             )
             if (::navBar.isInitialized) {
-                // Step bottom nav out of the way while typing/dictating so the live bar sits flush above Gboard.
+                // Step the bottom nav out of the way while typing so the key bar sits flush above the keyboard.
                 navBar.visibility = if (imeVisible) View.GONE else View.VISIBLE
             }
             insets
         }
 
-        // Top brand bar (matches Windows titlebar: `Synk` + live status dot + telemetry pill)
+        // Top brand bar: `Synk`, live status dot, latency pill.
         val topBar = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
@@ -168,11 +260,17 @@ class MainActivity : AppCompatActivity() {
         brandRow.addView(statusDot)
         topBar.addView(brandRow)
 
-        telemetryPill = SynkRows.monoPill(this, "IDLE")
+        // Fixed width so a text change never re-measures the window.
+        telemetryPill = SynkRows.monoPill(this, "IDLE").apply {
+            gravity = Gravity.CENTER
+            layoutParams = LinearLayout.LayoutParams(
+                SynkTheme.dp(this@MainActivity, 116),
+                ViewGroup.LayoutParams.WRAP_CONTENT,
+            )
+        }
         topBar.addView(telemetryPill)
         root.addView(topBar)
 
-        // Large WhisperDoc-style section heading
         pageTitle = TextView(this).apply {
             text = currentTab.label
             textSize = 26f
@@ -182,7 +280,7 @@ class MainActivity : AppCompatActivity() {
         }
         root.addView(pageTitle)
 
-        // Dynamic view host (hidden until BiometricGate succeeds)
+        // Hidden until the unlock gate passes.
         contentContainer = FrameLayout(this).apply {
             visibility = View.INVISIBLE
             layoutParams = LinearLayout.LayoutParams(
@@ -193,7 +291,6 @@ class MainActivity : AppCompatActivity() {
         }
         root.addView(contentContainer)
 
-        // Bottom segmented matte pill navigation bar
         navBar = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             val pad = SynkTheme.dp(this@MainActivity, 4)
@@ -238,37 +335,38 @@ class MainActivity : AppCompatActivity() {
 
     private fun showTab(tab: Tab) {
         currentTab = tab
+        tabBuilt = true
         pageTitle.text = tab.label
         styleNavPill(tabDevices, tab == Tab.DEVICES)
         styleNavPill(tabTrackpad, tab == Tab.TRACKPAD)
         styleNavPill(tabSettings, tab == Tab.SETTINGS)
 
-        SynkForegroundService.setLowLatencyMode(this, tab == Tab.TRACKPAD)
+        // The address field outlives the screens: it is moved into each new Devices screen with its
+        // text and cursor, and gets focus (and the keyboard) back if it had them.
+        val ip = ipField ?: DevicesView.newIpField(this).also { ipField = it }
+        val refocus = tab == Tab.DEVICES && ip.hasFocus()
+        val keyboardUp = refocus && ip.rootWindowInsets?.isVisible(WindowInsets.Type.ime()) == true
+        (ip.parent as? ViewGroup)?.removeView(ip)
 
         val view = when (tab) {
-            Tab.DEVICES -> {
-                val snap = JSONObject(SynkNative.getSnapshotJson())
-                DevicesView.build(this, snap) { showTab(Tab.DEVICES) }
-            }
-            Tab.TRACKPAD -> TrackpadScreen.build(this) { hz ->
-                liveTrackpadHz = hz
-                updateHeaderStatus()
-            }
-            Tab.SETTINGS -> SettingsView.build(this, application as SynkApp) {
-                val app = application as SynkApp
+            Tab.DEVICES -> DevicesView.build(this, app, JSONObject(SynkNative.getSnapshotJson()), ip) { showTab(Tab.DEVICES) }
+            Tab.TRACKPAD -> TrackpadScreen.build(this)
+            Tab.SETTINGS -> SettingsView.build(this, app) {
                 app.lockSession()
                 contentContainer.visibility = View.INVISIBLE
-                BiometricGate.ensureUnlocked(
-                    activity = this,
-                    onUnlocked = { contentContainer.visibility = View.VISIBLE },
-                    onCancelled = { finish() },
-                )
+                syncVisibility()
+                promptUnlock()
             }
         }
 
         contentContainer.removeAllViews()
         contentContainer.addView(view)
+        if (refocus) {
+            ip.requestFocus()
+            if (keyboardUp) getSystemService(InputMethodManager::class.java)?.showSoftInput(ip, 0)
+        }
         updateHeaderStatus()
+        syncVisibility()
     }
 
     private fun styleNavPill(pill: TextView, active: Boolean) {
@@ -286,55 +384,92 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
+    // Engine events arrive on the main thread; the service has already updated SynkApp's link state.
     private fun onEngineEvent(ev: JSONObject) {
         when (ev.optString("type")) {
-            "HostDiscovered" -> {
-                if (currentTab == Tab.DEVICES) showTab(Tab.DEVICES)
-            }
-            "PairingPrompt" -> {
-                pairingDialog?.dismiss()
-                pairingDialog = PairingSheet.show(
-                    ctx = this,
-                    hostName = ev.optString("host_name", "Windows PC"),
-                    sasCode = ev.optString("sas_code", "------"),
-                    fingerprintShort = ev.optString("fingerprint_short", ""),
-                ) { approve ->
-                    SynkNative.respondPairing(approve)
-                }
-            }
+            "HostsChanged" -> refreshDevices()
+            "PairingPrompt", "PairingResolved" -> showPendingPairing()
             "Connected" -> {
                 Toast.makeText(this, "Connected to ${ev.optString("host_name")}", Toast.LENGTH_SHORT).show()
-                if (currentTab == Tab.DEVICES) showTab(Tab.DEVICES)
+                refreshDevices()
                 updateHeaderStatus()
             }
             "Disconnected" -> {
-                if (currentTab == Tab.DEVICES) showTab(Tab.DEVICES)
+                latestRttUs = 0L
+                refreshDevices()
                 updateHeaderStatus()
             }
             "LatencySample" -> {
                 latestRttUs = ev.optLong("rtt_us", 0L)
                 updateHeaderStatus()
             }
-            "Error" -> {
-                Toast.makeText(this, ev.optString("message"), Toast.LENGTH_LONG).show()
+        }
+    }
+
+    // The address field survives the rebuild (see showTab), so the list refreshes while the user types.
+    private fun refreshDevices() {
+        if (currentTab == Tab.DEVICES) showTab(Tab.DEVICES)
+    }
+
+    // The dialog always shows the prompt in app.pendingPairing: one that was resolved or replaced
+    // while the activity was paused is closed, and an answer only goes to the prompt it was shown for.
+    private fun showPendingPairing() {
+        val pending = app.pendingPairing
+        if (pending !== shownPairing) {
+            pairingDialog?.dismiss()
+            pairingDialog = null
+            shownPairing = null
+        }
+        if (pending == null || !resumed || !app.isSessionUnlocked || pairingDialog?.isShowing == true) return
+        shownPairing = pending
+        pairingDialog = PairingSheet.show(
+            ctx = this,
+            hostName = pending.hostName,
+            sasCode = pending.sasCode,
+            fingerprintShort = pending.fingerprintShort,
+        ) { approve ->
+            pairingDialog = null
+            shownPairing = null
+            if (app.pendingPairing === pending) {
+                app.pendingPairing = null
+                SynkNative.respondPairing(approve)
             }
         }
     }
 
     private fun updateHeaderStatus() {
-        val snap = JSONObject(SynkNative.getSnapshotJson())
-        val host = snap.optString("connected_host", "")
-        val connected = host.isNotEmpty() && host != "null"
-
+        val connected = app.connectedHost != null
         (statusDot.background as? GradientDrawable)?.setColor(
             if (connected) SynkTheme.STATUS_GREEN else SynkTheme.STATUS_IDLE,
         )
+        setPill(
+            when {
+                !connected -> "IDLE"
+                currentTab == Tab.TRACKPAD -> latencyText
+                latestRttUs > 0 -> String.format(Locale.US, "%.1f ms", latestRttUs / 1000.0)
+                else -> "LIVE"
+            },
+        )
+    }
 
-        telemetryPill.text = when {
-            !connected -> "IDLE"
-            currentTab == Tab.TRACKPAD && liveTrackpadHz > 0 -> "$liveTrackpadHz Hz"
-            latestRttUs > 0 -> String.format("%.1f ms", latestRttUs / 1000.0)
-            else -> "LIVE"
+    // p50 / p99 touch-to-wire latency in ms, from the engine's histogram.
+    private fun readLatency() {
+        val telemetry = try {
+            JSONObject(SynkNative.getSnapshotJson()).optJSONObject("telemetry")
+        } catch (_: org.json.JSONException) {
+            null
         }
+        val p50 = telemetry?.optLong("touch_to_wire_p50_us", 0L) ?: 0L
+        val p99 = telemetry?.optLong("touch_to_wire_p99_us", 0L) ?: 0L
+        latencyText = if (p50 == 0L && p99 == 0L) {
+            LATENCY_PLACEHOLDER
+        } else {
+            String.format(Locale.US, "%.1f / %.1f ms", p50 / 1000.0, p99 / 1000.0)
+        }
+        updateHeaderStatus()
+    }
+
+    private fun setPill(text: String) {
+        if (telemetryPill.text.toString() != text) telemetryPill.text = text
     }
 }

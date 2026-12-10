@@ -1,16 +1,16 @@
 package aa.synk.nativebridge
 
 /**
- * Thin JNI gateway to `libsynk_ffi.so` (shared Rust core).
- *
- * Every method maps 1:1 to `crates/synk-ffi/src/jni_bridge.rs`.
+ * JNI gateway to `libsynk_ffi.so` (shared Rust core). Every `external fun` here is one
+ * exported function of the Rust bridge; there are no other native entry points.
  */
 object SynkNative {
     init {
         System.loadLibrary("synk_ffi")
     }
 
-    external fun initEngine(dataDir: String, deviceName: String): Boolean
+    external fun initEngine(dataDir: String, cacheDir: String, deviceName: String): Boolean
+    external fun shutdownEngine()
     external fun setDebugLogging(enabled: Boolean): Boolean
     external fun exportBugReport(): String
     external fun getSnapshotJson(): String
@@ -20,23 +20,20 @@ object SynkNative {
     external fun respondPairing(approve: Boolean)
     external fun disconnectHost()
     external fun forgetHost(deviceId: String)
+    external fun setClipboardReceive(enabled: Boolean)
 
-    // Zero-allocation UDP hot path (safe to call directly from onTouchEvent)
-    external fun sendPointerDelta(dx: Short, dy: Short, scrollX: Short, scrollY: Short): Boolean
+    // Hot path, safe to call from onTouchEvent.
+    external fun sendPointer(dx8: Short, dy8: Short, wheelX: Short, wheelY: Short, eventTimeNanos: Long): Boolean
+    external fun setButtons(mask: Int): Boolean
 
-    // Reliable mTLS 1.3 control actions
-    external fun sendMouseButton(actionCode: Int): Boolean
+    // Reliable control channel.
     external fun sendKeyText(text: String): Boolean
     external fun sendVirtualKey(vk: Int, isDown: Boolean): Boolean
-    external fun sendClipboardText(text: String, isOtp: Boolean): Boolean
-    external fun sendClipboardImage(data: ByteArray): Boolean
-    external fun sendFileBytes(fileName: String, data: ByteArray): Boolean
-    external fun sendPing(): Boolean
+    external fun sendClipboardText(text: String, sensitive: Boolean): Boolean
+    external fun sendImageFd(fd: Int, sizeHint: Long): Boolean
+    external fun sendFileFd(fileName: String, fd: Int, sizeHint: Long): Boolean
 
-    const val BTN_LEFT_DOWN = 1
-    const val BTN_LEFT_UP = 2
-    const val BTN_RIGHT_DOWN = 3
-    const val BTN_RIGHT_UP = 4
-    const val BTN_MIDDLE_DOWN = 5
-    const val BTN_MIDDLE_UP = 6
+    const val BUTTON_LEFT = 1
+    const val BUTTON_RIGHT = 2
+    const val BUTTON_MIDDLE = 4
 }

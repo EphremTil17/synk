@@ -1,9 +1,12 @@
 package aa.synk.ui.components
 
 import aa.synk.R
+import android.annotation.SuppressLint
 import android.content.Context
 import android.graphics.Typeface
 import android.view.Gravity
+import android.view.HapticFeedbackConstants
+import android.view.MotionEvent
 import android.view.View
 import android.view.ViewGroup
 import android.widget.ImageView
@@ -170,6 +173,34 @@ object SynkRows {
             isFocusable = true
             setOnClickListener { onClick() }
             SynkTheme.attachPressFeedback(this)
+        }
+    }
+
+    /**
+     * A button that presses on touch-down and releases on touch-up or cancel (so it can be held),
+     * with a haptic tick on press.
+     */
+    @SuppressLint("ClickableViewAccessibility")
+    fun holdButton(ctx: Context, label: String, onPress: () -> Unit, onRelease: () -> Unit): TextView {
+        return secondaryButton(ctx, label) { }.apply {
+            setOnClickListener(null)
+            setOnTouchListener { v, event ->
+                when (event.actionMasked) {
+                    MotionEvent.ACTION_DOWN -> {
+                        v.isPressed = true
+                        SynkTheme.animatePress(v, true)
+                        onPress()
+                        v.performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK)
+                    }
+                    MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
+                        v.isPressed = false
+                        SynkTheme.animatePress(v, false)
+                        onRelease()
+                        if (event.actionMasked == MotionEvent.ACTION_UP) v.performClick()
+                    }
+                }
+                true
+            }
         }
     }
 
