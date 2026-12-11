@@ -31,6 +31,12 @@ class TrackpadGesturesTest {
         val totalWheelX get() = steps.sumOf { it.wheelX }
         val totalWheelY get() = steps.sumOf { it.wheelY }
 
+        fun down(x: Float, y: Float, timeMs: Long) =
+            gestures.down(x, y, timeMs, timeMs * 1_000_000L, accel = null)
+
+        fun countChanged(x: Float, y: Float, count: Int, inside: Boolean) =
+            gestures.pointerCountChanged(x, y, count, inside, timeNanos = 0L)
+
         fun move(x: Float, y: Float, count: Int = 1, t: Long = 0L) =
             gestures.move(x, y, count, inside = true, eventTimeNanos = t)
     }
@@ -86,7 +92,7 @@ class TrackpadGesturesTest {
     @Test
     fun thousandSmallMovesProduceExactTotalThroughTheGestureEngine() {
         val rig = Rig(2.625f)
-        rig.gestures.down(100f, 100f, 0)
+        rig.down(100f, 100f, 0)
         var x = 100f
         val start = x
         repeat(1000) {
@@ -101,7 +107,7 @@ class TrackpadGesturesTest {
     @Test
     fun jitterAroundOnePointIsATapNotAMove() {
         val rig = Rig(2f)
-        rig.gestures.down(100f, 100f, 0)
+        rig.down(100f, 100f, 0)
         // 200 samples of +-0.4 px noise: long path, tiny displacement.
         for (i in 0 until 200) rig.move(100f + if (i % 2 == 0) 0.4f else -0.4f, 100f)
         assertTrue(rig.gestures.up(150, cancelled = false, inside = true))
@@ -111,7 +117,7 @@ class TrackpadGesturesTest {
     @Test
     fun slowDriftBeyondSlopIsNotATap() {
         val rig = Rig(2f)
-        rig.gestures.down(100f, 100f, 0)
+        rig.down(100f, 100f, 0)
         // 20 px at density 2 is 10 dp, over the 8 dp slop.
         for (i in 1..20) rig.move(100f + i, 100f)
         assertFalse(rig.gestures.up(150, cancelled = false, inside = true))
@@ -121,11 +127,11 @@ class TrackpadGesturesTest {
     @Test
     fun tapMustBeShort() {
         val onTime = Rig(2f)
-        onTime.gestures.down(10f, 10f, 1000)
+        onTime.down(10f, 10f, 1000)
         assertTrue(onTime.gestures.up(1220, cancelled = false, inside = true))
 
         val tooLong = Rig(2f)
-        tooLong.gestures.down(10f, 10f, 1000)
+        tooLong.down(10f, 10f, 1000)
         assertFalse(tooLong.gestures.up(1221, cancelled = false, inside = true))
         assertTrue(tooLong.masks.isEmpty())
     }
@@ -133,7 +139,7 @@ class TrackpadGesturesTest {
     @Test
     fun cancelledGestureNeverClicks() {
         val rig = Rig(2f)
-        rig.gestures.down(10f, 10f, 0)
+        rig.down(10f, 10f, 0)
         assertFalse(rig.gestures.up(50, cancelled = true, inside = true))
         assertTrue(rig.masks.isEmpty())
     }
@@ -141,10 +147,10 @@ class TrackpadGesturesTest {
     @Test
     fun twoFingerTapIsARightClickEvenIfTheFirstFingerLiftsFirst() {
         val rig = Rig(2f)
-        rig.gestures.down(100f, 100f, 0)
-        rig.gestures.pointerCountChanged(150f, 100f, count = 2, inside = true)
+        rig.down(100f, 100f, 0)
+        rig.countChanged(150f, 100f, count = 2, inside = true)
         // First finger lifts; the centroid is now the second finger, 100 px away from the old one.
-        rig.gestures.pointerCountChanged(200f, 100f, count = 1, inside = true)
+        rig.countChanged(200f, 100f, count = 1, inside = true)
         assertTrue(rig.gestures.up(120, cancelled = false, inside = true))
         assertEquals(listOf(right, 0), rig.masks)
         assertTrue(rig.steps.isEmpty())
@@ -153,13 +159,13 @@ class TrackpadGesturesTest {
     @Test
     fun liftingTheFirstFingerAfterScrollingDoesNotJumpTheCursor() {
         val rig = Rig(1f)
-        rig.gestures.down(100f, 100f, 0)
-        rig.gestures.pointerCountChanged(150f, 100f, count = 2, inside = true)
+        rig.down(100f, 100f, 0)
+        rig.countChanged(150f, 100f, count = 2, inside = true)
         for (i in 1..10) rig.move(150f, 100f + i * 5f, count = 2)
         val wheelBefore = rig.steps.size
 
         // Finger A lifts: the centroid moves from between the fingers onto finger B.
-        rig.gestures.pointerCountChanged(220f, 150f, count = 1, inside = true)
+        rig.countChanged(220f, 150f, count = 1, inside = true)
         rig.move(220f, 150f, count = 1)
         assertEquals(wheelBefore, rig.steps.size)
 
@@ -171,8 +177,8 @@ class TrackpadGesturesTest {
     @Test
     fun twoFingerScrollUsesWheelUnitsPerDpAndLocksToTheDominantAxis() {
         val rig = Rig(1f)
-        rig.gestures.down(100f, 100f, 0)
-        rig.gestures.pointerCountChanged(100f, 100f, count = 2, inside = true)
+        rig.down(100f, 100f, 0)
+        rig.countChanged(100f, 100f, count = 2, inside = true)
         // 100 px down with 1 px of sideways noise per step.
         for (i in 1..10) rig.move(100f + i, 100f + i * 10f, count = 2)
         assertEquals(0, rig.totalWheelX)
@@ -183,8 +189,8 @@ class TrackpadGesturesTest {
     @Test
     fun horizontalScrollHasOppositeSignAndItsOwnGain() {
         val rig = Rig(1f)
-        rig.gestures.down(100f, 100f, 0)
-        rig.gestures.pointerCountChanged(100f, 100f, count = 2, inside = true)
+        rig.down(100f, 100f, 0)
+        rig.countChanged(100f, 100f, count = 2, inside = true)
         for (i in 1..10) rig.move(100f + i * 5f, 100f, count = 2)
         assertEquals(0, rig.totalWheelY)
         assertTrue(rig.totalWheelX in -330..-329)
@@ -195,8 +201,8 @@ class TrackpadGesturesTest {
         val low = Rig(1f)
         val high = Rig(3f)
         for (rig in listOf(low, high)) {
-            rig.gestures.down(0f, 0f, 0)
-            rig.gestures.pointerCountChanged(0f, 0f, count = 2, inside = true)
+            rig.down(0f, 0f, 0)
+            rig.countChanged(0f, 0f, count = 2, inside = true)
             // 30 dp of travel in px for each density.
             val px = 30f * rig.density
             for (i in 1..10) rig.move(0f, px * i / 10f, count = 2)
@@ -207,11 +213,11 @@ class TrackpadGesturesTest {
     @Test
     fun tapThenPressHoldsLeftUntilLiftAndDragsWithMotion() {
         val rig = Rig(2f)
-        rig.gestures.down(100f, 100f, 0)
+        rig.down(100f, 100f, 0)
         assertTrue(rig.gestures.up(100, cancelled = false, inside = true))
         assertEquals(listOf(left, 0), rig.masks)
 
-        rig.gestures.down(104f, 100f, 250)
+        rig.down(104f, 100f, 250)
         assertEquals(listOf(left, 0, left), rig.masks)
 
         for (i in 1..20) rig.move(104f + i * 5f, 100f)
@@ -225,9 +231,9 @@ class TrackpadGesturesTest {
     @Test
     fun tapThenPressWithoutMovingIsADoubleClick() {
         val rig = Rig(2f)
-        rig.gestures.down(100f, 100f, 0)
+        rig.down(100f, 100f, 0)
         rig.gestures.up(100, cancelled = false, inside = true)
-        rig.gestures.down(100f, 100f, 300)
+        rig.down(100f, 100f, 300)
         assertTrue(rig.gestures.up(380, cancelled = false, inside = true))
         assertEquals(listOf(left, 0, left, 0), rig.masks)
         assertTrue(rig.steps.isEmpty())
@@ -236,31 +242,31 @@ class TrackpadGesturesTest {
     @Test
     fun secondPressTooLateOrTooFarIsAnOrdinaryTouch() {
         val late = Rig(2f)
-        late.gestures.down(100f, 100f, 0)
+        late.down(100f, 100f, 0)
         late.gestures.up(100, cancelled = false, inside = true)
-        late.gestures.down(100f, 100f, 351)
+        late.down(100f, 100f, 351)
         assertEquals(listOf(left, 0), late.masks)
 
         val far = Rig(2f)
-        far.gestures.down(100f, 100f, 0)
+        far.down(100f, 100f, 0)
         far.gestures.up(100, cancelled = false, inside = true)
-        far.gestures.down(100f + 49f, 100f, 200)
+        far.down(100f + 49f, 100f, 200)
         assertEquals(listOf(left, 0), far.masks)
     }
 
     @Test
     fun dragIsReleasedWhenTheGestureIsCancelledOrAborted() {
         val cancelled = Rig(2f)
-        cancelled.gestures.down(0f, 0f, 0)
+        cancelled.down(0f, 0f, 0)
         cancelled.gestures.up(50, cancelled = false, inside = true)
-        cancelled.gestures.down(0f, 0f, 100)
+        cancelled.down(0f, 0f, 100)
         cancelled.gestures.up(500, cancelled = true, inside = true)
         assertEquals(listOf(left, 0, left, 0), cancelled.masks)
 
         val aborted = Rig(2f)
-        aborted.gestures.down(0f, 0f, 0)
+        aborted.down(0f, 0f, 0)
         aborted.gestures.up(50, cancelled = false, inside = true)
-        aborted.gestures.down(0f, 0f, 100)
+        aborted.down(0f, 0f, 100)
         aborted.gestures.abort()
         assertEquals(listOf(left, 0, left, 0), aborted.masks)
     }
@@ -268,7 +274,7 @@ class TrackpadGesturesTest {
     @Test
     fun leavingThePadCutsOffMotionAndReEntryDoesNotJump() {
         val rig = Rig(1f)
-        rig.gestures.down(10f, 10f, 0)
+        rig.down(10f, 10f, 0)
         rig.move(20f, 10f)
         val sent = rig.steps.size
 
@@ -284,7 +290,7 @@ class TrackpadGesturesTest {
     @Test
     fun motionIsDelayedNotLostWhenTheSinkFailsOnce() {
         val rig = Rig(1f)
-        rig.gestures.down(0f, 0f, 0)
+        rig.down(0f, 0f, 0)
         rig.move(5f, 3f)
         assertEquals(40, rig.totalDx)
 
@@ -303,7 +309,7 @@ class TrackpadGesturesTest {
     @Test
     fun motionCarriedAcrossSeveralFailuresIsSentWhole() {
         val rig = Rig(1f)
-        rig.gestures.down(0f, 0f, 0)
+        rig.down(0f, 0f, 0)
         rig.linkUp = false
         for (i in 1..5) rig.move(i * 2f, 0f)
         assertEquals(5, rig.attempts)
@@ -316,8 +322,8 @@ class TrackpadGesturesTest {
     @Test
     fun scrollStepsThatFailAreCarriedToo() {
         val rig = Rig(1f)
-        rig.gestures.down(100f, 100f, 0)
-        rig.gestures.pointerCountChanged(100f, 100f, count = 2, inside = true)
+        rig.down(100f, 100f, 0)
+        rig.countChanged(100f, 100f, count = 2, inside = true)
         rig.move(100f, 110f, count = 2)
         val sent = rig.totalWheelY
         rig.linkUp = false
@@ -333,8 +339,8 @@ class TrackpadGesturesTest {
     // A two-finger vertical scroll at `dpPerSecond` for 200 ms, one sample every 8 ms. Returns the time of the last sample.
     private fun flick(rig: Rig, dpPerSecond: Float): Long {
         var t = 0L
-        rig.gestures.down(100f, 100f, 0)
-        rig.gestures.pointerCountChanged(100f, 100f, count = 2, inside = true)
+        rig.down(100f, 100f, 0)
+        rig.countChanged(100f, 100f, count = 2, inside = true)
         var y = 100f
         rig.gestures.move(100f, y, 2, inside = true, eventTimeNanos = t)
         repeat(25) {
@@ -384,7 +390,7 @@ class TrackpadGesturesTest {
         assertTrue(rig.gestures.flingStep(last + 20 * ms))
         val sent = rig.steps.size
 
-        rig.gestures.down(50f, 50f, last / ms + 40)
+        rig.down(50f, 50f, last / ms + 40)
         assertFalse(rig.gestures.flingStep(last + 36 * ms))
         assertEquals(sent, rig.steps.size)
     }
@@ -415,7 +421,7 @@ class TrackpadGesturesTest {
     fun theFlingSurvivesTheFirstFingerLiftingBeforeTheSecond() {
         val rig = Rig(2f)
         val last = flick(rig, 600f)
-        rig.gestures.pointerCountChanged(100f, 200f, count = 1, inside = true)
+        rig.countChanged(100f, 200f, count = 1, inside = true)
         rig.gestures.up(last / ms + 6, cancelled = false, inside = true)
         assertTrue(rig.gestures.startFling(last + 6 * ms))
         assertTrue(rig.gestures.flingStep(last + 22 * ms))
@@ -451,7 +457,7 @@ class TrackpadGesturesTest {
     fun padTapDoesNotDropAnOnScreenLeftHold() {
         val rig = Rig(2f)
         rig.buttons.press(left)
-        rig.gestures.down(10f, 10f, 0)
+        rig.down(10f, 10f, 0)
         rig.gestures.up(100, cancelled = false, inside = true)
         assertEquals(left, rig.buttons.mask)
         assertEquals(listOf(left), rig.masks)

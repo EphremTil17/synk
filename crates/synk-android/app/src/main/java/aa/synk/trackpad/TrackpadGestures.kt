@@ -41,7 +41,8 @@ class Quantizer(private val scale: Double) {
  * Touch-pad gesture logic with no Android dependency. The view feeds it the centroid of the
  * active pointers (pixels) and it produces pointer/wheel steps and button changes.
  *
- * - Pointer motion is sent in 1/8 dp units, scroll as wheelY = dy_dp * 8.4 and wheelX = -dx_dp * 6.6,
+ * - Pointer motion is sent in 1/8 dp units, scaled by [PointerAccel] when an acceleration preset is
+ *   given (latched at [down]); scroll as wheelY = dy_dp * 8.4 and wheelX = -dx_dp * 6.6,
  *   both with carried remainders; scrolling locks to one axis per gesture. Units the sink could
  *   not send are carried into the next packet.
  * - A fast two-finger scroll keeps coasting after the lift ([startFling], [flingStep]) until it
@@ -73,8 +74,11 @@ class TrackpadGestures(
         private const val AXIS_HORIZONTAL = 2
     }
 
-    private val pointerX = Quantizer(POINTER_UNITS_PER_DP / density)
-    private val pointerY = Quantizer(POINTER_UNITS_PER_DP / density)
+    private val unitsPerPx = POINTER_UNITS_PER_DP / density
+    private val pointerX = Quantizer(unitsPerPx)
+    private val pointerY = Quantizer(unitsPerPx)
+    private val tracker = SpeedTracker(PointerAccel.pxPerMm(density))
+    private var accel: AccelPreset? = null
     private val wheelXScale = WHEEL_X_PER_DP / density
     private val wheelYScale = WHEEL_Y_PER_DP / density
     private val wheelX = Quantizer(wheelXScale)
@@ -106,14 +110,15 @@ class TrackpadGestures(
     private var lastTapX = 0f
     private var lastTapY = 0f
 
-    fun down(x: Float, y: Float, timeMs: Long) {
+    fun down(x: Float, y: Float, timeMs: Long, timeNanos: Long, accel: AccelPreset?) {
         inertia.stop()
+        this.accel = accel
         active = true
         outside = false
         slopped = false
         maxPointers = 1
         downTimeMs = timeMs
-        anchor(x, y)
+        anchor(x, y, timeNanos)
 
         val chained = lastTapUpMs != NO_TAP &&
             timeMs - lastTapUpMs <= DOUBLE_TAP_MS &&
@@ -124,10 +129,10 @@ class TrackpadGestures(
     }
 
     /** A pointer joined or left: re-anchor to the centroid of the pointers that remain. */
-    fun pointerCountChanged(x: Float, y: Float, count: Int, inside: Boolean) {
+    fun pointerCountChanged(x: Float, y: Float, count: Int, inside: Boolean, timeNanos: Long) {
         if (!active) return
         outside = !inside
-        anchor(x, y)
+        anchor(x, y, timeNanos)
         if (count > maxPointers) maxPointers = count
     }
 
@@ -142,6 +147,7 @@ class TrackpadGestures(
             outside = false
             anchorX = x
             anchorY = y
+            if (accel != null) tracker.seed(eventTimeNanos, x, y)
             resetRemainders()
             return
         }
@@ -156,8 +162,17 @@ class TrackpadGestures(
         if (count >= 2 && !dragging) {
             scroll(dx, dy, eventTimeNanos)
         } else {
-            val ix = pointerX.push(dx)
-            val iy = pointerY.push(dy)
+            val ix: Int
+            val iy: Int
+            val preset = accel
+            if (preset != null) {
+                val f = PointerAccel.factor(tracker.speed(eventTimeNanos, x, y), preset)
+                ix = pointerX.pushUnits(dx * unitsPerPx * f)
+                iy = pointerY.pushUnits(dy * unitsPerPx * f)
+            } else {
+                ix = pointerX.push(dx)
+                iy = pointerY.push(dy)
+            }
             if ((ix != 0 || iy != 0) && !sink.send(clamp(ix), clamp(iy), 0, 0, eventTimeNanos)) {
                 pointerX.giveBack(ix)
                 pointerY.giveBack(iy)
@@ -257,7 +272,8 @@ class TrackpadGestures(
         }
     }
 
-    private fun anchor(x: Float, y: Float) {
+    private fun anchor(x: Float, y: Float, timeNanos: Long) {
+        if (accel != null) tracker.seed(timeNanos, x, y)
         anchorX = x
         anchorY = y
         originX = x

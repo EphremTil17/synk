@@ -15,9 +15,9 @@ import java.util.concurrent.Executors
 /**
  * Android share-sheet receiver (exported, so it treats every intent as untrusted input).
  *
- * - One image: copied to the PC clipboard.
+ * - One image: put on the PC clipboard.
  * - Any other file, or several files: saved on the PC.
- * - Text without a file: copied to the PC clipboard.
+ * - Text without a file: put on the PC clipboard.
  *
  * Only `content://` URIs from other apps are read (never `file://`, never our own provider).
  * Provider access happens off the main thread. Each stream is opened as a file descriptor
@@ -95,7 +95,7 @@ class ShareReceiverActivity : Activity() {
 
     private fun sendText(text: String) {
         val outcome = (application as SynkApp).outbound.send(Outgoing.Text(text, OtpExtractor.looksLikeOtp(text)))
-        Toasts.show(this, ShareSummary.text(outcome, "Text copied to PC"))
+        Toasts.show(this, ShareSummary.text(outcome, "Text sent to PC"))
     }
 
     // An item that could not be opened is null. Outbound owns each descriptor once it has the item.

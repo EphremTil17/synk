@@ -6,10 +6,16 @@ import android.net.wifi.WifiManager
 /**
  * Wi-Fi locks tied to what the user is doing, with no service round-trips:
  * - low-latency mode only while the trackpad is visible and a PC is connected;
- * - a multicast lock only while the devices list is visible and no PC is connected, which is
- *   when beacons from PCs on the LAN are needed.
+ * - a multicast lock only while the devices list or the trackpad (which links to it) is visible
+ *   and no PC is connected, so a PC that moved address is already listed when the user looks.
  */
 class NetLocks(context: Context) {
+
+    companion object {
+        fun lowLatencyWanted(trackpadVisible: Boolean, connected: Boolean) = trackpadVisible && connected
+
+        fun multicastWanted(discoveryWanted: Boolean, connected: Boolean) = discoveryWanted && !connected
+    }
 
     private val wifi = context.applicationContext.getSystemService(Context.WIFI_SERVICE) as WifiManager
 
@@ -21,7 +27,7 @@ class NetLocks(context: Context) {
     }
 
     private var trackpadVisible = false
-    private var devicesVisible = false
+    private var discoveryWanted = false
     private var connected = false
 
     @Synchronized
@@ -31,8 +37,8 @@ class NetLocks(context: Context) {
     }
 
     @Synchronized
-    fun setDevicesVisible(visible: Boolean) {
-        devicesVisible = visible
+    fun setDiscoveryWanted(wanted: Boolean) {
+        discoveryWanted = wanted
         refresh()
     }
 
@@ -45,13 +51,13 @@ class NetLocks(context: Context) {
     @Synchronized
     fun releaseAll() {
         trackpadVisible = false
-        devicesVisible = false
+        discoveryWanted = false
         refresh()
     }
 
     private fun refresh() {
-        hold(lowLatency, trackpadVisible && connected)
-        hold(multicast, devicesVisible && !connected)
+        hold(lowLatency, lowLatencyWanted(trackpadVisible, connected))
+        hold(multicast, multicastWanted(discoveryWanted, connected))
     }
 
     private fun hold(lock: WifiManager.WifiLock, wanted: Boolean) {

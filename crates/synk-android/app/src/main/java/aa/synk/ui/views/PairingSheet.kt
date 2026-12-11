@@ -5,16 +5,14 @@ import aa.synk.ui.components.SynkTheme
 import android.app.Dialog
 import android.content.Context
 import android.graphics.Color
-import android.graphics.Typeface
 import android.graphics.drawable.ColorDrawable
 import android.view.Gravity
 import android.view.ViewGroup
 import android.view.Window
 import android.widget.LinearLayout
-import android.widget.TextView
 
 /**
- * Custom matte-black 6-digit SAS pairing dialog matching our Windows pairing modal 1:1.
+ * The 6-digit verification-code dialog shown while pairing with a PC.
  */
 object PairingSheet {
 
@@ -31,30 +29,28 @@ object PairingSheet {
 
         val card = LinearLayout(ctx).apply {
             orientation = LinearLayout.VERTICAL
-            val pad = SynkTheme.dp(ctx, 22)
+            val pad = SynkTheme.dp(ctx, 24)
             setPadding(pad, pad, pad, pad)
             background = SynkTheme.roundedBox(
                 fillColor = Color.parseColor("#101010"),
                 strokeColor = SynkTheme.BORDER_SUBTLE,
-                radiusPx = SynkTheme.dp(ctx, 16).toFloat(),
+                radiusPx = SynkTheme.dp(ctx, SynkTheme.RADIUS_CARD_DP).toFloat(),
                 strokePx = SynkTheme.dp(ctx, 1),
             )
         }
 
-        card.addView(TextView(ctx).apply {
-            text = "Pair with $hostName?"
-            textSize = 18f
-            typeface = SynkTheme.fontBold(ctx)
-            setTextColor(SynkTheme.TEXT_PRIMARY)
-        })
+        card.addView(SynkTheme.text(ctx, "Pair with $hostName?", 21f, SynkTheme.fontSemiBold(ctx), SynkTheme.TEXT_PRIMARY, 1.2f))
 
-        card.addView(TextView(ctx).apply {
-            text = "Confirm this 6-digit verification code matches your Windows PC before trusting its certificate ($fingerprintShort)."
-            textSize = 13f
-            typeface = SynkTheme.fontRegular(ctx)
-            setTextColor(SynkTheme.TEXT_SECONDARY)
-            setPadding(0, SynkTheme.dp(ctx, 8), 0, SynkTheme.dp(ctx, 18))
-        })
+        card.addView(
+            SynkTheme.text(
+                ctx,
+                "Confirm this 6-digit verification code matches your Windows PC before trusting its certificate ($fingerprintShort).",
+                14f,
+                SynkTheme.fontMedium(ctx),
+                SynkTheme.TEXT_SECONDARY,
+                1.4f,
+            ).apply { setPadding(0, SynkTheme.dp(ctx, 8), 0, SynkTheme.dp(ctx, 16)) },
+        )
 
         val spaced = if (sasCode.length == 6) {
             "${sasCode.substring(0, 3)}   ${sasCode.substring(3)}"
@@ -62,25 +58,22 @@ object PairingSheet {
             sasCode
         }
 
-        card.addView(TextView(ctx).apply {
-            text = spaced
-            textSize = 28f
-            typeface = Typeface.MONOSPACE
+        card.addView(SynkTheme.text(ctx, spaced, 28f, SynkTheme.fontSemiBold(ctx), SynkTheme.TEXT_PRIMARY, 1.2f).apply {
+            fontFeatureSettings = "tnum"
             letterSpacing = 0.14f
             gravity = Gravity.CENTER
-            setTextColor(SynkTheme.TEXT_PRIMARY)
-            setPadding(SynkTheme.dp(ctx, 12), SynkTheme.dp(ctx, 18), SynkTheme.dp(ctx, 12), SynkTheme.dp(ctx, 18))
+            setPadding(SynkTheme.dp(ctx, 12), SynkTheme.dp(ctx, 16), SynkTheme.dp(ctx, 12), SynkTheme.dp(ctx, 16))
             background = SynkTheme.roundedBox(
                 fillColor = SynkTheme.BG_CANVAS,
                 strokeColor = SynkTheme.BORDER_SUBTLE,
-                radiusPx = SynkTheme.dp(ctx, 12).toFloat(),
+                radiusPx = SynkTheme.dp(ctx, SynkTheme.RADIUS_CONTROL_DP).toFloat(),
                 strokePx = SynkTheme.dp(ctx, 1),
             )
         })
 
         val actions = LinearLayout(ctx).apply {
             orientation = LinearLayout.HORIZONTAL
-            setPadding(0, SynkTheme.dp(ctx, 18), 0, 0)
+            setPadding(0, SynkTheme.dp(ctx, 24), 0, 0)
         }
         actions.addView(
             SynkRows.secondaryButton(ctx, "Reject") {
@@ -88,7 +81,7 @@ object PairingSheet {
                 onDecision(false)
             }.apply {
                 layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply {
-                    marginEnd = SynkTheme.dp(ctx, 10)
+                    marginEnd = SynkTheme.dp(ctx, 12)
                 }
             },
         )

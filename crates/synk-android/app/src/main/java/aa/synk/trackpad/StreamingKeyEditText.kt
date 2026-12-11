@@ -10,6 +10,7 @@ import android.view.inputmethod.BaseInputConnection
 import android.view.inputmethod.EditorInfo
 import android.view.inputmethod.InputConnection
 import android.view.inputmethod.InputConnectionWrapper
+import android.view.inputmethod.InputMethodManager
 import android.widget.EditText
 
 /**
@@ -18,19 +19,31 @@ import android.widget.EditText
  * autocorrect and dictation. Backspace works even when the local box is empty. When a key cannot
  * be sent (no connection), the box goes back to what the PC has and "Not sent" is shown once.
  *
- * The keyboard is told not to learn from this field, since everything typed goes to the PC.
+ * The keyboard learns from this field like from any other, which keeps voice typing available.
+ * [privateMode] tells it not to (Gboard then switches to incognito mode, without voice typing).
  */
 class StreamingKeyEditText(context: Context) : EditText(context) {
 
     companion object {
         private const val VK_BACK = 0x08
         private const val VK_RETURN = 0x0D
-        private const val TRIM_THRESHOLD = 400
-        private const val TRIM_KEEP = 24
         private const val MAX_IME_DELETE = 64
-        private const val IME_FLAGS =
-            EditorInfo.IME_FLAG_NO_EXTRACT_UI or EditorInfo.IME_FLAG_NO_PERSONALIZED_LEARNING
+
+        /** The IME options of the box; only [privateMode] asks the keyboard not to learn. */
+        fun imeFlags(privateMode: Boolean): Int {
+            val base = EditorInfo.IME_ACTION_NONE or EditorInfo.IME_FLAG_NO_EXTRACT_UI
+            return if (privateMode) base or EditorInfo.IME_FLAG_NO_PERSONALIZED_LEARNING else base
+        }
     }
+
+    /** Not saved; the owner keeps it across screens. Changing it restarts the keyboard so it switches mode at once. */
+    var privateMode: Boolean = false
+        set(value) {
+            if (field == value) return
+            field = value
+            imeOptions = imeFlags(value)
+            context.getSystemService(InputMethodManager::class.java)?.restartInput(this)
+        }
 
     private val mirror = KeyMirror(object : KeySink {
         override fun backspace(): Boolean = tap(VK_BACK)
@@ -40,7 +53,7 @@ class StreamingKeyEditText(context: Context) : EditText(context) {
     private var notSentShown: Boolean = false
 
     init {
-        imeOptions = EditorInfo.IME_ACTION_NONE or IME_FLAGS
+        imeOptions = imeFlags(privateMode)
         setOnKeyListener { _, keyCode, event ->
             if (event.action == KeyEvent.ACTION_DOWN) {
                 when (keyCode) {
@@ -81,7 +94,7 @@ class StreamingKeyEditText(context: Context) : EditText(context) {
 
     override fun onCreateInputConnection(outAttrs: EditorInfo): InputConnection? {
         val base = super.onCreateInputConnection(outAttrs) ?: return null
-        outAttrs.imeOptions = outAttrs.imeOptions or IME_FLAGS
+        outAttrs.imeOptions = outAttrs.imeOptions or imeFlags(privateMode)
         return object : InputConnectionWrapper(base, true) {
             override fun deleteSurroundingText(beforeLength: Int, afterLength: Int): Boolean {
                 if (beforeLength > 0 && text.isNullOrEmpty()) {
@@ -142,12 +155,10 @@ class StreamingKeyEditText(context: Context) : EditText(context) {
     }
 
     // Drops the oldest words so the box stays small, without resetting the keyboard: only when
-    // nothing is being composed, and cut at a space so a word or surrogate pair is never split.
+    // nothing is being composed (see KeyMirror.trimCut).
     private fun trimIfLong(editable: Editable) {
-        val synced = mirror.text
-        if (synced.length <= TRIM_THRESHOLD) return
-        if (BaseInputConnection.getComposingSpanStart(editable) != -1) return
-        val cut = synced.lastIndexOf(' ', synced.length - TRIM_KEEP) + 1
+        val composing = BaseInputConnection.getComposingSpanStart(editable) != -1
+        val cut = KeyMirror.trimCut(mirror.text, composing)
         if (cut <= 0) return
 
         suppressSync = true

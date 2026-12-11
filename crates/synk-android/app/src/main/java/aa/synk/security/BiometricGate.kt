@@ -11,7 +11,7 @@ import android.os.CancellationSignal
  *
  * The session counts as unlocked after the keyguard is passed (`SynkApp` marks it on
  * ACTION_USER_PRESENT) and relocks on screen-off, so the prompt only appears when the app is
- * opened without a recent keyguard unlock. Headless components (OTP listener, PROCESS_TEXT,
+ * opened without a recent keyguard unlock. Headless components (PROCESS_TEXT,
  * share sheet, tile, foreground service) bypass the gate on purpose so they stay zero-friction.
  */
 object BiometricGate {

@@ -3,21 +3,21 @@ package aa.synk.ui.views
 import aa.synk.R
 import aa.synk.SynkApp
 import aa.synk.nativebridge.SynkNative
+import aa.synk.trackpad.AccelPreset
+import aa.synk.ui.Toasts
+import aa.synk.ui.components.GlideTabBar
 import aa.synk.ui.components.SynkRows
 import aa.synk.ui.components.SynkTheme
 import android.content.Context
 import android.content.Intent
-import android.provider.Settings
 import android.view.View
+import android.view.ViewGroup
 import android.widget.LinearLayout
 import android.widget.ScrollView
-import android.widget.Toast
 import androidx.core.content.FileProvider
 import java.io.File
 
-/**
- * WhisperDoc-style minimal hairline settings view for Android.
- */
+/** The settings screen: toggles and navigation rows in four labelled groups. */
 object SettingsView {
 
     fun build(ctx: Context, app: SynkApp, onLockNow: () -> Unit): View {
@@ -26,10 +26,10 @@ object SettingsView {
         }
         val col = LinearLayout(ctx).apply {
             orientation = LinearLayout.VERTICAL
-            setPadding(0, 0, 0, SynkTheme.dp(ctx, 20))
+            setPadding(0, 0, 0, SynkTheme.dp(ctx, 24))
         }
 
-        col.addView(SynkRows.sectionLabel(ctx, "Clipboard"))
+        col.addView(SynkRows.sectionLabel(ctx, "Clipboard", first = true))
         col.addView(
             SynkRows.toggleRow(
                 ctx = ctx,
@@ -40,28 +40,35 @@ object SettingsView {
                 onToggle = { app.receiveWinClipboardEnabled = it },
             ),
         )
-        col.addView(SynkRows.hairlineDivider(ctx))
+
+        col.addView(SynkRows.sectionLabel(ctx, "Trackpad"))
+        val presets = GlideTabBar(ctx, AccelPreset.entries.map { it.label }).apply {
+            moveTo(app.pointerAccelPreset.ordinal)
+            onUserSelect = { app.pointerAccelPreset = AccelPreset.entries[it] }
+            visibility = if (app.pointerAccel) View.VISIBLE else View.GONE
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT,
+            ).apply {
+                // Lines up with the text of the row above, past its icon.
+                marginStart = SynkTheme.dp(ctx, 38)
+                topMargin = SynkTheme.dp(ctx, 4)
+            }
+        }
         col.addView(
             SynkRows.toggleRow(
                 ctx = ctx,
-                iconRes = R.drawable.ic_shield,
-                title = "0-tap OTP auto-sync",
-                subtitle = "Push SMS & email verification codes to PC",
-                checked = app.otpAutoSyncEnabled,
-                onToggle = { app.otpAutoSyncEnabled = it },
+                iconRes = R.drawable.ic_mouse_pointer,
+                title = "Pointer acceleration",
+                subtitle = "Precise when slow, far when fast",
+                checked = app.pointerAccel,
+                onToggle = {
+                    app.pointerAccel = it
+                    presets.visibility = if (it) View.VISIBLE else View.GONE
+                },
             ),
         )
-        col.addView(SynkRows.hairlineDivider(ctx))
-        col.addView(
-            SynkRows.navRow(
-                ctx = ctx,
-                iconRes = R.drawable.ic_bell,
-                title = "Notification access",
-                subtitle = "Required once for 0-tap OTP extraction",
-                badge = "System",
-                onClick = { ctx.startActivity(Intent(Settings.ACTION_NOTIFICATION_LISTENER_SETTINGS)) },
-            ),
-        )
+        col.addView(presets)
 
         col.addView(SynkRows.sectionLabel(ctx, "Security"))
         col.addView(
@@ -74,11 +81,10 @@ object SettingsView {
                 onToggle = { app.relockOnScreenOff = it },
             ),
         )
-        col.addView(SynkRows.hairlineDivider(ctx))
         col.addView(
             SynkRows.navRow(
                 ctx = ctx,
-                iconRes = R.drawable.ic_shield,
+                iconRes = R.drawable.ic_lock,
                 title = "Lock Synk now",
                 subtitle = "Require biometrics before next trackpad use",
                 onClick = onLockNow,
@@ -89,21 +95,19 @@ object SettingsView {
         col.addView(
             SynkRows.toggleRow(
                 ctx = ctx,
-                iconRes = R.drawable.ic_bell,
+                iconRes = R.drawable.ic_file_text,
                 title = "Verbose debug logging",
                 subtitle = "Live trace saved to app logs (ADB & bug report)",
                 checked = app.debugLoggingEnabled,
                 onToggle = { app.debugLoggingEnabled = it },
             ),
         )
-        col.addView(SynkRows.hairlineDivider(ctx))
         col.addView(
             SynkRows.navRow(
                 ctx = ctx,
-                iconRes = R.drawable.ic_clipboard,
+                iconRes = R.drawable.ic_bug,
                 title = "Share bug report",
                 subtitle = "Email or save the trace log (it never contains keys or clipboard text)",
-                badge = "Export",
                 onClick = { shareBugReport(ctx) },
             ),
         )
@@ -115,7 +119,7 @@ object SettingsView {
     private fun shareBugReport(ctx: Context) {
         val path = SynkNative.exportBugReport()
         if (path.isEmpty()) {
-            Toast.makeText(ctx, "Could not generate bug report", Toast.LENGTH_SHORT).show()
+            Toasts.show(ctx, "Could not generate bug report")
             return
         }
         val file = File(path)

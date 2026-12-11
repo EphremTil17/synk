@@ -50,4 +50,20 @@ class KeyMirror(private val sink: KeySink) {
     fun reset(newText: String = "") {
         text = newText
     }
+
+    companion object {
+        private const val TRIM_THRESHOLD = 400
+        private const val TRIM_KEEP = 24
+
+        /**
+         * How many leading chars of the box's [text] to drop so it stays small, or 0 for none. The
+         * keyboard holds a composing region (dictation keeps one open while it revises words), and
+         * cutting text under it desyncs the keyboard, so nothing is dropped while [composing].
+         * The cut is just after a space, so a word or surrogate pair is never split.
+         */
+        fun trimCut(text: String, composing: Boolean): Int {
+            if (composing || text.length <= TRIM_THRESHOLD) return 0
+            return text.lastIndexOf(' ', text.length - TRIM_KEEP) + 1
+        }
+    }
 }

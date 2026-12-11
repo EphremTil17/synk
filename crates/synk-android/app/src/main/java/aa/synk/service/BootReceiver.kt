@@ -7,7 +7,7 @@ import android.content.Intent
 
 /**
  * Restarts the foreground service after a reboot when it was running before the phone shut down,
- * so share, clipboard and "Copy to PC" can reach the PC without the user opening Synk first.
+ * so share, clipboard and "Send to PC" can reach the PC without the user opening Synk first.
  * Android may refuse a foreground start; the service then simply stays off until the app opens.
  */
 class BootReceiver : BroadcastReceiver() {

@@ -15,8 +15,6 @@
     <uses-permission android:name="android.permission.WAKE_LOCK" />
     <uses-permission android:name="android.permission.RECEIVE_BOOT_COMPLETED" />
     <uses-permission android:name="android.permission.USE_BIOMETRIC" />
-    <!-- Android 15+ redacts OTP notifications for listeners unless this is granted (harmless otherwise). -->
-    <uses-permission android:name="android.permission.RECEIVE_SENSITIVE_NOTIFICATIONS" />
 
     <application
         android:name=".SynkApp"
@@ -36,18 +34,18 @@
             android:exported="true"
             android:configChanges="orientation|screenSize|screenLayout|smallestScreenSize|uiMode|keyboard|keyboardHidden"
             android:launchMode="singleTask"
-            android:windowSoftInputMode="adjustResize">
+            android:windowSoftInputMode="adjustResize|stateHidden">
             <intent-filter>
                 <action android:name="android.intent.action.MAIN" />
                 <category android:name="android.intent.category.LAUNCHER" />
             </intent-filter>
         </activity>
 
-        <!-- Channel 2: "Copy to PC" in Android's text-selection menu -->
+        <!-- Channel 1: "Send to PC" in Android's text-selection menu -->
         <activity
             android:name=".clipboard.ProcessTextActivity"
             android:exported="true"
-            android:label="Copy to PC"
+            android:label="Send to PC"
             android:theme="@style/Theme.Synk.Transparent"
             android:excludeFromRecents="true"
             android:noHistory="true">
@@ -56,22 +54,32 @@
                 <category android:name="android.intent.category.DEFAULT" />
                 <data android:mimeType="text/plain" />
             </intent-filter>
+            <!-- Makes Synk visible to apps such as Messages and Gmail: they do not list PROCESS_TEXT
+                 in their <queries>, so Android 11+ hides Synk from their text-selection menus, but
+                 they do list https link handlers. Without the DEFAULT category no ordinary link tap
+                 resolves here, and https alone does not qualify Synk as a browser. An app that lists
+                 handlers itself and picks Synk sends the link to the PC. -->
+            <intent-filter>
+                <action android:name="android.intent.action.VIEW" />
+                <category android:name="android.intent.category.BROWSABLE" />
+                <data android:scheme="https" />
+            </intent-filter>
         </activity>
 
-        <!-- Channel 3: share sheet. One image -> PC clipboard, other files -> Downloads\Synk, text -> PC clipboard -->
+        <!-- Channel 2: share sheet. One image -> PC clipboard, other files -> Downloads\Synk, text -> PC clipboard -->
         <activity
             android:name=".clipboard.ShareReceiverActivity"
             android:exported="true"
-            android:label="Copy to PC Clipboard"
+            android:label="Send to PC"
             android:theme="@style/Theme.Synk.Transparent"
             android:excludeFromRecents="true"
             android:noHistory="true">
-            <intent-filter android:label="Copy image to PC">
+            <intent-filter android:label="Send image to PC">
                 <action android:name="android.intent.action.SEND" />
                 <category android:name="android.intent.category.DEFAULT" />
                 <data android:mimeType="image/*" />
             </intent-filter>
-            <intent-filter android:label="Copy text to PC">
+            <intent-filter android:label="Send text to PC">
                 <action android:name="android.intent.action.SEND" />
                 <category android:name="android.intent.category.DEFAULT" />
                 <data android:mimeType="text/plain" />
@@ -84,7 +92,7 @@
             </intent-filter>
         </activity>
 
-        <!-- Channel 4: transparent focus grabber (clipboard reads need focus) for the Quick Settings tile and notification button.
+        <!-- Channel 3: transparent focus grabber (clipboard reads need focus) for the Quick Settings tile and notification button.
              The empty task affinity puts it in a task of its own, so finishing returns to the app the user was in
              instead of bringing MainActivity (or the unlock prompt) forward. -->
         <activity
@@ -109,21 +117,6 @@
             android:name=".service.SynkForegroundService"
             android:exported="false"
             android:foregroundServiceType="connectedDevice" />
-
-        <!-- Channel 1: 0-tap SMS/Email OTP extractor. Needs the user's notification-access grant; the
-             "OTP auto-sync" setting enables and disables this component. -->
-        <service
-            android:name=".clipboard.OtpNotificationListener"
-            android:exported="true"
-            android:label="Synk OTP Auto-Sync"
-            android:permission="android.permission.BIND_NOTIFICATION_LISTENER_SERVICE">
-            <intent-filter>
-                <action android:name="android.service.notification.NotificationListenerService" />
-            </intent-filter>
-            <meta-data
-                android:name="android.service.notification.default_filter_types"
-                android:value="conversations|alerting" />
-        </service>
 
         <!-- Quick Settings Tile for 1-tap clipboard push -->
         <service

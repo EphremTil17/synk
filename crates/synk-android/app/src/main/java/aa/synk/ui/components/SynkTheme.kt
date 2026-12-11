@@ -5,12 +5,16 @@ import android.annotation.SuppressLint
 import android.content.Context
 import android.graphics.Color
 import android.graphics.Typeface
+import android.graphics.drawable.Drawable
 import android.graphics.drawable.GradientDrawable
+import android.graphics.drawable.InsetDrawable
+import android.util.TypedValue
 import android.view.MotionEvent
 import android.view.View
+import android.widget.TextView
 
 /**
- * Unified WhisperDoc-inspired design tokens and bundled `Outfit` typography for Android.
+ * Design tokens and bundled `Outfit` typography for Android.
  */
 object SynkTheme {
     val BG_CANVAS = Color.parseColor("#0A0A0A")
@@ -21,21 +25,24 @@ object SynkTheme {
 
     val TEXT_PRIMARY = Color.parseColor("#F5F5F5")
     val TEXT_SECONDARY = Color.parseColor("#8A8A8A")
-    val TEXT_MUTED = Color.parseColor("#5C5C5C")
+
+    // 5.0:1 on the canvas, 4.5:1 on the badge fill: the lowest grey that still reads as text.
+    val TEXT_MUTED = Color.parseColor("#808080")
 
     val ACCENT_WHITE = Color.parseColor("#FFFFFF")
     val ACCENT_DARK = Color.parseColor("#0A0A0A")
     val STATUS_GREEN = Color.parseColor("#34D399")
     val STATUS_IDLE = Color.parseColor("#525252")
 
-    private var regular: Typeface? = null
+    /** Corner radius of buttons, inputs, the glide pill and anything else that sits inside a container. */
+    const val RADIUS_CONTROL_DP = 12
+
+    /** Corner radius of cards, bars and dialogs; a container padded by 4 dp around a control, so the corners nest. */
+    const val RADIUS_CARD_DP = 16
+
     private var medium: Typeface? = null
     private var semiBold: Typeface? = null
     private var bold: Typeface? = null
-
-    fun fontRegular(ctx: Context): Typeface =
-        regular ?: ctx.resources.getFont(R.font.outfit_regular)
-            .also { regular = it }
 
     fun fontMedium(ctx: Context): Typeface =
         medium ?: ctx.resources.getFont(R.font.outfit_medium)
@@ -52,6 +59,20 @@ object SynkTheme {
     fun dp(ctx: Context, value: Int): Int =
         (value * ctx.resources.displayMetrics.density).toInt()
 
+    /** [value] sp in px, so text-related sizes follow the user's font scale. */
+    fun sp(ctx: Context, value: Float): Float =
+        TypedValue.applyDimension(TypedValue.COMPLEX_UNIT_SP, value, ctx.resources.displayMetrics)
+
+    /** A text view in one of the app's type styles; [lineRatio] is the line height over the font size. */
+    fun text(ctx: Context, text: String, sizeSp: Float, typeface: Typeface, color: Int, lineRatio: Float): TextView =
+        TextView(ctx).apply {
+            this.text = text
+            textSize = sizeSp
+            this.typeface = typeface
+            setTextColor(color)
+            lineHeight = (sp(ctx, sizeSp) * lineRatio).toInt()
+        }
+
     fun roundedBox(
         fillColor: Int,
         strokeColor: Int = Color.TRANSPARENT,
@@ -66,6 +87,10 @@ object SynkTheme {
             cornerRadius = radiusPx
         }
     }
+
+    /** [drawable] drawn smaller by the given insets, so its view keeps a larger touch area than the tile shows. */
+    fun inset(ctx: Context, drawable: Drawable, horizontalDp: Int, verticalDp: Int): InsetDrawable =
+        InsetDrawable(drawable, dp(ctx, horizontalDp), dp(ctx, verticalDp), dp(ctx, horizontalDp), dp(ctx, verticalDp))
 
     /** Subtle tactile press scale micro-animation matching our Windows UI feel. */
     fun animatePress(view: View, pressed: Boolean) {

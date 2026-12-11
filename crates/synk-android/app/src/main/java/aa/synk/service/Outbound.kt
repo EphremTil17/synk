@@ -25,7 +25,7 @@ sealed class Outgoing {
 }
 
 /**
- * The one way the share sheet, the clipboard grabber and "Copy to PC" put something on the PC.
+ * The one way the share sheet, the clipboard grabber and "Send to PC" put something on the PC.
  * With a session up it goes straight to the engine. Without one (after a reboot or process
  * death) and with a paired PC known, it waits in a small queue while the service connects to
  * that PC, and [flush] sends it when the connection is up. Waiting items expire after

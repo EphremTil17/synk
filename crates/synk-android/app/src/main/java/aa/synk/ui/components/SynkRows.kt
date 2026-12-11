@@ -4,6 +4,7 @@ import aa.synk.R
 import android.annotation.SuppressLint
 import android.content.Context
 import android.graphics.Typeface
+import android.graphics.drawable.Drawable
 import android.view.Gravity
 import android.view.HapticFeedbackConstants
 import android.view.MotionEvent
@@ -14,17 +15,21 @@ import android.widget.LinearLayout
 import android.widget.TextView
 
 /**
- * Reusable WhisperDoc-style list rows, buttons, badges, and cards shared across all Android screens.
+ * Rows, buttons, badges and cards shared across all Android screens. Rows carry no dividers: a
+ * group is told apart by its section label and the row height alone.
  */
 object SynkRows {
 
-    fun sectionLabel(ctx: Context, title: String): TextView {
-        return TextView(ctx).apply {
-            text = title
-            textSize = 13f
-            typeface = SynkTheme.fontMedium(ctx)
-            setTextColor(SynkTheme.TEXT_SECONDARY)
-            setPadding(0, SynkTheme.dp(ctx, 16), 0, SynkTheme.dp(ctx, 8))
+    private const val BODY_LINE = 1.4f
+    private const val TITLE_LINE = 1.2f
+    private const val ONE_LINE_ROW_DP = 56
+    private const val TWO_LINE_ROW_DP = 68
+    const val TOUCH_TARGET_DP = 48
+
+    /** The label above a group. A first label sits at the top of its screen; any other opens a 28 dp gap. */
+    fun sectionLabel(ctx: Context, title: String, first: Boolean = false): TextView {
+        return SynkTheme.text(ctx, title, 13f, SynkTheme.fontSemiBold(ctx), SynkTheme.TEXT_SECONDARY, BODY_LINE).apply {
+            setPadding(0, if (first) 0 else SynkTheme.dp(ctx, 28), 0, SynkTheme.dp(ctx, 8))
         }
     }
 
@@ -36,25 +41,56 @@ object SynkRows {
             background = SynkTheme.roundedBox(
                 fillColor = SynkTheme.BG_SURFACE,
                 strokeColor = SynkTheme.BORDER_HAIRLINE,
-                radiusPx = SynkTheme.dp(ctx, 14).toFloat(),
+                radiusPx = SynkTheme.dp(ctx, SynkTheme.RADIUS_CARD_DP).toFloat(),
                 strokePx = SynkTheme.dp(ctx, 1),
             )
             layoutParams = LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT,
                 ViewGroup.LayoutParams.WRAP_CONTENT,
-            ).apply {
-                bottomMargin = SynkTheme.dp(ctx, 12)
+            )
+        }
+    }
+
+    /** A title and an optional subtitle, stacked; it takes the width the row's other views leave. */
+    fun textStack(ctx: Context, title: String, subtitle: String): LinearLayout {
+        return LinearLayout(ctx).apply {
+            orientation = LinearLayout.VERTICAL
+            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply {
+                marginEnd = SynkTheme.dp(ctx, 12)
+            }
+            addView(SynkTheme.text(ctx, title, 16f, SynkTheme.fontMedium(ctx), SynkTheme.TEXT_PRIMARY, TITLE_LINE))
+            if (subtitle.isNotEmpty()) {
+                addView(
+                    SynkTheme.text(ctx, subtitle, 14f, SynkTheme.fontMedium(ctx), SynkTheme.TEXT_SECONDARY, BODY_LINE).apply {
+                        setPadding(0, SynkTheme.dp(ctx, 2), 0, 0)
+                    },
+                )
             }
         }
     }
 
-    fun hairlineDivider(ctx: Context): View {
-        return View(ctx).apply {
-            setBackgroundColor(SynkTheme.BORDER_HAIRLINE)
+    /** An icon, a [textStack] and an optional [trailing] control, at least 56 dp tall (68 dp with a subtitle). */
+    fun row(ctx: Context, iconRes: Int, title: String, subtitle: String, trailing: View? = null): LinearLayout {
+        return LinearLayout(ctx).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            minimumHeight = SynkTheme.dp(ctx, if (subtitle.isEmpty()) ONE_LINE_ROW_DP else TWO_LINE_ROW_DP)
+            setPadding(0, SynkTheme.dp(ctx, 8), 0, SynkTheme.dp(ctx, 8))
             layoutParams = LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT,
-                SynkTheme.dp(ctx, 1),
+                ViewGroup.LayoutParams.WRAP_CONTENT,
             )
+            addView(
+                ImageView(ctx).apply {
+                    setImageResource(iconRes)
+                    importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO
+                    layoutParams = LinearLayout.LayoutParams(SynkTheme.dp(ctx, 22), SynkTheme.dp(ctx, 22)).apply {
+                        marginEnd = SynkTheme.dp(ctx, 16)
+                    }
+                },
+            )
+            addView(textStack(ctx, title, subtitle))
+            if (trailing != null) addView(trailing)
         }
     }
 
@@ -66,11 +102,15 @@ object SynkRows {
         checked: Boolean,
         onToggle: (Boolean) -> Unit,
     ): LinearLayout {
-        val row = baseRowContainer(ctx)
-        row.addView(rowIcon(ctx, iconRes))
-        row.addView(rowTextStack(ctx, title, subtitle))
-        row.addView(SynkToggle(ctx, checked, onToggle))
-        return row
+        // The whole row is the target: the switch alone is only 26dp tall.
+        val toggle = SynkToggle(ctx, checked, onToggle).apply { contentDescription = title }
+        return row(ctx, iconRes, title, subtitle, toggle).apply {
+            isClickable = true
+            isFocusable = true
+            importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO
+            setOnClickListener { toggle.performClick() }
+            SynkTheme.attachPressFeedback(this)
+        }
     }
 
     fun navRow(
@@ -78,41 +118,29 @@ object SynkRows {
         iconRes: Int,
         title: String,
         subtitle: String,
-        badge: String? = null,
         onClick: () -> Unit,
     ): LinearLayout {
-        val row = baseRowContainer(ctx).apply {
+        val chevron = ImageView(ctx).apply {
+            setImageResource(R.drawable.ic_chevron_right)
+            importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO
+            layoutParams = LinearLayout.LayoutParams(SynkTheme.dp(ctx, 22), SynkTheme.dp(ctx, 22))
+        }
+        return row(ctx, iconRes, title, subtitle, chevron).apply {
             isClickable = true
             isFocusable = true
             setOnClickListener { onClick() }
+            SynkTheme.attachPressFeedback(this)
         }
-        SynkTheme.attachPressFeedback(row)
-        row.addView(rowIcon(ctx, iconRes))
-        row.addView(rowTextStack(ctx, title, subtitle))
-        if (!badge.isNullOrEmpty()) {
-            row.addView(monoPill(ctx, badge).apply {
-                (layoutParams as? LinearLayout.LayoutParams)?.marginEnd = SynkTheme.dp(ctx, 8)
-            })
-        }
-        row.addView(ImageView(ctx).apply {
-            setImageResource(R.drawable.ic_chevron_right)
-            layoutParams = LinearLayout.LayoutParams(SynkTheme.dp(ctx, 18), SynkTheme.dp(ctx, 18))
-        })
-        return row
     }
 
-    fun monoPill(ctx: Context, label: String): TextView {
-        return TextView(ctx).apply {
-            text = label
-            textSize = 11.5f
-            typeface = Typeface.MONOSPACE
-            setTextColor(SynkTheme.TEXT_PRIMARY)
-            setPadding(
-                SynkTheme.dp(ctx, 10),
-                SynkTheme.dp(ctx, 5),
-                SynkTheme.dp(ctx, 10),
-                SynkTheme.dp(ctx, 5),
-            )
+    /** The one pill style: status text, and live figures kept steady by tabular digits. */
+    fun badgePill(ctx: Context, label: String): TextView {
+        return SynkTheme.text(ctx, label, 13f, SynkTheme.fontMedium(ctx), SynkTheme.TEXT_PRIMARY, BODY_LINE).apply {
+            // Tabular figures keep a pill with live digits (latency) from jittering.
+            fontFeatureSettings = "tnum"
+            gravity = Gravity.CENTER
+            minHeight = SynkTheme.dp(ctx, 28)
+            setPadding(SynkTheme.dp(ctx, 12), 0, SynkTheme.dp(ctx, 12), 0)
             background = SynkTheme.roundedBox(
                 fillColor = SynkTheme.BG_BADGE,
                 strokeColor = SynkTheme.BORDER_SUBTLE,
@@ -127,63 +155,37 @@ object SynkRows {
     }
 
     fun primaryButton(ctx: Context, label: String, onClick: () -> Unit): TextView {
-        return TextView(ctx).apply {
-            text = label
-            textSize = 13.5f
-            typeface = SynkTheme.fontSemiBold(ctx)
-            gravity = Gravity.CENTER
-            setTextColor(SynkTheme.ACCENT_DARK)
-            setPadding(
-                SynkTheme.dp(ctx, 16),
-                SynkTheme.dp(ctx, 11),
-                SynkTheme.dp(ctx, 16),
-                SynkTheme.dp(ctx, 11),
-            )
-            background = SynkTheme.roundedBox(
-                fillColor = SynkTheme.ACCENT_WHITE,
-                radiusPx = SynkTheme.dp(ctx, 10).toFloat(),
-            )
-            isClickable = true
-            isFocusable = true
-            setOnClickListener { onClick() }
-            SynkTheme.attachPressFeedback(this)
-        }
+        val fill = SynkTheme.roundedBox(
+            fillColor = SynkTheme.ACCENT_WHITE,
+            radiusPx = SynkTheme.dp(ctx, SynkTheme.RADIUS_CONTROL_DP).toFloat(),
+        )
+        return button(ctx, label, SynkTheme.fontSemiBold(ctx), SynkTheme.ACCENT_DARK, fill, onClick)
     }
 
-    fun secondaryButton(ctx: Context, label: String, onClick: () -> Unit): TextView {
-        return TextView(ctx).apply {
-            text = label
-            textSize = 13.5f
-            typeface = SynkTheme.fontMedium(ctx)
-            gravity = Gravity.CENTER
-            setTextColor(SynkTheme.TEXT_PRIMARY)
-            setPadding(
-                SynkTheme.dp(ctx, 16),
-                SynkTheme.dp(ctx, 11),
-                SynkTheme.dp(ctx, 16),
-                SynkTheme.dp(ctx, 11),
-            )
-            background = SynkTheme.roundedBox(
-                fillColor = SynkTheme.BG_BADGE,
-                strokeColor = SynkTheme.BORDER_SUBTLE,
-                radiusPx = SynkTheme.dp(ctx, 10).toFloat(),
-                strokePx = SynkTheme.dp(ctx, 1),
-            )
-            isClickable = true
-            isFocusable = true
-            setOnClickListener { onClick() }
-            SynkTheme.attachPressFeedback(this)
-        }
-    }
+    /** A tile drawn [tileInsetDp] short at the top and bottom, which keeps its 48 dp touch height. */
+    fun secondaryButton(ctx: Context, label: String, tileInsetDp: Int = 0, onClick: () -> Unit): TextView =
+        button(ctx, label, SynkTheme.fontMedium(ctx), SynkTheme.TEXT_PRIMARY, secondaryTile(ctx, tileInsetDp), onClick)
 
     /**
-     * A button that presses on touch-down and releases on touch-up or cancel (so it can be held),
-     * with a haptic tick on press.
+     * An icon button that presses on touch-down and releases on touch-up or cancel (so it can be
+     * held), with a haptic tick on press. The caller sets its size.
      */
     @SuppressLint("ClickableViewAccessibility")
-    fun holdButton(ctx: Context, label: String, onPress: () -> Unit, onRelease: () -> Unit): TextView {
-        return secondaryButton(ctx, label) { }.apply {
-            setOnClickListener(null)
+    fun holdButton(
+        ctx: Context,
+        iconRes: Int,
+        description: String,
+        tileInsetDp: Int,
+        onPress: () -> Unit,
+        onRelease: () -> Unit,
+    ): ImageView {
+        return ImageView(ctx).apply {
+            setImageResource(iconRes)
+            contentDescription = description
+            scaleType = ImageView.ScaleType.CENTER
+            background = secondaryTile(ctx, tileInsetDp)
+            isClickable = true
+            isFocusable = true
             setOnTouchListener { v, event ->
                 when (event.actionMasked) {
                     MotionEvent.ACTION_DOWN -> {
@@ -204,51 +206,38 @@ object SynkRows {
         }
     }
 
-    private fun baseRowContainer(ctx: Context): LinearLayout {
-        return LinearLayout(ctx).apply {
-            orientation = LinearLayout.HORIZONTAL
-            gravity = Gravity.CENTER_VERTICAL
-            setPadding(0, SynkTheme.dp(ctx, 14), 0, SynkTheme.dp(ctx, 14))
-            layoutParams = LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT,
-                ViewGroup.LayoutParams.WRAP_CONTENT,
-            )
-        }
-    }
+    private fun secondaryTile(ctx: Context, tileInsetDp: Int): Drawable =
+        SynkTheme.inset(
+            ctx,
+            SynkTheme.roundedBox(
+                fillColor = SynkTheme.BG_BADGE,
+                strokeColor = SynkTheme.BORDER_SUBTLE,
+                radiusPx = SynkTheme.dp(ctx, SynkTheme.RADIUS_CONTROL_DP).toFloat(),
+                strokePx = SynkTheme.dp(ctx, 1),
+            ),
+            horizontalDp = 0,
+            verticalDp = tileInsetDp,
+        )
 
-    private fun rowIcon(ctx: Context, iconRes: Int): ImageView {
-        return ImageView(ctx).apply {
-            setImageResource(iconRes)
-            layoutParams = LinearLayout.LayoutParams(
-                SynkTheme.dp(ctx, 20),
-                SynkTheme.dp(ctx, 20),
-            ).apply {
-                marginEnd = SynkTheme.dp(ctx, 14)
-            }
-        }
-    }
-
-    private fun rowTextStack(ctx: Context, title: String, subtitle: String): LinearLayout {
-        return LinearLayout(ctx).apply {
-            orientation = LinearLayout.VERTICAL
-            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply {
-                marginEnd = SynkTheme.dp(ctx, 12)
-            }
-            addView(TextView(ctx).apply {
-                text = title
-                textSize = 15.5f
-                typeface = SynkTheme.fontSemiBold(ctx)
-                setTextColor(SynkTheme.TEXT_PRIMARY)
-            })
-            if (subtitle.isNotEmpty()) {
-                addView(TextView(ctx).apply {
-                    text = subtitle
-                    textSize = 12.5f
-                    typeface = SynkTheme.fontRegular(ctx)
-                    setTextColor(SynkTheme.TEXT_SECONDARY)
-                    setPadding(0, SynkTheme.dp(ctx, 2), 0, 0)
-                })
-            }
+    private fun button(
+        ctx: Context,
+        label: String,
+        typeface: Typeface,
+        color: Int,
+        tile: Drawable,
+        onClick: () -> Unit,
+    ): TextView {
+        return SynkTheme.text(ctx, label, 16f, typeface, color, TITLE_LINE).apply {
+            // Before the padding: a background replaces the view's padding with its own.
+            background = tile
+            maxLines = 1
+            gravity = Gravity.CENTER
+            minHeight = SynkTheme.dp(ctx, TOUCH_TARGET_DP)
+            setPadding(SynkTheme.dp(ctx, 20), 0, SynkTheme.dp(ctx, 20), 0)
+            isClickable = true
+            isFocusable = true
+            setOnClickListener { onClick() }
+            SynkTheme.attachPressFeedback(this)
         }
     }
 }

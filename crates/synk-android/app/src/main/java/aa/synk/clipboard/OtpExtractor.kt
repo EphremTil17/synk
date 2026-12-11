@@ -1,16 +1,14 @@
 package aa.synk.clipboard
 
 /**
- * One-time-code extractor for SMS and email notifications.
+ * One-time-code detector for message text (a selection, a share or the clipboard).
  *
- * A code is only taken from the message body, and only next to a verification keyword
- * ("code ... 482910", "482910 is your ...", "Use 482910 to ..."). The title is the sender in
- * most apps, so it is consulted for a keyword but never searched for the code itself. A
- * 4-digit year, a number glued to letters or currency, a number introduced by a currency or
- * card marker ("INR 15000", "card ending 4321", "XX1234"), and a number inside a longer
- * hyphenated or decimal number are rejected; of the rest, the number nearest after the
- * keyword wins. This is a heuristic: it can still miss or misread unusual messages (an amount
- * with no marker in front of it, for instance).
+ * A code is only taken next to a verification keyword ("code ... 482910", "482910 is your ...",
+ * "Use 482910 to ..."). A 4-digit year, a number glued to letters or currency, a number
+ * introduced by a currency or card marker ("INR 15000", "card ending 4321", "XX1234"), and a
+ * number inside a longer hyphenated or decimal number are rejected; of the rest, the number
+ * nearest after the keyword wins. This heuristic can still miss or misread unusual messages
+ * (an amount with no marker in front of it, for instance).
  *
  * Text that is nothing but 6 or 8 digits is a bare authenticator code ([isBareCode]).
  */
@@ -57,38 +55,22 @@ object OtpExtractor {
     // An authenticator code copied on its own: exactly 6 or 8 digits.
     private val BARE_CODE = Regex("""\d{6}|\d{8}""")
 
-    // Android 15 replaces the text of a notification it considers sensitive with this.
-    private val REDACTED = Regex("""(?i)sensitive\s+notification\s+content\s+hidden""")
-
-    // Body is nothing but the code (the keyword is in the title).
-    private val BODY_IS_CODE = Regex("""^\s*$BEFORE$CODE$AFTER\s*$""")
-
-    fun extract(title: String?, body: String?): String? {
+    fun extract(body: String?): String? {
         val text = body?.trim().orEmpty()
         if (text.isEmpty()) return null
-        if (!CONTEXT.containsMatchIn(text) && (title == null || !CONTEXT.containsMatchIn(title))) return null
+        if (!CONTEXT.containsMatchIn(text)) return null
 
         firstCode(KEYWORD_THEN_CODE, text, allowYear = false)?.let { return it }
         firstCode(CODE_THEN_IS_YOUR, text, allowYear = true)?.let { return it }
         firstCode(USE_CODE_TO, text, allowYear = false)?.let { return it }
-        if (title != null && CONTEXT.containsMatchIn(title)) {
-            firstCode(BODY_IS_CODE, text, allowYear = false)?.let { return it }
-        }
         return null
     }
 
     /** True when [text] reads like a message carrying a one-time code, or is a bare code. */
-    fun looksLikeOtp(text: String): Boolean = isBareCode(text) || extract(null, text) != null
+    fun looksLikeOtp(text: String): Boolean = isBareCode(text) || extract(text) != null
 
     /** True when [text], trimmed, is exactly 6 or 8 digits (the usual TOTP lengths). */
     fun isBareCode(text: String): Boolean = BARE_CODE.matches(text.trim())
-
-    /**
-     * True when [text] is empty or the English placeholder Android 15 shows instead of a hidden
-     * notification text. The placeholder is localized by the system, so on a phone in another
-     * language only the empty case is recognised.
-     */
-    fun isRedacted(text: String?): Boolean = text.isNullOrBlank() || REDACTED.containsMatchIn(text)
 
     private fun firstCode(pattern: Regex, text: String, allowYear: Boolean): String? {
         for (match in pattern.findAll(text)) {

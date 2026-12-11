@@ -7,6 +7,7 @@
         <item name="android:navigationBarColor">#0A0A0A</item>
         <item name="android:textColorPrimary">#F5F5F5</item>
         <item name="android:textColorSecondary">#8A8A8A</item>
+        <item name="android:fontFamily">@font/outfit</item>
         <!-- Android 12+ native splash screen -->
         <item name="android:windowSplashScreenBackground">#0A0A0A</item>
         <item name="android:windowSplashScreenAnimatedIcon">@drawable/ic_launcher_foreground</item>
@@ -18,6 +19,7 @@
         <item name="android:windowContentOverlay">@null</item>
         <item name="android:windowNoTitle">true</item>
         <item name="android:backgroundDimEnabled">false</item>
+        <item name="android:fontFamily">@font/outfit</item>
         <item name="android:windowAnimationStyle">@null</item>
     </style>
 </resources>

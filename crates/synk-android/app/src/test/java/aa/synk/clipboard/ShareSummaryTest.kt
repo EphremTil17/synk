@@ -47,7 +47,7 @@ class ShareSummaryTest {
 
     @Test
     fun textMessagesCoverEveryOutcome() {
-        assertEquals("Text copied to PC", ShareSummary.text(Outcome.SENT, "Text copied to PC"))
+        assertEquals("Text sent to PC", ShareSummary.text(Outcome.SENT, "Text sent to PC"))
         assertEquals("Connecting to the PC to send it", ShareSummary.text(Outcome.PENDING, "x"))
         assertEquals("Not connected to your PC", ShareSummary.text(Outcome.NO_PC, "x"))
         assertEquals("Couldn't send to PC", ShareSummary.text(Outcome.REJECTED, "x"))

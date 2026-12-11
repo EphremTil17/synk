@@ -1,7 +1,10 @@
 package aa.synk.trackpad
 
+import aa.synk.R
+import aa.synk.SynkApp
 import aa.synk.nativebridge.SynkNative
 import aa.synk.ui.components.SynkTheme
+import android.animation.ValueAnimator
 import android.content.Context
 import android.graphics.Bitmap
 import android.graphics.BitmapShader
@@ -32,7 +35,20 @@ import kotlin.math.ceil
  */
 class TrackpadView(context: Context) : View(context) {
 
+    private companion object {
+        const val HINT_FADE_MS = 160L
+        const val HINT_ICON_ALPHA = 128
+        const val MAX_FINGERS = 5
+
+        // The offline banner covers the top 12 + 48 dp of the pad; the hint stays below it.
+        const val HINT_TOP_RESERVE_DP = 68
+        const val HINT_ICON_GAP_DP = 20
+        const val HINT_TEXT_BELOW_TITLE_DP = 50
+    }
+
     private val density = resources.displayMetrics.density
+    private val pointerAccel: AccelPreset?
+        get() = (context.applicationContext as SynkApp).let { if (it.pointerAccel) it.pointerAccelPreset else null }
 
     private val gestures = TrackpadGestures(
         density,
@@ -60,23 +76,23 @@ class TrackpadView(context: Context) : View(context) {
     }
 
     private val hintTitlePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-        color = Color.parseColor("#444444")
+        color = SynkTheme.TEXT_SECONDARY
         typeface = SynkTheme.fontMedium(context)
-        textSize = SynkTheme.dp(context, 14).toFloat()
+        textSize = SynkTheme.sp(context, 16f)
         textAlign = Paint.Align.CENTER
     }
 
     private val hintSubPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-        color = Color.parseColor("#303030")
-        typeface = SynkTheme.fontRegular(context)
-        textSize = SynkTheme.dp(context, 12).toFloat()
+        color = SynkTheme.TEXT_MUTED
+        typeface = SynkTheme.fontMedium(context)
+        textSize = SynkTheme.sp(context, 14f)
         textAlign = Paint.Align.CENTER
     }
 
     private val boundsRect = RectF()
     private val dotRect = RectF()
     private val clipPath = Path()
-    private val cornerRadius = SynkTheme.dp(context, 18).toFloat()
+    private val cornerRadius = SynkTheme.dp(context, SynkTheme.RADIUS_CARD_DP).toFloat()
     private val dotSpacing = SynkTheme.dp(context, 24).toFloat()
     private val glowRadius = SynkTheme.dp(context, 72).toFloat()
 
@@ -103,10 +119,18 @@ class TrackpadView(context: Context) : View(context) {
         )
     }
 
+    // A decorative hint of a hand on a touchpad, in the muted grey.
+    private val hintIcon = resources.getDrawable(R.drawable.ic_hand, context.theme).mutate().apply { setTint(SynkTheme.TEXT_MUTED) }
+    private var hintAlpha = 1f
+    private var hintFade: ValueAnimator? = null
+
     private var activeTouch = false
     private var outOfBounds = false
-    private var touchX = 0f
-    private var touchY = 0f
+
+    // Where every finger on the pad is, for one glow each; the gestures themselves use the centroid.
+    private val fingerX = FloatArray(MAX_FINGERS)
+    private val fingerY = FloatArray(MAX_FINGERS)
+    private var fingerCount = 0
 
     init {
         isSoundEffectsEnabled = false
@@ -133,24 +157,66 @@ class TrackpadView(context: Context) : View(context) {
         canvas.drawRoundRect(boundsRect, cornerRadius, cornerRadius, fillPaint)
         if (!dotRect.isEmpty) canvas.drawRect(dotRect, dotPaint)
 
-        if (activeTouch && !outOfBounds) {
+        if (activeTouch) {
             val save = canvas.save()
             canvas.clipPath(clipPath)
-            canvas.translate(touchX, touchY)
-            canvas.drawCircle(0f, 0f, glowRadius, glowPaint)
+            for (i in 0 until fingerCount) {
+                if (!isInsideBounds(fingerX[i], fingerY[i])) continue
+                canvas.translate(fingerX[i], fingerY[i])
+                canvas.drawCircle(0f, 0f, glowRadius, glowPaint)
+                canvas.translate(-fingerX[i], -fingerY[i])
+            }
             canvas.restoreToCount(save)
-        } else {
-            val cy = height / 2f
-            canvas.drawText("Precision Trackpad", width / 2f, cy - SynkTheme.dp(context, 6), hintTitlePaint)
-            canvas.drawText(
-                "Tap to click · Two fingers to scroll or right-click",
-                width / 2f,
-                cy + SynkTheme.dp(context, 14),
-                hintSubPaint,
-            )
         }
+        if (hintAlpha > 0f) drawHint(canvas)
 
         canvas.drawRoundRect(boundsRect, cornerRadius, cornerRadius, borderPaint)
+    }
+
+    // The icon (when there is room for it) and three lines of text, centred in the pad below the strip
+    // the offline banner covers, so nothing overlaps the banner or is cut off on a short pad.
+    private fun drawHint(canvas: Canvas) {
+        val bannerStrip = SynkTheme.dp(context, HINT_TOP_RESERVE_DP)
+        val room = height - bannerStrip
+        val iconHeight = hintIcon.intrinsicHeight
+        val titleAscent = SynkTheme.dp(context, 18)
+        val textBlock = titleAscent + SynkTheme.dp(context, HINT_TEXT_BELOW_TITLE_DP)
+        val withIcon = room >= iconHeight + SynkTheme.dp(context, HINT_ICON_GAP_DP) + textBlock
+        if (!withIcon && room < textBlock) return
+        val block = if (withIcon) iconHeight + SynkTheme.dp(context, HINT_ICON_GAP_DP) + textBlock else textBlock
+        val cx = width / 2f
+        var top = bannerStrip + (room - block) / 2f
+        hintTitlePaint.alpha = (255 * hintAlpha).toInt()
+        hintSubPaint.alpha = hintTitlePaint.alpha
+        if (withIcon) {
+            val iconWidth = hintIcon.intrinsicWidth
+            hintIcon.setBounds((cx - iconWidth / 2f).toInt(), top.toInt(), (cx + iconWidth / 2f).toInt(), top.toInt() + iconHeight)
+            hintIcon.alpha = (HINT_ICON_ALPHA * hintAlpha).toInt()
+            hintIcon.draw(canvas)
+            top += iconHeight + SynkTheme.dp(context, HINT_ICON_GAP_DP)
+        }
+        val title = top + titleAscent
+        canvas.drawText("Precision Trackpad", cx, title, hintTitlePaint)
+        canvas.drawText("Tap to click", cx, title + SynkTheme.dp(context, 24), hintSubPaint)
+        canvas.drawText("Two fingers to scroll or right-click", cx, title + SynkTheme.dp(context, 44), hintSubPaint)
+    }
+
+    // The hint fades out while a finger is on the pad and back in when it lifts.
+    private fun fadeHint(visible: Boolean) {
+        hintFade?.cancel()
+        val target = if (visible) 1f else 0f
+        if (!ValueAnimator.areAnimatorsEnabled()) {
+            hintAlpha = target
+            return
+        }
+        hintFade = ValueAnimator.ofFloat(hintAlpha, target).apply {
+            duration = HINT_FADE_MS
+            addUpdateListener {
+                hintAlpha = it.animatedValue as Float
+                invalidate()
+            }
+            start()
+        }
     }
 
     override fun onTouchEvent(event: MotionEvent): Boolean {
@@ -164,10 +230,10 @@ class TrackpadView(context: Context) : View(context) {
                 }
                 requestUnbufferedDispatch(event)
                 activeTouch = true
+                fadeHint(visible = false)
                 outOfBounds = false
-                touchX = event.x
-                touchY = event.y
-                gestures.down(event.x, event.y, event.eventTime)
+                trackFingers(event, skip = -1)
+                gestures.down(event.x, event.y, event.eventTime, currentNanos(event), pointerAccel)
                 parent?.requestDisallowInterceptTouchEvent(true)
                 invalidate()
                 return true
@@ -184,7 +250,6 @@ class TrackpadView(context: Context) : View(context) {
             }
 
             MotionEvent.ACTION_MOVE -> {
-                val wasOutside = outOfBounds
                 val count = event.pointerCount
                 for (h in 0 until event.historySize) {
                     var sumX = 0f
@@ -196,15 +261,16 @@ class TrackpadView(context: Context) : View(context) {
                     sample(sumX / count, sumY / count, count, historicalNanos(event, h))
                 }
                 sample(centroidX(event, -1), centroidY(event, -1), count, currentNanos(event))
+                trackFingers(event, skip = -1)
 
-                // One redraw per event, and none while the finger stays outside the pad.
-                if (!(wasOutside && outOfBounds)) invalidate()
+                invalidate()
                 return true
             }
 
             MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
                 val cancelled = event.actionMasked == MotionEvent.ACTION_CANCEL
                 activeTouch = false
+                fadeHint(visible = true)
                 val clicked = gestures.up(event.eventTime, cancelled, isInsideBounds(event.x, event.y))
                 outOfBounds = false
                 if (!cancelled && gestures.startFling(currentNanos(event))) {
@@ -224,6 +290,7 @@ class TrackpadView(context: Context) : View(context) {
     override fun performClick(): Boolean = super.performClick()
 
     override fun onDetachedFromWindow() {
+        hintFade?.cancel()
         Choreographer.getInstance().removeFrameCallback(flingFrame)
         gestures.abort()
         super.onDetachedFromWindow()
@@ -237,10 +304,6 @@ class TrackpadView(context: Context) : View(context) {
     private fun sample(x: Float, y: Float, count: Int, timeNanos: Long) {
         val inside = isInsideBounds(x, y)
         outOfBounds = !inside
-        if (inside) {
-            touchX = x
-            touchY = y
-        }
         gestures.move(x, y, count, inside, timeNanos)
     }
 
@@ -250,11 +313,19 @@ class TrackpadView(context: Context) : View(context) {
         val remaining = event.pointerCount - (if (skip >= 0) 1 else 0)
         val inside = isInsideBounds(x, y)
         outOfBounds = !inside
-        if (inside) {
-            touchX = x
-            touchY = y
+        trackFingers(event, skip)
+        gestures.pointerCountChanged(x, y, remaining, inside, currentNanos(event))
+    }
+
+    // Records the positions of the pointers still down, leaving out [skip], the one lifting.
+    private fun trackFingers(event: MotionEvent, skip: Int) {
+        fingerCount = 0
+        for (i in 0 until event.pointerCount) {
+            if (i == skip || fingerCount == MAX_FINGERS) continue
+            fingerX[fingerCount] = event.getX(i)
+            fingerY[fingerCount] = event.getY(i)
+            fingerCount++
         }
-        gestures.pointerCountChanged(x, y, remaining, inside)
     }
 
     private fun centroidX(event: MotionEvent, skip: Int): Float {

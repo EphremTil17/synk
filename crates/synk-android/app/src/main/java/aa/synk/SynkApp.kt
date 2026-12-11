@@ -1,19 +1,17 @@
 package aa.synk
 
-import aa.synk.clipboard.OtpNotificationListener
 import aa.synk.nativebridge.SynkNative
 import aa.synk.service.NetLocks
 import aa.synk.service.Outbound
+import aa.synk.trackpad.AccelPreset
 import android.app.Application
+import android.app.NotificationManager
 import android.content.BroadcastReceiver
-import android.content.ComponentName
 import android.content.Context
 import android.content.Intent
 import android.content.IntentFilter
 import android.content.SharedPreferences
-import android.content.pm.PackageManager
 import android.os.Build
-import android.service.notification.NotificationListenerService
 import org.json.JSONException
 import org.json.JSONObject
 
@@ -44,6 +42,13 @@ class SynkApp : Application() {
     @Volatile
     var pendingPairing: PairingInfo? = null
 
+    /**
+     * Whether the trackpad's keyboard is in private mode (no voice typing). It is not saved:
+     * tab switches and rotation keep it, and each fresh open of the app resets it to off.
+     */
+    @Volatile
+    var privateKeyboard: Boolean = false
+
     /** Set when engine events arrived while no UI was attached, so the UI refreshes on resume. */
     @Volatile
     var uiStale: Boolean = false
@@ -55,7 +60,7 @@ class SynkApp : Application() {
     @Volatile
     var onUserConnect: (() -> Unit)? = null
 
-    /** Zero-tap channels (share, clipboard grab, "Copy to PC") send through this. */
+    /** Zero-tap channels (share, clipboard grab, "Send to PC") send through this. */
     val outbound: Outbound by lazy { Outbound(this) }
 
     private var engineReady = false
@@ -69,13 +74,6 @@ class SynkApp : Application() {
             }
         }
     }
-
-    var otpAutoSyncEnabled: Boolean
-        get() = prefs.getBoolean("otp_auto_sync", true)
-        set(value) {
-            prefs.edit().putBoolean("otp_auto_sync", value).apply()
-            applyOtpListenerState(value)
-        }
 
     var receiveWinClipboardEnabled: Boolean
         get() = prefs.getBoolean("receive_win_clip", true)
@@ -95,6 +93,14 @@ class SynkApp : Application() {
             if (engineReady) SynkNative.setDebugLogging(value)
         }
 
+    var pointerAccel: Boolean
+        get() = prefs.getBoolean("pointer_accel", true)
+        set(value) = prefs.edit().putBoolean("pointer_accel", value).apply()
+
+    var pointerAccelPreset: AccelPreset
+        get() = AccelPreset.entries.firstOrNull { it.name == prefs.getString("pointer_accel_preset", null) } ?: AccelPreset.BALANCED
+        set(value) = prefs.edit().putString("pointer_accel_preset", value.name).apply()
+
     var lastHostIp: String?
         get() = prefs.getString("last_host_ip", null)
         private set(value) = prefs.edit().putString("last_host_ip", value).apply()
@@ -108,11 +114,6 @@ class SynkApp : Application() {
         get() = prefs.getBoolean("service_wanted", false)
         set(value) = prefs.edit().putBoolean("service_wanted", value).apply()
 
-    /** Whether the one-time Android 15 notification-redaction hint has been shown. */
-    var redactionHintShown: Boolean
-        get() = prefs.getBoolean("redaction_hint_shown", false)
-        set(value) = prefs.edit().putBoolean("redaction_hint_shown", value).apply()
-
     // Where the last connect() was aimed; becomes the last host once the connection is up.
     private var attemptIp: String? = null
     private var attemptPort: Int = 41721
@@ -121,6 +122,7 @@ class SynkApp : Application() {
         super.onCreate()
         prefs = getSharedPreferences("synk_prefs", MODE_PRIVATE)
         netLocks = NetLocks(this)
+        getSystemService(NotificationManager::class.java)?.deleteNotificationChannel("synk_tips")
         registerReceiver(
             keyguardReceiver,
             IntentFilter().apply {
@@ -203,17 +205,5 @@ class SynkApp : Application() {
 
     fun lockSession() {
         isSessionUnlocked = false
-    }
-
-    // The listener service is only bound while the setting is on; the notification-access grant
-    // itself is the user's opt-in.
-    private fun applyOtpListenerState(enabled: Boolean) {
-        val component = ComponentName(this, OtpNotificationListener::class.java)
-        packageManager.setComponentEnabledSetting(
-            component,
-            if (enabled) PackageManager.COMPONENT_ENABLED_STATE_ENABLED else PackageManager.COMPONENT_ENABLED_STATE_DISABLED,
-            PackageManager.DONT_KILL_APP,
-        )
-        if (enabled) NotificationListenerService.requestRebind(component)
     }
 }
