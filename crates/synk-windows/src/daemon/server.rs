@@ -23,7 +23,7 @@ use tokio::time::{interval, interval_at, MissedTickBehavior};
 use tracing::{debug, error, info, warn};
 
 use super::foreground::{foreground_window, window_is_elevated, ElevatedNotice, ForegroundWatch};
-use super::input::spawn_input_thread;
+use super::input::{read_pointer_settings, spawn_input_thread, PointerSettings};
 use super::net::BroadcastTargets;
 use super::pairing::HostPrompt;
 use super::sessions::{ActiveSession, ImageOutbox};
@@ -97,6 +97,8 @@ pub(crate) struct Services {
     pub clipboard: Arc<dyn ClipboardWriter>,
     /// Told about every file and image that arrives.
     pub notifier: Arc<dyn Notifier>,
+    /// Where the Windows pointer settings come from.
+    pub pointer_settings: PointerSettings,
 }
 
 impl Services {
@@ -113,6 +115,7 @@ impl Services {
                 Some(app) => Arc::new(NativeNotifier::start(app)),
                 None => Arc::new(Silent),
             },
+            pointer_settings: read_pointer_settings,
         }
     }
 
@@ -129,6 +132,7 @@ impl Services {
             input_sink: Box::new(make_sink),
             clipboard: Arc::new(super::transfers::SanitizeOnly::default()),
             notifier: Arc::new(Silent),
+            pointer_settings: super::input::untouched_settings,
         }
     }
 }
@@ -177,7 +181,7 @@ pub(crate) async fn start(
         }
     };
     let control_addr = listener.local_addr()?;
-    let input = bind_input(&state, listen.input);
+    let input = bind_input(&state, listen.input, services.pointer_settings);
 
     remove_stale_partials(&state.downloads_dir);
 
@@ -201,12 +205,16 @@ pub(crate) async fn start(
 
 /// Bind the input socket and start the thread that reads it. On failure the daemon records why
 /// (the input port stays 0, so no control connection is accepted) and carries on without input.
-fn bind_input(state: &DaemonState, addr: SocketAddr) -> Option<(SocketAddr, JoinHandle<()>)> {
+fn bind_input(
+    state: &DaemonState,
+    addr: SocketAddr,
+    pointer_settings: PointerSettings,
+) -> Option<(SocketAddr, JoinHandle<()>)> {
     let started = UdpInputReceiver::bind(addr)
         .map_err(|err| err.to_string())
         .and_then(|receiver| {
             let bound = receiver.local_addr().map_err(|err| err.to_string())?;
-            let thread = spawn_input_thread(receiver, Arc::clone(&state.input))
+            let thread = spawn_input_thread(receiver, Arc::clone(&state.input), pointer_settings)
                 .map_err(|err| err.to_string())?;
             Ok((bound, thread))
         });

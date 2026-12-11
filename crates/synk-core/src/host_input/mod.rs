@@ -29,6 +29,35 @@ pub const HOST_DP_TO_PX: f32 = 2.5;
 /// Motion units on the wire per dp.
 const UNITS_PER_DP: f32 = 8.0;
 
+/// Slider position the Windows pointer-speed setting has when it is untouched (multiplier 1).
+pub const DEFAULT_POINTER_SPEED: i32 = 10;
+
+/// What Windows multiplies injected relative motion by at pointer-speed slider position `speed`
+/// (1..=20, clamped) with "Enhance pointer precision" off.
+#[expect(
+    clippy::cast_precision_loss,
+    reason = "a slider position of 1..=20 is exact in f32"
+)]
+pub fn windows_pointer_multiplier(speed: i32) -> f32 {
+    let speed = speed.clamp(1, 20);
+    match speed {
+        1 => 1.0 / 32.0,
+        2 => 1.0 / 16.0,
+        3..=10 => (speed - 2) as f32 / 8.0,
+        _ => (speed - 6) as f32 / 4.0,
+    }
+}
+
+/// The factor that cancels the Windows pointer-speed slider, to multiply into the sensitivity. With
+/// "Enhance pointer precision" on it is 1: that curve cannot be undone per event.
+pub fn pointer_compensation(speed: i32, enhance_precision: bool) -> f32 {
+    if enhance_precision {
+        1.0
+    } else {
+        1.0 / windows_pointer_multiplier(speed)
+    }
+}
+
 /// A press-counter step of this size or more cannot be a real burst of clicks: it is a stale or
 /// wrapped counter and is ignored.
 const MAX_PRESS_STEP: u8 = 128;

@@ -15,9 +15,11 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use synk_core::crypto::UdpOpener;
-use synk_core::host_input::HostInputProcessor;
+use synk_core::host_input::{
+    pointer_compensation, windows_pointer_multiplier, HostInputProcessor, DEFAULT_POINTER_SPEED,
+};
 use synk_core::transport::UdpInputReceiver;
-use tracing::{debug, warn};
+use tracing::{debug, info, warn};
 use windows_sys::Win32::System::Threading::{
     GetCurrentProcess, GetCurrentThread, ProcessPowerThrottling, SetProcessInformation,
     SetThreadInformation, SetThreadPriority, ThreadPowerThrottling,
@@ -27,10 +29,17 @@ use windows_sys::Win32::System::Threading::{
     THREAD_PRIORITY_HIGHEST,
 };
 
+use windows_sys::Win32::UI::WindowsAndMessaging::{
+    SystemParametersInfoW, SPI_GETMOUSE, SPI_GETMOUSESPEED,
+};
+
 use super::lock;
 
 /// How long the thread blocks in `recv` before it looks at the stop flag and the session generation.
 const RECV_TIMEOUT: Duration = Duration::from_millis(250);
+
+/// How often the input thread rereads the Windows pointer settings while a session runs.
+const POINTER_SETTINGS_INTERVAL: Duration = Duration::from_secs(1);
 
 /// Datagrams taken from the socket queue after the one that woke the thread, per burst. Bounds how
 /// long one burst can hold the thread before it injects.
@@ -253,18 +262,98 @@ struct Local {
     seqs: SeqGaps,
 }
 
+/// Reads the Windows pointer settings: `(slider position, "Enhance pointer precision" on)`. The
+/// system one is `read_pointer_settings`; tests pass a fixed one, so none of them depends on the
+/// machine's mouse settings.
+pub(crate) type PointerSettings = fn() -> (i32, bool);
+
+/// The pointer-speed slider and "Enhance pointer precision" flag as the interactive user has them.
+/// A failed read counts as the untouched defaults.
+pub(crate) fn read_pointer_settings() -> (i32, bool) {
+    let mut speed = DEFAULT_POINTER_SPEED;
+    // SAFETY: SPI_GETMOUSESPEED writes one i32 through the pointer, which is valid for it.
+    let speed_ok = unsafe {
+        SystemParametersInfoW(SPI_GETMOUSESPEED, 0, (&raw mut speed).cast::<c_void>(), 0)
+    };
+    if speed_ok == 0 {
+        speed = DEFAULT_POINTER_SPEED;
+    }
+    let mut mouse = [0i32; 3];
+    // SAFETY: SPI_GETMOUSE writes three i32 (two thresholds and the acceleration flag) through the pointer.
+    let mouse_ok =
+        unsafe { SystemParametersInfoW(SPI_GETMOUSE, 0, mouse.as_mut_ptr().cast::<c_void>(), 0) };
+    (speed, mouse_ok != 0 && mouse[2] != 0)
+}
+
+/// Settings of a machine whose pointer was never touched (slider 10, no precision enhancement),
+/// for tests that must not depend on the real ones.
+#[cfg(test)]
+pub(super) const fn untouched_settings() -> (i32, bool) {
+    (DEFAULT_POINTER_SPEED, false)
+}
+
+/// The factor that cancels the Windows pointer-speed slider. It is read when a session starts and
+/// again by the first burst after each `POINTER_SETTINGS_INTERVAL`, so a packet never makes a
+/// system call of its own.
+struct OsPointerScale {
+    scale: f32,
+    read_at: Instant,
+    warned: bool,
+}
+
+impl OsPointerScale {
+    fn new() -> Self {
+        Self {
+            scale: 1.0,
+            read_at: Instant::now(),
+            warned: false,
+        }
+    }
+
+    fn due(&self) -> bool {
+        self.read_at.elapsed() >= POINTER_SETTINGS_INTERVAL
+    }
+
+    /// Take a fresh reading. "Enhance pointer precision" cannot be undone, so it is warned about
+    /// once per session and the scale stays 1.
+    fn update(&mut self, (speed, enhance_precision): (i32, bool)) {
+        self.read_at = Instant::now();
+        self.scale = pointer_compensation(speed, enhance_precision);
+        if enhance_precision && !self.warned {
+            self.warned = true;
+            warn!("Windows Enhance pointer precision is on; it stacks with Synk's pointer acceleration");
+        }
+    }
+
+    fn begin_session(&mut self, settings: (i32, bool)) {
+        self.warned = false;
+        self.update(settings);
+        let (speed, enhance_precision) = settings;
+        if !enhance_precision && windows_pointer_multiplier(speed) > 1.0 {
+            info!(
+                speed,
+                "Windows pointer speed is above 10: it multiplies every injected count, so moves land in coarser steps"
+            );
+        }
+    }
+}
+
 struct Worker {
     hub: Arc<InputHub>,
     generation: u64,
     local: Option<Local>,
+    os_scale: OsPointerScale,
+    read_settings: PointerSettings,
 }
 
 impl Worker {
-    const fn new(hub: Arc<InputHub>) -> Self {
+    fn new(hub: Arc<InputHub>, read_settings: PointerSettings) -> Self {
         Self {
             hub,
             generation: 0,
             local: None,
+            os_scale: OsPointerScale::new(),
+            read_settings,
         }
     }
 
@@ -288,6 +377,9 @@ impl Worker {
             processor: a.processor,
             seqs: SeqGaps::default(),
         });
+        if self.local.is_some() {
+            self.os_scale.begin_session((self.read_settings)());
+        }
     }
 
     /// Inject one burst: the datagram that was just received, then whatever `next` still yields.
@@ -301,10 +393,13 @@ impl Worker {
     ) {
         self.sync_generation();
         let enabled = self.hub.enabled();
-        let sensitivity = self.hub.sensitivity();
         let Some(local) = self.local.as_mut() else {
             return;
         };
+        if self.os_scale.due() {
+            self.os_scale.update((self.read_settings)());
+        }
+        let sensitivity = self.hub.sensitivity() * self.os_scale.scale;
         let mut processor = lock(&local.processor);
 
         let mut accepted = 0u64;
@@ -350,14 +445,16 @@ impl Worker {
     }
 }
 
-/// Start the input thread on `receiver`. It runs until `hub.stop()`.
+/// Start the input thread on `receiver`, reading the Windows pointer settings with
+/// `read_settings`. It runs until `hub.stop()`.
 pub(crate) fn spawn_input_thread(
     receiver: UdpInputReceiver,
     hub: Arc<InputHub>,
+    read_settings: PointerSettings,
 ) -> io::Result<JoinHandle<()>> {
     thread::Builder::new()
         .name("synk-input".to_string())
-        .spawn(move || run(&receiver, &hub))
+        .spawn(move || run(&receiver, &hub, read_settings))
 }
 
 /// The next datagram already queued on the socket, skipping oversized ones (which are counted as
@@ -425,13 +522,13 @@ fn prefer_speed() {
     }
 }
 
-fn run(receiver: &UdpInputReceiver, hub: &Arc<InputHub>) {
+fn run(receiver: &UdpInputReceiver, hub: &Arc<InputHub>, read_settings: PointerSettings) {
     prefer_speed();
     if let Err(err) = receiver.set_read_timeout(Some(RECV_TIMEOUT)) {
         warn!(error = %err, "could not set the input socket timeout");
     }
 
-    let mut worker = Worker::new(Arc::clone(hub));
+    let mut worker = Worker::new(Arc::clone(hub), read_settings);
     let mut buf = [0u8; 64];
     while !hub.stop.load(Ordering::Relaxed) {
         match receiver.recv_raw(&mut buf) {
@@ -580,6 +677,59 @@ mod tests {
             .collect()
     }
 
+    /// Collects what tracing writes, to count log lines.
+    #[derive(Clone, Default)]
+    struct LogBuf(Arc<Mutex<Vec<u8>>>);
+
+    impl io::Write for LogBuf {
+        fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+            lock(&self.0).extend_from_slice(bytes);
+            Ok(bytes.len())
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn the_os_scale_cancels_the_slider_and_warns_once_per_session_about_precision() {
+        let log = LogBuf::default();
+        let writer = log.clone();
+        let subscriber = tracing_subscriber::fmt()
+            .with_writer(move || writer.clone())
+            .with_ansi(false)
+            .finish();
+        tracing::subscriber::with_default(subscriber, || {
+            let mut os = OsPointerScale::new();
+            os.begin_session((8, false));
+            assert!((os.scale - 1.0 / 0.75).abs() < 1e-6);
+
+            os.update((8, true));
+            os.update((8, true));
+            assert_eq!(os.scale, 1.0);
+            os.update((14, false));
+            assert_eq!(os.scale, 0.5);
+            os.update((8, true));
+
+            os.begin_session((20, true));
+            assert_eq!(os.scale, 1.0);
+        });
+        let text = String::from_utf8(lock(&log.0).clone()).unwrap();
+        assert_eq!(
+            text.matches("Enhance pointer precision").count(),
+            2,
+            "{text}"
+        );
+    }
+
+    #[test]
+    #[ignore = "reads the real Windows pointer settings of the machine it runs on"]
+    fn the_system_pointer_settings_are_readable() {
+        let (speed, _) = read_pointer_settings();
+        assert!((1..=20).contains(&speed));
+    }
+
     #[test]
     fn datagrams_from_another_source_are_ignored_before_crypto() {
         let rx = UdpInputReceiver::bind("127.0.0.1:0".parse().unwrap()).unwrap();
@@ -589,7 +739,7 @@ mod tests {
 
         // The registered peer is 192.0.2.9, but the datagrams really come from 127.0.0.1.
         hub.publish(OTHER, &KEY, processor_with(probe.clone()));
-        let thread = spawn_input_thread(rx, Arc::clone(&hub)).unwrap();
+        let thread = spawn_input_thread(rx, Arc::clone(&hub), untouched_settings).unwrap();
         let sender = UdpInputSender::connect(SocketAddr::new(LOCALHOST, port), &KEY).unwrap();
         for _ in 0..5 {
             sender
@@ -631,7 +781,7 @@ mod tests {
         let new = Probe::default();
 
         hub.publish(LOCALHOST, &KEY, processor_with(old.clone()));
-        let thread = spawn_input_thread(rx, Arc::clone(&hub)).unwrap();
+        let thread = spawn_input_thread(rx, Arc::clone(&hub), untouched_settings).unwrap();
         let sender = UdpInputSender::connect(SocketAddr::new(LOCALHOST, port), &KEY).unwrap();
         sender
             .send(&InputState {
@@ -679,7 +829,7 @@ mod tests {
         let addr = rx.local_addr().unwrap();
         let hub = Arc::new(InputHub::new(true, 1.0));
         hub.publish(LOCALHOST, &KEY, processor_with(Probe::default()));
-        let thread = spawn_input_thread(rx, Arc::clone(&hub)).unwrap();
+        let thread = spawn_input_thread(rx, Arc::clone(&hub), untouched_settings).unwrap();
 
         let valid = sealed(1, |_| pointer(8))[0];
         let socket = UdpSocket::bind("127.0.0.1:0").unwrap();
@@ -730,7 +880,7 @@ mod tests {
     fn the_thread_exits_when_stopped() {
         let rx = UdpInputReceiver::bind("127.0.0.1:0".parse().unwrap()).unwrap();
         let hub = Arc::new(InputHub::new(true, 1.0));
-        let thread = spawn_input_thread(rx, Arc::clone(&hub)).unwrap();
+        let thread = spawn_input_thread(rx, Arc::clone(&hub), untouched_settings).unwrap();
         hub.stop();
         thread.join().unwrap();
     }
@@ -739,7 +889,7 @@ mod tests {
     fn counters_track_packets_and_sequence_gaps() {
         let hub = Arc::new(InputHub::new(true, 1.0));
         hub.publish(LOCALHOST, &KEY, processor_with(Probe::default()));
-        let mut worker = Worker::new(Arc::clone(&hub));
+        let mut worker = Worker::new(Arc::clone(&hub), untouched_settings);
         let wires = sealed(6, |_| pointer(1));
         // Deliver seq 1, 2, 5, 6 and then the late 4: seq 3 and 4 were missing, and 4 turned up.
         let order = [0usize, 1, 4, 5, 3];
@@ -795,7 +945,7 @@ mod tests {
         let hub = Arc::new(InputHub::new(true, 1.0));
         let counter = Counter::default();
         hub.publish(LOCALHOST, &KEY, processor_with(counter.clone()));
-        let mut worker = Worker::new(Arc::clone(&hub));
+        let mut worker = Worker::new(Arc::clone(&hub), untouched_settings);
         // Clicks, drags and wheel movement, so every branch of the state machine runs.
         let wires = sealed(PACKETS, |i| InputState {
             buttons: u8::try_from(i / 3 % 2).unwrap(),

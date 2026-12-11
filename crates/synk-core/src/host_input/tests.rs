@@ -394,6 +394,174 @@ fn motion_scales_by_dp_to_px_and_sensitivity_and_keeps_the_remainder() {
 }
 
 #[test]
+fn the_pointer_speed_table_matches_windows() {
+    for (speed, expected) in [
+        (8, 0.75),
+        (10, 1.0),
+        (20, 3.5),
+        (1, 0.03125),
+        (4, 0.25),
+        (14, 2.0),
+    ] {
+        assert_eq!(
+            windows_pointer_multiplier(speed),
+            expected,
+            "slider {speed}"
+        );
+    }
+    assert_eq!(windows_pointer_multiplier(0), 0.03125);
+    assert_eq!(windows_pointer_multiplier(21), 3.5);
+    assert_eq!(windows_pointer_multiplier(i32::MIN), 0.03125);
+}
+
+#[test]
+fn compensation_at_slider_8_turns_24_units_into_10_counts() {
+    let scale = pointer_compensation(8, false);
+    assert!((scale - 1.0 / 0.75).abs() < 1e-6);
+    let (mut p, rec) = processor();
+    p.apply(
+        1,
+        &InputState {
+            dx: 24,
+            ..Default::default()
+        },
+        scale,
+        true,
+    );
+    p.flush();
+    assert_eq!(rec.flat(), [Ev::Move(10, 0)]);
+}
+
+/// Moves the cursor like Windows does for injected relative motion: the slider multiplier, with the
+/// fraction carried across events.
+fn windows_screen_px(counts: &[(i32, i32)], multiplier: f32) -> (f64, f64) {
+    let (mut carry_x, mut carry_y) = (0.0f64, 0.0f64);
+    let (mut px, mut py) = (0.0f64, 0.0f64);
+    for &(dx, dy) in counts {
+        carry_x = f64::from(dx).mul_add(f64::from(multiplier), carry_x);
+        carry_y = f64::from(dy).mul_add(f64::from(multiplier), carry_y);
+        let (whole_x, whole_y) = (carry_x.trunc(), carry_y.trunc());
+        carry_x -= whole_x;
+        carry_y -= whole_y;
+        px += whole_x;
+        py += whole_y;
+    }
+    (px, py)
+}
+
+#[test]
+fn compensation_makes_the_screen_move_what_was_requested_at_any_slider_position() {
+    for speed in [4, 8, 10, 14] {
+        let (mut p, rec) = processor();
+        let scale = pointer_compensation(speed, false);
+        let (mut units_x, mut units_y) = (0i32, 0i32);
+        for seq in 1..=3000u64 {
+            let wobble = i16::try_from(seq % 5).unwrap();
+            let (dx, dy) = (7 + wobble, -3 - wobble);
+            units_x += i32::from(dx);
+            units_y += i32::from(dy);
+            p.apply(
+                seq,
+                &InputState {
+                    dx,
+                    dy,
+                    ..Default::default()
+                },
+                scale,
+                true,
+            );
+            p.flush();
+        }
+        let counts: Vec<_> = rec
+            .flat()
+            .into_iter()
+            .map(|ev| match ev {
+                Ev::Move(x, y) => (x, y),
+                other => panic!("unexpected event {other:?}"),
+            })
+            .collect();
+        let (px, py) = windows_screen_px(&counts, windows_pointer_multiplier(speed));
+        // Short by under one count (the processor's remainder, worth `multiplier` px) plus
+        // under one px (the fraction Windows still carries).
+        let slack = 1.0 + f64::from(windows_pointer_multiplier(speed));
+        let wanted = |units: i32| f64::from(units) * f64::from(HOST_DP_TO_PX / UNITS_PER_DP);
+        assert!(
+            (px - wanted(units_x)).abs() <= slack,
+            "slider {speed}: x {px} px"
+        );
+        assert!(
+            (py - wanted(units_y)).abs() <= slack,
+            "slider {speed}: y {py} px"
+        );
+    }
+}
+
+#[test]
+fn the_designs_wire_unit_totals_become_its_pc_counts_at_slider_8() {
+    let scale = pointer_compensation(8, false);
+    for (units, counts) in [
+        (35, 14),
+        (278, 115),
+        (950, 395),
+        (2192, 913),
+        (9022, 3759),
+        (8943, 3726),
+        (8835, 3681),
+        (8939, 3724),
+        (6174, 2572),
+        (6242, 2600),
+    ] {
+        let (mut p, rec) = processor();
+        let mut left = units;
+        for seq in 1.. {
+            let dx = left.min(37);
+            p.apply(
+                seq,
+                &InputState {
+                    dx,
+                    ..Default::default()
+                },
+                scale,
+                true,
+            );
+            p.flush();
+            left -= dx;
+            if left == 0 {
+                break;
+            }
+        }
+        let total: i32 = rec
+            .flat()
+            .into_iter()
+            .map(|ev| match ev {
+                Ev::Move(x, 0) => x,
+                other => panic!("unexpected event {other:?}"),
+            })
+            .sum();
+        assert_eq!(total, counts, "{units} units");
+    }
+}
+
+#[test]
+fn enhance_pointer_precision_leaves_moves_unscaled() {
+    for speed in [1, 8, 20] {
+        assert_eq!(pointer_compensation(speed, true), 1.0);
+    }
+    let (mut p, rec) = processor();
+    p.apply(
+        1,
+        &InputState {
+            dx: 24,
+            ..Default::default()
+        },
+        pointer_compensation(8, true),
+        true,
+    );
+    p.flush();
+    assert_eq!(rec.flat(), [Ev::Move(7, 0)]);
+}
+
+#[test]
 fn every_button_has_its_own_flags_and_counter() {
     let (mut p, rec) = processor();
     feed(&mut p, 1, &state(0, [0, 1, 1]));
