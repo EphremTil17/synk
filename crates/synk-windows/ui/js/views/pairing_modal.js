@@ -28,10 +28,10 @@ export function createPairingModal(root, onRespond, countdowns) {
     const code = String(pending.sas_code);
     const card = html(`
       <div class="modal-backdrop">
-        <div class="modal-card" role="dialog" aria-modal="true">
-          <div class="modal-title"></div>
-          <div class="modal-desc"></div>
-          <div class="sas-box"><span class="sas-group"></span><span class="sas-group"></span></div>
+        <div class="modal-card" role="dialog" aria-modal="true" aria-labelledby="pair-title" aria-describedby="pair-desc">
+          <div class="modal-title" id="pair-title"></div>
+          <div class="modal-desc" id="pair-desc"></div>
+          <div class="sas-box" role="img"><span class="sas-group"></span><span class="sas-group"></span></div>
           <div class="modal-timer" hidden></div>
           <div class="modal-actions">
             <button class="btn-secondary" type="button">Reject</button>
@@ -42,6 +42,7 @@ export function createPairingModal(root, onRespond, countdowns) {
     const groups = card.querySelectorAll(".sas-group");
     groups[0].textContent = code.slice(0, 3);
     groups[1].textContent = code.slice(3);
+    card.querySelector(".sas-box").setAttribute("aria-label", `Verification code ${code.slice(0, 3)} ${code.slice(3)}`);
     card.querySelector(".modal-title").textContent = `Pair with ${pending.device_name}?`;
     card.querySelector(".modal-desc").textContent =
       `Confirm this 6-digit verification code matches your phone screen before trusting its certificate (${pending.fingerprint_short}).`;
@@ -54,6 +55,7 @@ export function createPairingModal(root, onRespond, countdowns) {
     nodes.rejectButton.addEventListener("click", () => respond(false));
     nodes.approveButton.addEventListener("click", () => respond(true));
     root.replaceChildren(card);
+    nodes.rejectButton.focus();
   }
 
   return {

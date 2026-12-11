@@ -11,18 +11,23 @@
   <div class="app-shell">
     <header class="titlebar" data-tauri-drag-region>
       <div class="titlebar-brand" data-tauri-drag-region>
+        <svg class="brand-mark" viewBox="24 24 60 60" fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+          <line x1="68" y1="42" x2="40" y2="66" stroke-opacity="0.38" stroke-width="6.5"/>
+          <path d="M32 42 L68 42 L57 31" stroke-width="8"/>
+          <path d="M76 66 L40 66 L51 77" stroke-width="8"/>
+        </svg>
         <span class="brand-wordmark">Synk</span>
         <span id="status-dot" class="status-dot" title="LAN Daemon Ready"></span>
       </div>
       <div class="titlebar-actions">
         <button id="btn-minimize" class="win-btn" type="button" aria-label="Minimize">
-          <svg width="12" height="12" viewBox="0 0 12 12" fill="none">
-            <path d="M2 6h8" stroke="currentColor" stroke-width="1.4" stroke-linecap="round"/>
+          <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <path d="M5 12h14"/>
           </svg>
         </button>
         <button id="btn-close" class="win-btn win-btn-close" type="button" aria-label="Close to tray">
-          <svg width="12" height="12" viewBox="0 0 12 12" fill="none">
-            <path d="M2.5 2.5l7 7M9.5 2.5l-7 7" stroke="currentColor" stroke-width="1.4" stroke-linecap="round"/>
+          <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <path d="M18 6 6 18"/><path d="m6 6 12 12"/>
           </svg>
         </button>
       </div>

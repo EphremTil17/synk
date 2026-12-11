@@ -9,14 +9,21 @@ export function html(markup) {
   return template.content.firstElementChild;
 }
 
+// Makes a non-button element behave like one: focusable, and activated by click, Enter or Space.
+export function onActivate(node, handler) {
+  node.setAttribute("role", "button");
+  node.tabIndex = 0;
+  node.addEventListener("click", handler);
+  node.addEventListener("keydown", (event) => {
+    if (event.target !== node || (event.key !== "Enter" && event.key !== " ")) return;
+    event.preventDefault();
+    handler();
+  });
+}
+
 export function setText(node, value) {
   const text = String(value);
   if (node.textContent !== text) node.textContent = text;
-}
-
-export function setSwitch(button, on) {
-  const value = String(Boolean(on));
-  if (button.getAttribute("aria-checked") !== value) button.setAttribute("aria-checked", value);
 }
 
 // Set a <select> value unless the user is interacting with it (an open dropdown keeps focus).

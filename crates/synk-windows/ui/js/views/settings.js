@@ -1,5 +1,6 @@
 import { icons } from "../icons.js";
-import { html, setSelect, setSwitch, setText } from "../dom.js";
+import { html, onActivate, setSelect, setText } from "../dom.js";
+import { flipSwitch, rowToggles, setSwitch } from "../switch.js";
 
 const SENS_MIN = 0.4;
 const SENS_RANGE = 2.6;
@@ -18,7 +19,7 @@ function switchRow(icon, title, subtitle, attrs) {
           <div class="row-subtitle">${subtitle}</div>
         </div>
       </div>
-      <button class="toggle" type="button" role="switch" aria-checked="false" ${attrs}></button>
+      <button class="toggle" type="button" role="switch" aria-checked="false" aria-label="${title}" ${attrs}></button>
     </div>`;
 }
 
@@ -33,7 +34,7 @@ function selectRow(icon, title, subtitle, id, options) {
           <div class="row-subtitle">${subtitle}</div>
         </div>
       </div>
-      <select id="${id}" class="inline-select">${items}</select>
+      <select id="${id}" class="inline-select" aria-label="${title}">${items}</select>
     </div>`;
 }
 
@@ -53,7 +54,7 @@ export function createSettingsView(handlers) {
         <div class="section-label">Clipboard</div>
         <div class="row-list">
           ${switchRow(icons.clipboard, "Receive from phone", "Accept text, OTPs, and shared clips", 'data-setting="receive_enabled"')}
-          ${switchRow(icons.send, "Push Windows copies", "Send Ctrl+C automatically to phone", 'data-setting="send_enabled"')}
+          ${switchRow(icons.clipboard, "Push Windows copies", "Send Ctrl+C automatically to phone", 'data-setting="send_enabled"')}
           <div class="row-item">
             <div class="row-left">
               <div class="row-icon">${icons.image}</div>
@@ -62,9 +63,9 @@ export function createSettingsView(handlers) {
                 <div class="row-subtitle" id="sub-images"></div>
               </div>
             </div>
-            <button class="toggle" type="button" role="switch" aria-checked="false" data-setting="allow_images"></button>
+            <button class="toggle" type="button" role="switch" aria-checked="false" aria-label="Sync clipboard images" data-setting="allow_images"></button>
           </div>
-          ${selectRow(icons.shield, "Auto-clear sensitive clips", "OTPs and password-manager copies, hidden from clipboard history", "sel-otp-clear", [
+          ${selectRow(icons.timer, "Auto-clear sensitive clips", "OTPs and password-manager copies, hidden from clipboard history", "sel-otp-clear", [
             [0, "Off"],
             [30, "30s"],
             [60, "60s"],
@@ -76,7 +77,7 @@ export function createSettingsView(handlers) {
       <section class="section">
         <div class="section-label">Files</div>
         <div class="row-list">
-          ${switchRow(icons.folder, "Receive files from the phone", "Saved to Downloads\\Synk", 'data-setting="files_receive_enabled"')}
+          ${switchRow(icons.download, "Receive files from the phone", "Saved to Downloads\\Synk", 'data-setting="files_receive_enabled"')}
         </div>
       </section>
 
@@ -93,7 +94,7 @@ export function createSettingsView(handlers) {
               </div>
               <span id="val-sens" class="value-pill"></span>
             </div>
-            <input id="rng-sens" class="clean-range" type="range" min="${SENS_MIN}" max="3.0" step="0.1" />
+            <input id="rng-sens" class="clean-range" type="range" aria-label="Pointer sensitivity" min="${SENS_MIN}" max="3.0" step="0.1" />
           </div>
         </div>
       </section>
@@ -102,7 +103,7 @@ export function createSettingsView(handlers) {
         <div class="section-label">System</div>
         <div class="row-list">
           ${switchRow(icons.power, "Launch at Windows login", "Starts silently in the system tray", 'id="tgl-autostart"')}
-          ${selectRow(icons.terminal, "Log verbosity", "Updates live · saved to %LOCALAPPDATA%\\Synk\\logs", "sel-log-level", [
+          ${selectRow(icons.fileText, "Log verbosity", "Updates live · saved to %LOCALAPPDATA%\\Synk\\logs", "sel-log-level", [
             ["error", "error"],
             ["warn", "warn"],
             ["info", "info"],
@@ -111,7 +112,7 @@ export function createSettingsView(handlers) {
           ])}
           <div class="row-item clickable" id="btn-bug-report">
             <div class="row-left">
-              <div class="row-icon">${icons.shield}</div>
+              <div class="row-icon">${icons.bug}</div>
               <div class="row-text">
                 <div class="row-title">Export bug report</div>
                 <div class="row-subtitle">Diagnostic log without keys or clipboard contents (includes device names and IPs)</div>
@@ -138,16 +139,17 @@ export function createSettingsView(handlers) {
     range.style.setProperty("--pct", `${(((value - SENS_MIN) / SENS_RANGE) * 100).toFixed(1)}%`);
   }
 
+  rowToggles(el);
   $("#btn-back").addEventListener("click", handlers.goHome);
-  $("#btn-bug-report").addEventListener("click", handlers.exportBugReport);
+  onActivate($("#btn-bug-report"), handlers.exportBugReport);
 
   el.querySelectorAll("[data-setting]").forEach((button) => {
     button.addEventListener("click", () => {
-      handlers.updateSettings({ [button.dataset.setting]: button.getAttribute("aria-checked") !== "true" });
+      flipSwitch(button, (on) => handlers.updateSettings({ [button.dataset.setting]: on }));
     });
   });
   autostartToggle.addEventListener("click", () => {
-    handlers.setAutostart(autostartToggle.getAttribute("aria-checked") !== "true");
+    flipSwitch(autostartToggle, handlers.setAutostart);
   });
   otpSelect.addEventListener("change", () => handlers.updateSettings({ otp_auto_clear_secs: Number(otpSelect.value) }));
   logSelect.addEventListener("change", () => handlers.updateSettings({ log_level: logSelect.value }));

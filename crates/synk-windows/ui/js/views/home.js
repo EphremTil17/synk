@@ -1,9 +1,10 @@
 import { icons } from "../icons.js";
-import { formatClock, formatCountdown, html, reconcile, setSwitch, setText } from "../dom.js";
+import { formatClock, formatCountdown, html, onActivate, reconcile, setText } from "../dom.js";
+import { flipSwitch, rowToggles, setSwitch } from "../switch.js";
 
 function iconForActivity(kind) {
   if (kind === "image") return icons.image;
-  if (kind === "file") return icons.folder;
+  if (kind === "file") return icons.download;
   if (kind === "clipboard") return icons.clipboard;
   return icons.phone;
 }
@@ -30,7 +31,7 @@ function toggleRow(icon, title, subtitle, toggleName) {
           <div class="row-subtitle" data-sub="${toggleName}">${subtitle}</div>
         </div>
       </div>
-      <button class="toggle" type="button" role="switch" aria-checked="false" data-toggle="${toggleName}"></button>
+      <button class="toggle" type="button" role="switch" aria-checked="false" aria-label="${title}" data-toggle="${toggleName}"></button>
     </div>`;
 }
 
@@ -45,7 +46,7 @@ function createPeerRow(handlers) {
         </div>
       </div>
       <div class="row-right">
-        <button class="danger-link" type="button">Forget</button>
+        <button class="btn-secondary is-danger" type="button">Forget</button>
       </div>
     </div>`);
   row.querySelector("button").addEventListener("click", () => handlers.removePeer(row.dataset.deviceId));
@@ -70,8 +71,8 @@ export function createHomeView(handlers, countdowns) {
     <div>
       <div class="page-header">
         <h1 class="page-title">Devices</h1>
-        <button id="btn-open-settings" class="icon-action-btn" type="button">
-          ${icons.sliders}
+        <button id="btn-open-settings" class="btn-secondary" type="button">
+          ${icons.settings}
           <span>Settings</span>
         </button>
       </div>
@@ -92,12 +93,12 @@ export function createHomeView(handlers, countdowns) {
         <div class="section-label">Quick controls</div>
         <div class="row-list">
           ${toggleRow(icons.clipboard, "Receive clipboard", "Text, OTPs, and sanitized images from the phone", "receive")}
-          ${toggleRow(icons.send, "Send clipboard", "Windows copies go to the phone", "send")}
+          ${toggleRow(icons.clipboard, "Send clipboard", "Windows copies go to the phone", "send")}
           ${toggleRow(icons.pointer, "Remote mouse &amp; keyboard", "Low-latency UDP trackpad input", "input")}
           ${toggleRow(icons.radio, "Allow new device pairing", "Requires 6-digit code confirmation", "pairing")}
           <div class="row-item clickable" id="btn-downloads">
             <div class="row-left">
-              <div class="row-icon">${icons.folder}</div>
+              <div class="row-icon">${icons.download}</div>
               <div class="row-text">
                 <div class="row-title">Received files</div>
                 <div class="row-subtitle">Open Downloads\\Synk</div>
@@ -113,7 +114,7 @@ export function createHomeView(handlers, countdowns) {
       <section class="section">
         <div class="section-label">Paired devices</div>
         <div class="row-list" id="peer-list"></div>
-        <div class="empty-note" id="peer-empty">No paired devices yet. Enable pairing mode to link your phone.</div>
+        <div class="empty-note" id="peer-empty">Turn on pairing above to link your phone.</div>
       </section>
 
       <section class="section">
@@ -133,19 +134,20 @@ export function createHomeView(handlers, countdowns) {
   const activityList = $("#activity-list");
   let pairingModeOn = false;
 
+  rowToggles(el);
   $("#btn-open-settings").addEventListener("click", handlers.openSettings);
-  $("#btn-downloads").addEventListener("click", handlers.openDownloads);
+  onActivate($("#btn-downloads"), handlers.openDownloads);
   receiveToggle.addEventListener("click", () => {
-    handlers.updateSettings({ receive_enabled: receiveToggle.getAttribute("aria-checked") !== "true" });
+    flipSwitch(receiveToggle, (on) => handlers.updateSettings({ receive_enabled: on }));
   });
   sendToggle.addEventListener("click", () => {
-    handlers.updateSettings({ send_enabled: sendToggle.getAttribute("aria-checked") !== "true" });
+    flipSwitch(sendToggle, (on) => handlers.updateSettings({ send_enabled: on }));
   });
   inputToggle.addEventListener("click", () => {
-    handlers.updateSettings({ remote_input_enabled: inputToggle.getAttribute("aria-checked") !== "true" });
+    flipSwitch(inputToggle, (on) => handlers.updateSettings({ remote_input_enabled: on }));
   });
   pairingToggle.addEventListener("click", () => {
-    handlers.setPairingMode(pairingToggle.getAttribute("aria-checked") !== "true");
+    flipSwitch(pairingToggle, handlers.setPairingMode);
   });
 
   function renderPairingSubtitle() {
@@ -166,7 +168,9 @@ export function createHomeView(handlers, countdowns) {
 
       // Every figure comes from this snapshot, so each push re-renders the connected card.
       $(".hero-card").classList.toggle("has-error", Boolean(error));
-      setText($("#hero-name"), peer ? peer.device_name : error ? "Not listening" : "Ready on LAN");
+      const heroName = peer ? peer.device_name : error ? "Not listening" : "Ready on LAN";
+      setText($("#hero-name"), heroName);
+      $("#hero-name").title = heroName;
       setText($("#hero-pill"), peer ? formatRtt(peer.last_rtt_us) : error ? "Error" : "Idle");
       setText(
         $("#hero-sub"),
