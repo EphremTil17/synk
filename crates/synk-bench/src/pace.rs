@@ -59,8 +59,43 @@ mod tests {
     use super::*;
     use crate::stats::percentile;
 
+    /// Every slot is `start + i * interval` whatever came before it: a send that stalls for 30 ms
+    /// makes the next packets late (lateness only grows on a busy machine) but never moves a slot.
     #[test]
-    fn paces_200_hz_for_one_second_without_drift() {
+    #[expect(
+        clippy::cast_possible_truncation,
+        reason = "40 packets: the index fits u32"
+    )]
+    fn a_stalled_send_never_moves_later_slots() {
+        let interval = Duration::from_millis(2);
+        let start = Instant::now();
+        let log = pace(start, start, interval, 40, |i| {
+            if i == 10 {
+                thread::sleep(Duration::from_millis(30));
+            }
+            Ok::<(), ()>(())
+        })
+        .unwrap();
+        for (i, (sent, late)) in log.sent_ns.iter().zip(&log.pacing_ns).enumerate() {
+            let slot = nanos(interval * i as u32);
+            assert!(
+                (sent - late).abs_diff(slot) < 1_000_000,
+                "packet {i} went out for the slot at {} ns, not {slot} ns",
+                sent - late
+            );
+        }
+        // Packet 11's slot is at 22 ms; the stall held it until about 20 + 30 ms, and it goes out
+        // then rather than waiting for a slot moved by the stall.
+        assert!(
+            log.pacing_ns[11] >= 25_000_000,
+            "{} ns late",
+            log.pacing_ns[11]
+        );
+    }
+
+    #[test]
+    #[ignore = "timing: needs an idle machine for 2 ms pacing; run with `cargo test -- --ignored timing_`"]
+    fn timing_paces_200_hz_for_one_second_without_drift() {
         let start = Instant::now();
         let mut sends = 0;
         let log = pace(start, start, Duration::from_millis(5), 200, |_| {

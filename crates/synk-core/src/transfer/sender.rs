@@ -1551,9 +1551,19 @@ mod tests {
         let sent = |id: u64| bytes.lock().unwrap().get(&id).copied();
         // As many whole chunks as fit in the window.
         let window = Some(CREDIT_WINDOW - CREDIT_WINDOW % TRANSFER_CHUNK_BYTES as u64);
+        // Enough for anything that should not happen to show; what should happen is awaited, as a
+        // busy machine may take longer.
         let settle = || tokio::time::sleep(Duration::from_millis(200));
+        let reach = |id: u64| async move {
+            let deadline = Instant::now() + Duration::from_secs(20);
+            while sent(id) != window {
+                assert!(Instant::now() < deadline, "file {id} sent {:?}", sent(id));
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        };
+        reach(1).await;
         settle().await;
-        assert_eq!(sent(1), window);
+        assert_eq!(sent(1), window, "file 1 sent past its window");
         sender.stop(1, true).wait().await;
         settle().await;
         assert_eq!(sent(2), None, "file 2 streamed over file 1's window");
@@ -1568,8 +1578,7 @@ mod tests {
             transfer_id: 1,
             written: STOP_PASSED,
         });
-        settle().await;
-        assert_eq!(sent(2), window);
+        reach(2).await;
         sender.handle(ControlFrame::TransferCredit {
             transfer_id: 2,
             written: STOP_PASSED,

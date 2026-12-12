@@ -249,6 +249,23 @@ mod tests {
         }
     }
 
+    /// `try_recv_raw`, retried for up to 2 s while it reports `WouldBlock`: Linux may still be moving
+    /// a loopback datagram into the queue after `send` returned.
+    fn try_recv_soon(rx: &UdpInputReceiver, buf: &mut [u8; 64]) -> io::Result<(usize, SocketAddr)> {
+        let deadline = std::time::Instant::now() + Duration::from_secs(2);
+        loop {
+            match rx.try_recv_raw(buf) {
+                Err(e)
+                    if e.kind() == io::ErrorKind::WouldBlock
+                        && std::time::Instant::now() < deadline =>
+                {
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+                got => return got,
+            }
+        }
+    }
+
     #[test]
     fn try_recv_drains_a_burst_then_reports_would_block() {
         let (tx, rx, _) = loopback_pair();
@@ -257,15 +274,15 @@ mod tests {
         }
         let mut buf = [0u8; 64];
         rx.recv_raw(&mut buf).unwrap();
-        let mut drained = 0;
-        loop {
-            match rx.try_recv_raw(&mut buf) {
-                Ok(_) => drained += 1,
-                Err(e) if e.kind() == io::ErrorKind::WouldBlock => break,
-                Err(e) => panic!("unexpected error: {e}"),
-            }
+        for _ in 0..4 {
+            try_recv_soon(&rx, &mut buf).unwrap();
         }
-        assert_eq!(drained, 4);
+        let err = rx.try_recv_raw(&mut buf).unwrap_err();
+        assert_eq!(
+            err.kind(),
+            io::ErrorKind::WouldBlock,
+            "the burst is drained"
+        );
         tx.send(&state(9)).unwrap();
         assert!(
             rx.recv_raw(&mut buf).is_ok(),
@@ -310,26 +327,29 @@ mod tests {
         for drain in [false, true] {
             raw.send_to(&[7u8; 100], rx.local_addr().unwrap()).unwrap();
             tx.send(&state(2)).unwrap();
-            // The datagrams arrive in order; wait until both are queued so the drain sees them.
-            std::thread::sleep(Duration::from_millis(50));
-            let first = if drain {
-                rx.try_recv_raw(&mut buf)
-            } else {
-                rx.recv_raw(&mut buf)
-            };
-            if cfg!(windows) {
-                let err = first.unwrap_err();
-                assert_eq!(err.kind(), io::ErrorKind::InvalidData, "{err}");
-            } else {
-                let (len, _) = first.unwrap();
-                assert_ne!(
-                    len, INPUT_STATE_WIRE_LEN,
-                    "a truncated datagram has the wrong length"
-                );
+            // Linux may deliver datagrams from two sockets in either order, so take both and sort.
+            let (mut oversized, mut valid) = (0, 0);
+            for _ in 0..2 {
+                let got = if drain {
+                    try_recv_soon(&rx, &mut buf)
+                } else {
+                    rx.recv_raw(&mut buf)
+                };
+                match got {
+                    Ok((len, _)) if len == INPUT_STATE_WIRE_LEN => {
+                        assert!(opener.open(&buf[..len]).is_ok());
+                        valid += 1;
+                    }
+                    // Unix truncates it to the buffer: a wrong length, never a valid packet.
+                    Ok(_) if !cfg!(windows) => oversized += 1,
+                    // Windows discards it and reports it as invalid data.
+                    Err(e) if cfg!(windows) && e.kind() == io::ErrorKind::InvalidData => {
+                        oversized += 1;
+                    }
+                    other => panic!("unexpected {other:?}"),
+                }
             }
-            let (len, _) = rx.try_recv_raw(&mut buf).unwrap();
-            assert_eq!(len, INPUT_STATE_WIRE_LEN);
-            assert!(opener.open(&buf[..len]).is_ok());
+            assert_eq!((oversized, valid), (1, 1), "drain {drain}");
         }
     }
 
