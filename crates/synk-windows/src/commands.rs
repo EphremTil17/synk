@@ -8,6 +8,7 @@ use std::sync::Arc;
 use tauri::{AppHandle, Manager, State};
 
 use crate::autostart;
+use crate::daemon::hub::Deleted;
 use crate::daemon::{DaemonSnapshot, DaemonState, SettingsPatch};
 use crate::shell;
 use crate::tray;
@@ -179,6 +180,22 @@ pub(crate) fn transfer_action(
     action: String,
 ) -> Result<(), String> {
     state.transfer_action(&id, &action)
+}
+
+/// Take finished rows off the list; with `recycle`, what done rows received goes to the Recycle
+/// Bin first. Sent, failed and cancelled rows only leave the list.
+#[tauri::command]
+pub(crate) async fn delete_transfers(
+    state: State<'_, Arc<DaemonState>>,
+    ids: Vec<String>,
+    recycle: bool,
+) -> Result<Deleted, String> {
+    let state = Arc::clone(state.inner());
+    tauri::async_runtime::spawn_blocking(move || {
+        state.delete_transfers(&ids, recycle, &shell::ShellRecycleBin)
+    })
+    .await
+    .map_err(|err| err.to_string())
 }
 
 /// Remove the finished rows (done, failed, cancelled).

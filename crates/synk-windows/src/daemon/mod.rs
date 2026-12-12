@@ -213,6 +213,8 @@ pub(crate) struct DaemonState {
     transfers: Mutex<Book>,
     /// Held while the list is written.
     saving: Mutex<()>,
+    /// Held while a delete runs, so a repeat waits and finds its rows gone.
+    deleting: Mutex<()>,
     /// Where sends go to start, in order (`hub::Launch`); started with the first one.
     launcher: OnceLock<mpsc::Sender<Launch>>,
     /// The device of the last session, which queued sends wait for.
@@ -333,6 +335,7 @@ impl DaemonState {
             notices: Mutex::new([None; NOTICE_KINDS]),
             transfers: Mutex::new(transfers),
             saving: Mutex::new(()),
+            deleting: Mutex::new(()),
             launcher: OnceLock::new(),
             last_peer: Mutex::new(None),
             notifier: RwLock::new(Arc::new(Silent)),

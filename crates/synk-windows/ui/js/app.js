@@ -58,14 +58,21 @@ function syncTicker() {
 
 let toastTimer = null;
 
-function showError(error, context) {
-  const message = typeof error === "string" ? error : (error && error.message) || String(error);
-  toast.textContent = context ? `${context}: ${message}` : message;
+// One line at the bottom for 6 s: red for what went wrong, neutral (`info`) for what was done.
+function showToast(text, info) {
+  toast.textContent = text;
+  toast.classList.toggle("is-info", info);
+  toast.setAttribute("role", info ? "status" : "alert");
   toast.hidden = false;
   clearTimeout(toastTimer);
   toastTimer = setTimeout(() => {
     toast.hidden = true;
   }, 6000);
+}
+
+function showError(error, context) {
+  const message = typeof error === "string" ? error : (error && error.message) || String(error);
+  showToast(context ? `${context}: ${message}` : message, false);
 }
 
 // Run an IPC call; surface a failure to the user instead of swallowing it. Resolves to the call's result,
@@ -101,6 +108,9 @@ const ACTION_ERRORS = {
   reveal: "Could not show the file",
 };
 
+// A delete is running.
+let deleting = false;
+
 // Removes rows from the local list after the daemon confirmed, so the view does not wait for a push.
 function dropTransfers(keep) {
   if (!snapshot) return;
@@ -132,6 +142,24 @@ const handlers = {
   transferAction: async (id, action) => {
     const done = await guarded(api.transferAction(id, action), ACTION_ERRORS[action]);
     if (done !== undefined && action === "remove") dropTransfers((t) => t.id !== id);
+  },
+  // What finished rows received goes to the Recycle Bin with `recycle`; the rows leave the list. One at a time:
+  // a call while one runs (a double click) does nothing. Resolves to the daemon's { removed, kept, notice },
+  // or undefined when the call failed or did not run.
+  deleteTransfers: async (ids, recycle) => {
+    if (deleting) return undefined;
+    deleting = true;
+    try {
+      const done = await guarded(api.deleteTransfers(ids, recycle), recycle ? "Could not delete" : "Could not remove");
+      if (done) {
+        const removed = new Set(done.removed);
+        dropTransfers((t) => !removed.has(t.id));
+        if (done.notice) showToast(done.notice, done.kept.length === 0);
+      }
+      return done;
+    } finally {
+      deleting = false;
+    }
   },
   clearTransfers: async () => {
     const done = await guarded(api.clearTransfers(), "Could not clear the list");
@@ -212,12 +240,16 @@ async function refresh() {
   if (fresh) apply(fresh);
 }
 
-// Escape answers the pairing dialog with Reject when it is open, otherwise leaves a sub-view. On a focused
-// select it only closes the dropdown.
+// Escape answers the pairing dialog with Reject when it is open; otherwise the view takes its keys first (the
+// Activity selection), and Escape leaves a sub-view. On a focused select keys stay with the dropdown.
 document.addEventListener("keydown", (event) => {
-  if (event.key !== "Escape" || event.defaultPrevented || event.target.tagName === "SELECT") return;
-  if (modal.open()) modal.dismiss();
-  else if (current !== "home") handlers.goHome();
+  if (event.defaultPrevented || event.target.tagName === "SELECT") return;
+  if (modal.open()) {
+    if (event.key === "Escape") modal.dismiss();
+    return;
+  }
+  if (view.keydown?.(event)) event.preventDefault();
+  else if (event.key === "Escape" && current !== "home") handlers.goHome();
 });
 
 // Files dragged over the window: Tauri reports them as window events (the webview sees no DOM drag

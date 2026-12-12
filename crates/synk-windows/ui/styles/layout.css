@@ -700,6 +700,13 @@
   bottom: 76px;
 }
 
+/* What was done ("Moved 3 items to the Recycle Bin"), as opposed to what went wrong. */
+.toast.is-info {
+  background: var(--bg-surface);
+  border-color: var(--border-strong);
+  color: var(--text-primary);
+}
+
 /* A number with its unit inside a readout; words and separators around it stay in Outfit. */
 .num {
   font-family: var(--font-mono);
@@ -749,6 +756,17 @@
 
 .icon-btn:active {
   transform: scale(0.92);
+}
+
+.icon-btn.is-danger:hover {
+  color: var(--danger);
+  background: rgba(248, 113, 113, 0.1);
+}
+
+/* A delete running: its buttons wait, and keep the focus. */
+.icon-btn[aria-disabled="true"] {
+  opacity: 0.4;
+  cursor: progress;
 }
 
 .btn-text {
@@ -1127,6 +1145,139 @@
 
 .t-row[data-state="failed"] .t-status {
   color: var(--danger);
+}
+
+/* Selection. A finished row is selectable: it lights up under the pointer, and its category icon gives way to
+   a checkbox on hover, on focus and while anything is selected. Selected rows next to each other read as one
+   block. */
+.t-row.is-selectable {
+  border-radius: var(--radius-sm);
+  transition: background 140ms ease;
+}
+
+.t-row.is-selectable:hover {
+  background: var(--bg-hover);
+}
+
+.t-row.is-selected,
+.t-row.is-selected:hover {
+  background: var(--bg-active);
+}
+
+.t-row.is-selected:has(+ .t-row.is-selected) {
+  border-bottom-left-radius: 0;
+  border-bottom-right-radius: 0;
+}
+
+.t-row.is-selected + .t-row.is-selected {
+  border-top-left-radius: 0;
+  border-top-right-radius: 0;
+}
+
+.t-icon {
+  position: relative;
+}
+
+.t-glyph {
+  display: flex;
+  transition: opacity 120ms ease, transform 160ms var(--ease-smooth);
+}
+
+/* A 32 px target centred on the 20 px icon slot. */
+.t-check {
+  position: absolute;
+  top: -6px;
+  left: -6px;
+  width: 32px;
+  height: 32px;
+  padding: 0;
+  border: none;
+  border-radius: var(--radius-sm);
+  background: transparent;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+  opacity: 0;
+  transform: scale(0.8);
+  transition: opacity 120ms ease, transform 160ms var(--ease-smooth);
+}
+
+.t-box {
+  width: 16px;
+  height: 16px;
+  border: 1.5px solid var(--text-muted);
+  border-radius: 4px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  color: var(--accent-thumb-on);
+  transition: background 120ms ease, border-color 120ms ease;
+}
+
+.t-box svg {
+  width: 12px;
+  height: 12px;
+  stroke-width: 3;
+  opacity: 0;
+  transform: scale(0.5);
+  transition: opacity 100ms ease, transform 180ms var(--ease-smooth);
+}
+
+.t-row.is-selectable:hover .t-check,
+.t-row.is-selectable:focus-within .t-check,
+.is-selecting .t-row.is-selectable .t-check {
+  opacity: 1;
+  transform: none;
+}
+
+.t-row.is-selectable:hover .t-glyph,
+.t-row.is-selectable:focus-within .t-glyph,
+.is-selecting .t-row.is-selectable .t-glyph {
+  opacity: 0;
+  transform: scale(0.8);
+}
+
+.t-row:not(.is-selected) .t-check:hover .t-box {
+  border-color: var(--text-primary);
+}
+
+.t-row.is-selected .t-box {
+  background: var(--accent-on);
+  border-color: var(--accent-on);
+}
+
+.t-row.is-selected .t-box svg {
+  opacity: 1;
+  transform: none;
+}
+
+/* The selection's head takes the place of the page header, and its summary the place of the tabs, at the same
+   heights, so the list does not move. */
+.select-head:not([hidden]),
+.select-summary:not([hidden]) {
+  animation: view-fade 160ms var(--ease-smooth);
+}
+
+.select-actions {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  margin-right: -6px;
+}
+
+.select-actions .btn-text {
+  margin-right: 4px;
+}
+
+.select-summary {
+  margin-top: 12px;
+  min-height: 36px;
+  display: flex;
+  align-items: center;
+  font-size: 13px;
+  line-height: 17px;
+  color: var(--text-secondary);
 }
 
 /* Settings: the Save to folder button, under the row's text */

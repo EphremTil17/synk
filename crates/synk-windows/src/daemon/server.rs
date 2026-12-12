@@ -749,18 +749,25 @@ async fn handle_frame(
 }
 
 /// Show transfer progress (at most four times a second per row), write the list when it changed,
-/// and now and then clear partial downloads nobody came back for.
+/// and now and then clear partial downloads nobody came back for and what deletes left for later
+/// (once soon after start too).
 pub(super) async fn run_transfer_events(state: Arc<DaemonState>) {
     let mut ticker = interval(TRANSFER_EVENTS_EVERY);
     ticker.set_missed_tick_behavior(MissedTickBehavior::Delay);
     let mut last_sweep = Instant::now();
+    let later = Arc::clone(&state);
+    tokio::task::spawn_blocking(move || later.retry_cleanups());
     loop {
         ticker.tick().await;
         state.flush_transfers();
         if last_sweep.elapsed() >= SWEEP_EVERY {
             last_sweep = Instant::now();
             let root = state.current_save_root();
-            tokio::task::spawn_blocking(move || sweep_partials(&root, PARTIAL_MAX_AGE));
+            let later = Arc::clone(&state);
+            tokio::task::spawn_blocking(move || {
+                sweep_partials(&root, PARTIAL_MAX_AGE);
+                later.retry_cleanups();
+            });
         }
     }
 }

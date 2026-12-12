@@ -27,13 +27,17 @@ serde_json = "1"
 tauri-build = { version = "2", features = [] }
 
 [target.'cfg(windows)'.dependencies]
-# COM for the Send to shortcut and the native pickers; the version Tauri already uses.
+# COM for the Send to shortcut, the native pickers and the Recycle Bin; the version Tauri already
+# uses.
 windows = { version = "0.62", features = [
     "Win32_Foundation",
     "Win32_Storage_FileSystem",
     "Win32_System_Com",
     "Win32_UI_Shell",
 ] }
+# The `windows` crate's own core, already in the build: its `#[implement]` (the Recycle Bin's
+# progress sink) names it directly.
+windows-core = "0.62"
 windows-sys = { workspace = true, features = [
     "Win32_Foundation",
     "Win32_Graphics_Gdi",
@@ -53,6 +57,7 @@ windows-sys = { workspace = true, features = [
     "Win32_System_Registry",
     "Win32_System_RemoteDesktop",
     "Win32_System_Threading",
+    "Win32_System_WindowsProgramming",
     "Win32_UI_Shell",
     "Win32_UI_WindowsAndMessaging",
 ] }

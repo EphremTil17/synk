@@ -1716,4 +1716,5 @@ async fn an_image_that_cannot_be_kept_says_why_when_file_receiving_is_off() {
     assert_eq!(downloads_names(&h).len(), 0);
 }
 
+mod delete;
 mod files;

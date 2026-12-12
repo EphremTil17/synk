@@ -15,7 +15,7 @@ use std::fs::{self, File, OpenOptions};
 use std::io::{self, ErrorKind};
 use std::os::windows::ffi::{OsStrExt, OsStringExt};
 use std::os::windows::fs::{FileExt, OpenOptionsExt};
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf, Prefix};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, RwLock};
@@ -31,9 +31,12 @@ use synk_core::transfer::{
 };
 use tracing::{debug, info};
 use windows_sys::Win32::Storage::FileSystem::{
-    GetDiskFreeSpaceExW, GetFileAttributesW, GetVolumePathNameW, MoveFileExW, SetFileAttributesW,
-    FILE_ATTRIBUTE_HIDDEN, FILE_FLAG_BACKUP_SEMANTICS, FILE_WRITE_ATTRIBUTES,
+    GetDiskFreeSpaceExW, GetDriveTypeW, GetFileAttributesW, GetVolumePathNameW, MoveFileExW,
+    SetFileAttributesW, FILE_ATTRIBUTE_HIDDEN, FILE_FLAG_BACKUP_SEMANTICS, FILE_WRITE_ATTRIBUTES,
     INVALID_FILE_ATTRIBUTES,
+};
+use windows_sys::Win32::System::WindowsProgramming::{
+    DRIVE_NO_ROOT_DIR, DRIVE_REMOTE, DRIVE_UNKNOWN,
 };
 
 /// The hidden folder in the save root that holds partial files, their resume records and the
@@ -472,7 +475,9 @@ fn publish(
             }
             info!(saved = %path.display(), "file received");
         }
-        Err(_) => remove_partial(&stem),
+        Err(_) => {
+            remove_partial(&stem);
+        }
     }
     result
 }
@@ -609,20 +614,48 @@ fn partial_area(root: &Path) -> io::Result<PathBuf> {
 }
 
 /// Delete what `root` keeps of the file `key` (with `whole_group`: of every member of the
-/// folder transfer `key`, and the folder name it was given).
-pub(crate) fn discard_partials(root: &Path, key: &[u8; 16], whole_group: bool) {
+/// folder transfer `key`, and the folder name it was given). True when a partial download was
+/// there.
+pub(crate) fn discard_partials(root: &Path, key: &[u8; 16], whole_group: bool) -> bool {
     let area = root.join(PARTIAL_DIR);
     if !whole_group {
-        remove_partial(&area.join(hex(key)));
-        return;
+        return remove_partial(&area.join(hex(key)));
     }
+    let mut removed = false;
     for (stem, record) in records(&area) {
         if record.group.is_some_and(|group| group.key == *key) {
-            remove_partial(&stem);
+            removed |= remove_partial(&stem);
         }
     }
     for ext in [GROUP_EXT, ARRIVED_EXT] {
         let _ = fs::remove_file(group_file(&area, key, ext));
+    }
+    removed
+}
+
+/// Whether `root` is on a local drive that is there now, so its partials can be dropped without
+/// waiting on a network share (never asked: it could hang for the network's timeout) or a missing
+/// drive.
+pub(crate) fn on_local_drive(root: &Path) -> bool {
+    let Some(Component::Prefix(prefix)) = root.components().next() else {
+        return false;
+    };
+    if !matches!(prefix.kind(), Prefix::Disk(_) | Prefix::VerbatimDisk(_)) {
+        return false;
+    }
+    let mut drive = prefix.as_os_str().to_owned();
+    drive.push("\\");
+    let drive = PathBuf::from(drive);
+    // SAFETY: the drive's root is NUL-terminated.
+    let kind = unsafe { GetDriveTypeW(wide(&drive).as_ptr()) };
+    !matches!(kind, DRIVE_UNKNOWN | DRIVE_NO_ROOT_DIR | DRIVE_REMOTE) && drive.is_dir()
+}
+
+/// Forget that the files `keys` (hex) were received here, so they are taken again if offered.
+pub(crate) fn forget_received(root: &Path, keys: &[String]) {
+    let area = root.join(PARTIAL_DIR);
+    for key in keys {
+        let _ = fs::remove_file(area.join(key).with_extension(RECEIVED_EXT));
     }
 }
 
@@ -697,14 +730,17 @@ fn load_groups(area: &Path) -> HashMap<[u8; 16], String> {
     groups
 }
 
-fn remove_partial(stem: &Path) {
+/// Remove a partial download and its resume record; true when the download was there.
+fn remove_partial(stem: &Path) -> bool {
+    let mut removed = false;
     for ext in ["part", "rec"] {
-        if let Err(err) = fs::remove_file(stem.with_extension(ext)) {
-            if err.kind() != ErrorKind::NotFound {
-                debug!(error = %err, "could not remove a partial download");
-            }
+        match fs::remove_file(stem.with_extension(ext)) {
+            Ok(()) => removed |= ext == "part",
+            Err(err) if err.kind() == ErrorKind::NotFound => {}
+            Err(err) => debug!(error = %err, "could not remove a partial download"),
         }
     }
+    removed
 }
 
 fn system_time(mtime_ms: u64) -> Option<SystemTime> {

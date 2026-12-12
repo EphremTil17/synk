@@ -1,9 +1,10 @@
 use std::sync::mpsc;
 
 use windows_sys::Win32::Security::Authorization::{
-    ConvertSecurityDescriptorToStringSecurityDescriptorW, GetSecurityInfo, SE_KERNEL_OBJECT,
+    ConvertSecurityDescriptorToStringSecurityDescriptorW,
+    ConvertStringSecurityDescriptorToSecurityDescriptorW, GetSecurityInfo, SE_KERNEL_OBJECT,
 };
-use windows_sys::Win32::Security::DACL_SECURITY_INFORMATION;
+use windows_sys::Win32::Security::{DACL_SECURITY_INFORMATION, OWNER_SECURITY_INFORMATION};
 use windows_sys::Win32::System::Threading::CreateEventW;
 
 use super::*;
@@ -93,8 +94,10 @@ fn a_send_of_168_long_paths_arrives_unchanged() {
     );
 }
 
-/// W10: the pipe's DACL, read back from the live pipe, grants one user (this one) and no one
-/// else. A client from another user's token cannot be run here, so this reads the descriptor.
+/// W10: the pipe's descriptor, read back from the live pipe, is owned by this user and grants this
+/// user and no one else, also when Synk runs elevated (whose objects the Administrators group would
+/// otherwise own). A client from another user's token cannot be run here, so this reads the
+/// descriptor.
 #[test]
 #[expect(
     clippy::print_stdout,
@@ -109,7 +112,7 @@ fn the_pipe_admits_only_the_current_user() {
         GetSecurityInfo(
             client,
             SE_KERNEL_OBJECT,
-            DACL_SECURITY_INFORMATION,
+            OWNER_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION,
             null_mut(),
             null_mut(),
             null_mut(),
@@ -124,7 +127,7 @@ fn the_pipe_admits_only_the_current_user() {
         ConvertSecurityDescriptorToStringSecurityDescriptorW(
             descriptor,
             SDDL_REVISION_1,
-            DACL_SECURITY_INFORMATION,
+            OWNER_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION,
             &raw mut text,
             null_mut(),
         )
@@ -139,7 +142,45 @@ fn the_pipe_admits_only_the_current_user() {
     }
     close(client);
     println!("W10: pipe DACL {sddl}");
-    assert_eq!(sddl, format!("D:P(A;;FA;;;{})", user_sid().unwrap()));
+    let user = user_sid().unwrap();
+    assert_eq!(sddl, canonical(&format!("O:{user}D:P(A;;FA;;;{user})")));
+}
+
+/// `sddl` as Windows itself writes it back, so two descriptors compare by meaning rather than by
+/// spelling: a well-known account comes back as its alias (the built-in Administrator as `LA`).
+fn canonical(sddl: &str) -> String {
+    let wide = to_wide_null(sddl);
+    let mut descriptor = null_mut();
+    // SAFETY: `wide` is NUL-terminated; the descriptor is freed below.
+    let ok = unsafe {
+        ConvertStringSecurityDescriptorToSecurityDescriptorW(
+            wide.as_ptr(),
+            SDDL_REVISION_1,
+            &raw mut descriptor,
+            null_mut(),
+        )
+    };
+    assert_ne!(ok, 0);
+    let mut text = null_mut();
+    // SAFETY: `descriptor` came from the call above; `text` is freed below.
+    let ok = unsafe {
+        ConvertSecurityDescriptorToStringSecurityDescriptorW(
+            descriptor,
+            SDDL_REVISION_1,
+            OWNER_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION,
+            &raw mut text,
+            null_mut(),
+        )
+    };
+    assert_ne!(ok, 0);
+    // SAFETY: a NUL-terminated string from the call above.
+    let written = unsafe { from_wide_ptr(text) };
+    // SAFETY: both were allocated by the calls above.
+    unsafe {
+        LocalFree(text.cast());
+        LocalFree(descriptor);
+    }
+    written
 }
 
 /// W10b: a client reaching the pipe through the network redirector (SMB loopback, so nothing

@@ -352,9 +352,12 @@ unsafe impl Send for UserOnly {}
 
 impl UserOnly {
     fn new() -> io::Result<Self> {
-        // A protected DACL with one entry, generic all for this user: no one else, not even
-        // administrators or SYSTEM, may open the pipe.
-        let sddl = to_wide_null(&format!("D:P(A;;GA;;;{})", user_sid()?));
+        // Owned by this user, with a protected DACL of one entry, generic all for this user: no one
+        // else, not even administrators or SYSTEM, may open the pipe. The owner is named outright:
+        // left out, an elevated Synk's pipe would be owned by the Administrators group, and its own
+        // second launch would refuse it as a stranger's.
+        let user = user_sid()?;
+        let sddl = to_wide_null(&format!("O:{user}D:P(A;;GA;;;{user})"));
         let mut descriptor = null_mut();
         // SAFETY: `sddl` is NUL-terminated; the descriptor is freed in `drop`.
         let ok = unsafe {

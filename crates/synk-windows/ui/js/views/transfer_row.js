@@ -7,15 +7,17 @@ import { SEP, formatClock, html, setParts, setText } from "../dom.js";
 const MIB = 1024 * 1024;
 const UNITS = ["B", "KB", "MB", "GB", "TB"];
 
-// Actions per state, in the contract's order; `reveal` only for rows this PC received.
+// Actions per state, in the contract's order; `reveal` and `delete` (to the Recycle Bin) only for rows this
+// PC received.
 const ACTIONS = {
   queued: ["cancel"],
   active: ["pause", "cancel"],
   paused: ["resume", "cancel"],
   failed: ["retry", "remove"],
-  done: ["open", "reveal", "remove"],
+  done: ["open", "reveal", "delete", "remove"],
   cancelled: ["retry", "remove"],
 };
+const RECEIVED_ONLY = new Set(["reveal", "delete"]);
 
 const ACTION_UI = {
   pause: [icons.pause, "Pause"],
@@ -25,13 +27,24 @@ const ACTION_UI = {
   remove: [icons.listX, "Remove from list"],
   open: [icons.open, "Open"],
   reveal: [icons.folderOpen, "Show in folder"],
+  delete: [icons.trash, "Move to the Recycle Bin"],
 };
 
 export const IN_PROGRESS = new Set(["queued", "active", "paused"]);
 
 export function actionsFor(row) {
   const actions = ACTIONS[row.state] || [];
-  return row.direction === "in" ? actions : actions.filter((a) => a !== "reveal");
+  if (row.direction !== "in") return actions.filter((a) => !RECEIVED_ONLY.has(a));
+  // A failed or cancelled row can be deleted too: a folder's saved files go to the Recycle Bin, and what
+  // was kept to resume is discarded.
+  const stopped = row.state === "failed" || row.state === "cancelled";
+  return stopped ? ["retry", "delete", "remove"] : actions;
+}
+
+// What Delete does with a received row, in words: a failed or cancelled file only has a partial download.
+function deleteLabel(row) {
+  if (row.state === "done") return "Move to the Recycle Bin";
+  return row.category === "folders" ? "Move what it saved to the Recycle Bin" : "Discard the partial download";
 }
 
 const unitIndex = (bytes) => Math.min(UNITS.length - 1, Math.max(0, Math.floor(Math.log(Math.max(bytes, 1)) / Math.log(1024))));
@@ -91,17 +104,23 @@ function trailingParts(row) {
   return [[formatClock(row.finished_at || row.started_at)]];
 }
 
-export function createTransferRow(onAction) {
+// A finished row can be selected: `onSelect(id, event)` gets a click on the row or its checkbox (the
+// category icon gives way to the checkbox on hover, on focus and while anything is selected).
+export function createTransferRow(onAction, onSelect) {
   const el = html(`
     <div class="t-row">
-      <div class="row-icon t-icon"></div>
+      <div class="row-icon t-icon">
+        <span class="t-glyph"></span>
+        <button class="t-check" type="button" role="checkbox" aria-checked="false" hidden><span class="t-box">${icons.check}</span></button>
+      </div>
       <div class="t-name"><span class="t-name-text"></span><span class="t-count"></span></div>
       <div class="t-actions"></div>
       <div class="t-bar" aria-hidden="true"><div class="t-fill"></div></div>
       <div class="t-meta"><span class="t-status"></span><span class="t-rate"></span></div>
     </div>`);
   el._parts = {
-    icon: el.querySelector(".t-icon"),
+    glyph: el.querySelector(".t-glyph"),
+    check: el.querySelector(".t-check"),
     name: el.querySelector(".t-name-text"),
     count: el.querySelector(".t-count"),
     actions: el.querySelector(".t-actions"),
@@ -114,7 +133,15 @@ export function createTransferRow(onAction) {
     const button = event.target.closest("button[data-action]");
     if (button) onAction(el.dataset.id, button.dataset.action);
   });
+  el.addEventListener("click", (event) => {
+    if (el.classList.contains("is-selectable") && !event.target.closest(".t-actions")) onSelect(el.dataset.id, event);
+  });
   return el;
+}
+
+export function setSelected(el, selected) {
+  el.classList.toggle("is-selected", selected);
+  el._parts.check.setAttribute("aria-checked", String(selected));
 }
 
 function renderActions(el, row) {
@@ -122,8 +149,10 @@ function renderActions(el, row) {
   const hadFocus = actions.contains(document.activeElement);
   actions.replaceChildren(
     ...actionsFor(row).map((action) => {
-      const [icon, label] = ACTION_UI[action];
-      const button = html(`<button class="icon-btn" type="button" data-action="${action}">${icon}</button>`);
+      const [icon, fixed] = ACTION_UI[action];
+      const label = action === "delete" ? deleteLabel(row) : fixed;
+      const danger = action === "delete" ? " is-danger" : "";
+      const button = html(`<button class="icon-btn${danger}" type="button" data-action="${action}">${icon}</button>`);
       button.setAttribute("aria-label", `${label} ${row.name}`);
       button.title = label;
       return button;
@@ -139,12 +168,16 @@ export function updateTransferRow(el, row) {
     el.dataset.state = row.state;
     el.dataset.direction = row.direction;
     renderActions(el, row);
+    const selectable = !IN_PROGRESS.has(row.state);
+    el.classList.toggle("is-selectable", selectable);
+    p.check.hidden = !selectable;
   }
   if (el.dataset.category !== row.category) {
     el.dataset.category = row.category;
-    p.icon.innerHTML = row.category === "pictures" ? icons.image : icons[row.category] || icons.other;
+    p.glyph.innerHTML = row.category === "pictures" ? icons.image : icons[row.category] || icons.other;
   }
   setText(p.name, row.name);
+  if (p.check.getAttribute("aria-label") !== `Select ${row.name}`) p.check.setAttribute("aria-label", `Select ${row.name}`);
   const peer = row.peer ? `\n${row.direction === "out" ? "To" : "From"} ${row.peer}` : "";
   if (p.name.parentElement.title !== row.name + peer) p.name.parentElement.title = row.name + peer;
   setParts(p.count, row.files > 1 ? [[row.files.toLocaleString()], " files"] : []);

@@ -26,6 +26,7 @@ export const api = {
   sendPaths: (paths) => invoke("send_paths", { paths }),
   pickAndSend: (folder) => invoke("pick_and_send", { folder }),
   transferAction: (id, action) => invoke("transfer_action", { id, action }),
+  deleteTransfers: (ids, recycle) => invoke("delete_transfers", { ids, recycle }),
   clearTransfers: () => invoke("clear_transfers"),
   pickSaveDir: () => invoke("pick_save_dir"),
   resetSaveDir: () => invoke("reset_save_dir"),

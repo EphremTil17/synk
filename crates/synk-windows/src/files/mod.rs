@@ -1,5 +1,7 @@
-//! Files on this PC: receiving into the save root, and walking what is sent.
+//! Files on this PC: receiving into the save root, recognising what was received, and walking
+//! what is sent.
 
+pub(crate) mod identity;
 pub(crate) mod receiver;
 pub(crate) mod scan;
 

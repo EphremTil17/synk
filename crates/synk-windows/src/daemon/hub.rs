@@ -6,8 +6,9 @@
 
 use std::collections::{BTreeSet, HashMap};
 use std::fs;
+use std::io;
 use std::path::{Path, PathBuf};
-use std::sync::{mpsc, Arc, Weak};
+use std::sync::{mpsc, Arc, Mutex, Weak};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -25,8 +26,12 @@ use super::sessions::ActiveSession;
 use super::transfers::Control;
 use super::{lock, DaemonState};
 use crate::files::current_root;
-use crate::files::receiver::{discard_partials, group_arrived, hex, unhex};
+use crate::files::identity::{find, identify, Found, Identity, Saved};
+use crate::files::receiver::{
+    discard_partials, forget_received, group_arrived, hex, on_local_drive, unhex,
+};
 use crate::files::scan::{scan, LazyFile, Scan};
+use crate::files::PARTIAL_MAX_AGE;
 
 /// Rows kept, newest first; the oldest finished ones go first. Unfinished rows are never dropped:
 /// a send or a phone's file that would make more than this many unfinished is refused.
@@ -150,11 +155,26 @@ struct Entry {
     shown_at: Option<Instant>,
     /// The scan the row was created from, used by its first attempt.
     scan: Option<Scan>,
+    /// What an incoming row saved, as found when it finished, so a delete takes that item only.
+    identity: Option<Identity>,
+    /// Every save root an incoming row's attempts used, the latest last: where its partials are.
+    roots: Vec<PathBuf>,
+    /// A newer save landed on this incoming row's path: whatever is there is not this row's.
+    replaced: bool,
 }
 
 impl Entry {
     fn folder(&self) -> bool {
         self.row.category == "folders"
+    }
+
+    /// The save roots an incoming row used, or `current` when none is known.
+    fn roots_or(&self, current: PathBuf) -> Vec<PathBuf> {
+        if self.roots.is_empty() {
+            vec![current]
+        } else {
+            self.roots.clone()
+        }
     }
 
     fn total_done(&self) -> u64 {
@@ -179,6 +199,13 @@ impl Entry {
         }
         self.row.done_bytes = self.total_done();
         self.row.finished_at = state.is_final().then(now_secs);
+        if state.is_final() && self.source.is_none() && self.identity.is_none() {
+            self.identity = self
+                .row
+                .path
+                .as_deref()
+                .and_then(|path| identify(Path::new(path)).ok());
+        }
         self.dirty = false;
         self.shown_at = Some(Instant::now());
         fx.rows.push(self.row.clone());
@@ -307,6 +334,201 @@ fn friendly(reason: &str) -> String {
     }
 }
 
+/// Where deleted received files go: the Windows Recycle Bin, or a stand-in in tests.
+pub(crate) trait RecycleBin {
+    /// Move the file or folder at `path` to the Recycle Bin as one item, or fail and leave it
+    /// where it is, with the reason as the error's text. `NotFound` when nothing is there.
+    fn recycle(&self, path: &Path) -> io::Result<()>;
+}
+
+/// What `delete_transfers` did, for the UI.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub(crate) struct Deleted {
+    /// The rows that left the list.
+    pub removed: Vec<String>,
+    /// The rows that stay: what they received could not be recycled, or they are not finished.
+    pub kept: Vec<String>,
+    /// What happened, for the notice: "Moved 3 items to the Recycle Bin".
+    pub notice: String,
+}
+
+/// What a delete does with one row.
+enum Fate {
+    /// Only leaves the list.
+    Unlist,
+    /// What it saved at this path goes to the Recycle Bin first, if it is still there.
+    Recycle(PathBuf, Saved),
+    /// A newer save took its path: it leaves the list, and whatever is there stays.
+    Replaced(PathBuf),
+    /// Stays, for this reason.
+    Keep(&'static str),
+}
+
+/// How one row's delete ended.
+enum Ended {
+    Moved,
+    Unlisted,
+    /// Left the list; the item at its path is not its own and stayed.
+    LeftAlone,
+    Kept(String),
+}
+
+/// What a deleted failed or cancelled received row leaves behind: the save roots it used, its
+/// key, whether it is a folder, the members it saved (file keys), and whether it only left the
+/// list (so a discarded partial is what the notice tells).
+struct Leftover {
+    roots: Vec<PathBuf>,
+    key: [u8; 16],
+    folder: bool,
+    members: Vec<String>,
+    only_unlisted: bool,
+}
+
+/// What a delete could not drop at once (its save root is on a network share or a missing drive):
+/// tried again at the hourly sweep, kept in `transfers.toml`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct Cleanup {
+    root: PathBuf,
+    /// The row's key (hex).
+    key: String,
+    folder: bool,
+    /// The members it saved (file keys), whose "received" marks go too.
+    members: Vec<String>,
+    /// When it was left for later (unix seconds): after 7 days it is given up.
+    since: u64,
+}
+
+/// The keys of the rows a delete works on, marked in the list so their offers are turned away;
+/// unmarked when it ends, even by a panic.
+struct Marked<'a> {
+    transfers: &'a Mutex<Book>,
+    keys: Vec<[u8; 16]>,
+}
+
+impl Drop for Marked<'_> {
+    fn drop(&mut self) {
+        if !self.keys.is_empty() {
+            let mut book = lock(self.transfers);
+            for key in &self.keys {
+                book.deleting.remove(key);
+            }
+        }
+    }
+}
+
+/// Why a row stays when its drive or share cannot be reached.
+const NOT_AVAILABLE: &str = "its drive is not available";
+
+/// Why a row stays that is not finished.
+const STILL_RUNNING: &str = "still in progress";
+
+/// Why a row stays that started again while the delete ran.
+const STARTED_AGAIN: &str = "it started again";
+
+/// Two paths as Windows compares them: without regard to case.
+fn same_path(a: &str, b: &str) -> bool {
+    a.to_lowercase() == b.to_lowercase()
+}
+
+/// How many names a notice lists before "and N more".
+const NAMED: usize = 3;
+
+/// What a delete did, for its notice.
+#[derive(Debug, Default)]
+struct Tally {
+    recycled: usize,
+    /// Failed or cancelled received rows whose partial download was discarded.
+    discarded: usize,
+    /// Rows that only left the list.
+    unlisted: usize,
+    /// Rows that left the list while another item at their path stayed.
+    left_alone: Vec<String>,
+    /// Rows that stay, with why.
+    kept: Vec<(String, String)>,
+}
+
+/// "a", "a and b", "a, b and c".
+fn join_and(parts: &[String]) -> String {
+    match parts.split_last() {
+        Some((last, rest)) if !rest.is_empty() => format!("{} and {last}", rest.join(", ")),
+        _ => parts.concat(),
+    }
+}
+
+/// At most `NAMED` of `names`, then "N more".
+fn named(names: &[String]) -> String {
+    let mut shown: Vec<String> = names.iter().take(NAMED).cloned().collect();
+    if names.len() > NAMED {
+        shown.push(format!("{} more", names.len() - NAMED));
+    }
+    join_and(&shown)
+}
+
+/// "Moved 3 items to the Recycle Bin, discarded 1 partial download and removed 2 from the list",
+/// then the rows whose path holds another item now ("Left alone: report.pdf (another item is
+/// there now)"), then what stayed and why ("Not moved: a.pdf (it is open in another program)").
+/// Without `recycle` the rows only left the list, and what stayed is "Not removed".
+fn delete_notice(recycle: bool, tally: &Tally) -> String {
+    let count = |n: usize, one: &str| match n {
+        1 => format!("1 {one}"),
+        n => format!("{n} {one}s"),
+    };
+    let mut done = Vec::new();
+    if tally.recycled > 0 {
+        done.push(format!(
+            "moved {} to the Recycle Bin",
+            count(tally.recycled, "item")
+        ));
+    }
+    if tally.discarded > 0 {
+        done.push(format!(
+            "discarded {}",
+            count(tally.discarded, "partial download")
+        ));
+    }
+    let unlisted = tally.unlisted + tally.left_alone.len();
+    if unlisted > 0 {
+        done.push(if done.is_empty() {
+            format!("removed {} from the list", count(unlisted, "item"))
+        } else {
+            format!("removed {unlisted} from the list")
+        });
+    }
+    let done = (!done.is_empty()).then(|| {
+        let text = join_and(&done);
+        let mut chars = text.chars();
+        chars.next().map_or_else(String::new, |first| {
+            first.to_uppercase().chain(chars).collect::<String>()
+        })
+    });
+    let left_alone = (!tally.left_alone.is_empty()).then(|| {
+        let there = if tally.left_alone.len() == 1 {
+            "another item is there now"
+        } else {
+            "other items are there now"
+        };
+        format!("Left alone: {} ({there})", named(&tally.left_alone))
+    });
+    let stayed = (!tally.kept.is_empty()).then(|| {
+        let what = match (recycle, tally.recycled) {
+            (false, _) => "Not removed",
+            (true, 0) => "Not moved to the Recycle Bin",
+            (true, _) => "Not moved",
+        };
+        let reasons: Vec<String> = tally
+            .kept
+            .iter()
+            .map(|(name, why)| format!("{name} ({why})"))
+            .collect();
+        format!("{what}: {}", named(&reasons))
+    });
+    done.into_iter()
+        .chain(left_alone)
+        .chain(stayed)
+        .collect::<Vec<_>>()
+        .join(". ")
+}
+
 /// A send from Explorer or a drop, announced with notifications.
 struct Batch {
     rows: Vec<u64>,
@@ -341,6 +563,10 @@ pub(crate) struct Book {
     owners: HashMap<(Direction, u64), Owner>,
     /// The key of each incoming file, from `FileSink::begin` until its `Incoming` event.
     incoming_keys: HashMap<u64, [u8; 16]>,
+    /// The keys of incoming rows a delete is working on: their offers are turned away meanwhile.
+    deleting: BTreeSet<[u8; 16]>,
+    /// What deletes left for later in save roots that could not be cleaned at once.
+    cleanups: Vec<Cleanup>,
     batches: Vec<Batch>,
     save_due: bool,
     last_save: Option<Instant>,
@@ -352,6 +578,8 @@ struct Stored {
     next_row: u64,
     #[serde(default)]
     rows: Vec<StoredRow>,
+    #[serde(default)]
+    cleanups: Vec<Cleanup>,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -361,6 +589,12 @@ struct StoredRow {
     source: Option<String>,
     #[serde(default)]
     sent: Vec<String>,
+    #[serde(default)]
+    identity: Option<Identity>,
+    #[serde(default)]
+    roots: Vec<String>,
+    #[serde(default)]
+    replaced: bool,
 }
 
 impl Book {
@@ -376,6 +610,7 @@ impl Book {
         };
         let mut book = Self {
             next_row: stored.next_row,
+            cleanups: stored.cleanups,
             ..Self::default()
         };
         for stored in stored.rows {
@@ -422,6 +657,9 @@ impl Book {
                 dirty: false,
                 shown_at: None,
                 scan: None,
+                identity: stored.identity,
+                roots: stored.roots.into_iter().map(PathBuf::from).collect(),
+                replaced: stored.replaced,
                 row,
             });
         }
@@ -440,6 +678,7 @@ impl Book {
     fn stored(&self) -> Stored {
         Stored {
             next_row: self.next_row,
+            cleanups: self.cleanups.clone(),
             rows: self
                 .entries
                 .iter()
@@ -452,6 +691,13 @@ impl Book {
                     key: hex(&e.key),
                     source: e.source.as_ref().map(|p| p.to_string_lossy().into_owned()),
                     sent: e.sent.iter().cloned().collect(),
+                    identity: e.identity.clone(),
+                    roots: e
+                        .roots
+                        .iter()
+                        .map(|p| p.to_string_lossy().into_owned())
+                        .collect(),
+                    replaced: e.replaced,
                 })
                 .collect(),
         }
@@ -459,6 +705,60 @@ impl Book {
 
     fn entry(&mut self, num: u64) -> Option<&mut Entry> {
         self.entries.iter_mut().find(|e| e.num == num)
+    }
+
+    /// Whether an incoming row newer than `e` saved at `path`.
+    fn claimed(&self, e: &Entry, path: &str) -> bool {
+        self.entries.iter().any(|newer| {
+            newer.num > e.num
+                && newer.source.is_none()
+                && newer
+                    .row
+                    .path
+                    .as_deref()
+                    .is_some_and(|p| same_path(p, path))
+        })
+    }
+
+    /// What deleting `e` does with it.
+    fn fate(&self, e: &Entry, recycle: bool) -> Fate {
+        let row = &e.row;
+        if !row.state.is_final() {
+            return Fate::Keep(STILL_RUNNING);
+        }
+        let saves = row.direction == Direction::In && (row.state == RowState::Done || e.folder());
+        if !(recycle && saves) {
+            return Fate::Unlist;
+        }
+        let Some(path) = row.path.as_deref() else {
+            return Fate::Keep("its location is unknown");
+        };
+        if e.replaced || self.claimed(e, path) {
+            return Fate::Replaced(PathBuf::from(path));
+        }
+        Fate::Recycle(
+            PathBuf::from(path),
+            Saved {
+                identity: e.identity.clone(),
+                size: (!e.folder()).then_some(row.total_bytes),
+                started_at: row.started_at,
+                finished_at: row.finished_at,
+            },
+        )
+    }
+
+    /// Row `num` saved at `path`: whatever an older incoming row saved there is gone, and what is
+    /// there now is not that row's, whether or not row `num` stays in the list.
+    fn claim_path(&mut self, num: u64, path: &str) {
+        for e in &mut self.entries {
+            if e.num != num
+                && e.source.is_none()
+                && e.row.path.as_deref().is_some_and(|p| same_path(p, path))
+            {
+                e.replaced = true;
+                self.save_due = true;
+            }
+        }
     }
 
     fn add(&mut self, entry: Entry) {
@@ -699,6 +999,9 @@ impl DaemonState {
                     shown_at: Some(Instant::now()),
                     // Used by an attempt that starts now; a later one looks again.
                     scan: session.is_some().then_some(found),
+                    identity: None,
+                    roots: Vec::new(),
+                    replaced: false,
                 });
                 nums.push(num);
             }
@@ -1059,19 +1362,37 @@ impl DaemonState {
                 .map(|g| g.key)
                 .or(file_key)
                 .unwrap_or_else(random_bytes);
+            if book.deleting.contains(&key) {
+                // It got past the offer check just as a delete took its row: it stops here.
+                fx.stops.push((
+                    Direction::In,
+                    generation,
+                    StopTarget::One(*transfer_id),
+                    false,
+                ));
+                drop(book);
+                self.apply(fx);
+                return;
+            }
             let existing = book
                 .entries
                 .iter()
                 .find(|e| e.source.is_none() && e.key == key)
                 .map(|e| e.num);
+            // A member's folder is `Folders\<name>\...`; the folder's own directory item is
+            // `Folders\<name>` itself. A folder row follows the root of its latest attempt.
+            let root = current_root(&self.save_root);
+            let folder = group
+                .as_ref()
+                .map(|_| placement.dirs.get(1).unwrap_or(&placement.name));
+            let folder_path = folder.map(|f| {
+                root.join(synk_core::transfer::FOLDERS_DIR)
+                    .join(f)
+                    .to_string_lossy()
+                    .into_owned()
+            });
             let num = existing.unwrap_or_else(|| {
                 let num = book.next_num();
-                // A member's folder is `Folders\<name>\...`; the folder's own directory item is
-                // `Folders\<name>` itself.
-                let folder = group
-                    .as_ref()
-                    .map(|_| placement.dirs.get(1).unwrap_or(&placement.name));
-                let root = current_root(&self.save_root);
                 let row = TransferRow {
                     id: format!("t-{num}"),
                     direction: Direction::In,
@@ -1084,12 +1405,7 @@ impl DaemonState {
                     eta_secs: None,
                     state: RowState::Queued,
                     reason: None,
-                    path: folder.map(|f| {
-                        root.join(synk_core::transfer::FOLDERS_DIR)
-                            .join(f)
-                            .to_string_lossy()
-                            .into_owned()
-                    }),
+                    path: folder_path.clone(),
                     peer: peer.to_owned(),
                     started_at: now_secs(),
                     finished_at: None,
@@ -1114,6 +1430,9 @@ impl DaemonState {
                     dirty: false,
                     shown_at: None,
                     scan: None,
+                    identity: None,
+                    roots: Vec::new(),
+                    replaced: false,
                 });
                 num
             });
@@ -1134,11 +1453,25 @@ impl DaemonState {
                 e.user_stop = None;
                 peer.clone_into(&mut e.row.peer);
                 // Directories that come after a folder's files, and a file this PC already has
-                // (offered again after its verdict was lost), do not reopen a finished row.
+                // (offered again after its verdict was lost), do not reopen a finished row, nor
+                // move it or change what it is known to have saved.
                 let nothing_to_receive = *kind == TransferKind::Directory
                     || (*kind == TransferKind::File && *resumable_bytes == *size);
                 if !(e.row.state == RowState::Done && nothing_to_receive) {
+                    if !e.roots.contains(&root) {
+                        e.roots.push(root);
+                    }
+                    // What it saves now is recorded again when it ends.
+                    e.identity = None;
+                    if folder_path.is_some() {
+                        // It saves into this folder now, whatever an older mark said.
+                        e.row.path.clone_from(&folder_path);
+                        e.replaced = false;
+                    }
                     e.set_state(RowState::Active, None, &mut fx);
+                    if let Some(path) = &folder_path {
+                        book.claim_path(num, path);
+                    }
                 }
             }
         }
@@ -1218,10 +1551,15 @@ impl DaemonState {
         let Some(owner) = book.owners.get(&(Direction::In, transfer_id)).cloned() else {
             return;
         };
-        if let Some(e) = book.entry(owner.row) {
-            if !e.folder() {
-                e.row.path = Some(path.to_string_lossy().into_owned());
-            }
+        let path = path.to_string_lossy().into_owned();
+        let Some(e) = book.entry(owner.row) else {
+            return;
+        };
+        if !e.folder() {
+            // Its own save: what is at its path now is its own, whatever an older mark said.
+            e.row.path = Some(path.clone());
+            e.replaced = false;
+            book.claim_path(owner.row, &path);
         }
     }
 
@@ -1273,6 +1611,7 @@ impl DaemonState {
         let waiting_for = self.waiting_for();
         let mut fx = Effects::default();
         let mut open = None;
+        let mut leftover = None;
         {
             let mut guard = lock(&self.transfers);
             let book = &mut *guard;
@@ -1292,8 +1631,13 @@ impl DaemonState {
                     if live_session {
                         fx.asks.push((e.key, e.folder(), AskAction::Cancel));
                     } else {
-                        let root = current_root(&self.save_root);
-                        discard_partials(&root, &e.key, e.folder());
+                        leftover = Some(Leftover {
+                            roots: e.roots_or(current_root(&self.save_root)),
+                            key: e.key,
+                            folder: e.folder(),
+                            members: Vec::new(),
+                            only_unlisted: false,
+                        });
                     }
                     e.set_state(RowState::Cancelled, None, &mut fx);
                 }
@@ -1377,11 +1721,265 @@ impl DaemonState {
             drop(guard);
         }
         self.apply(fx);
+        if let Some(leftover) = leftover {
+            self.clean_up(vec![leftover]);
+        }
         if let Some((reveal, path)) = open {
             let path = path.ok_or("The file's location is unknown")?;
             crate::commands::open_path(&path, reveal).map_err(|err| err.to_string())?;
         }
         Ok(())
+    }
+
+    /// Take the finished rows `ids` off the list. With `recycle`, what a received row saved goes to
+    /// the Recycle Bin first (a folder as one item, a failed or cancelled folder with the files it
+    /// already has), and a failed or cancelled received row drops what it kept for a resume in
+    /// every save root it used, since nothing will resume it now; a sent row only leaves the list,
+    /// so a send never touches the original. An item is taken only when it is the one the row
+    /// saved: one that is gone just leaves the list, and one that another item took the place of
+    /// (a newer save, the user's own) is left alone and named. One that cannot be recycled, or
+    /// whose drive cannot be reached, keeps its row and is named in the notice, as is a row that
+    /// is not finished or starts again meanwhile. While it runs the phone cannot send these rows
+    /// again. One delete at a time. Blocking: the Recycle Bin is used outside the list's lock.
+    pub(crate) fn delete_transfers(
+        &self,
+        ids: &[String],
+        recycle: bool,
+        bin: &dyn RecycleBin,
+    ) -> Deleted {
+        let _one_at_a_time = lock(&self.deleting);
+        let mut marked = Marked {
+            transfers: &self.transfers,
+            keys: Vec::new(),
+        };
+        let plan: Vec<(String, String, Fate)> = {
+            let mut guard = lock(&self.transfers);
+            let book = &mut *guard;
+            let rows: Vec<&Entry> = ids
+                .iter()
+                .filter_map(|id| book.entries.iter().find(|e| e.row.id == *id))
+                .collect();
+            let plan = rows
+                .iter()
+                .map(|e| (e.row.id.clone(), e.row.name.clone(), book.fate(e, recycle)))
+                .collect();
+            if recycle {
+                marked.keys = rows
+                    .iter()
+                    .filter(|e| e.source.is_none() && e.row.state.is_final())
+                    .map(|e| e.key)
+                    .collect();
+            }
+            book.deleting.extend(marked.keys.iter().copied());
+            drop(guard);
+            plan
+        };
+        let ended: Vec<(String, String, Ended)> = plan
+            .into_iter()
+            .map(|(id, name, fate)| {
+                let end = match fate {
+                    Fate::Unlist => Ended::Unlisted,
+                    Fate::Keep(why) => Ended::Kept(why.to_owned()),
+                    Fate::Replaced(path) => {
+                        if fs::symlink_metadata(&path).is_ok() {
+                            Ended::LeftAlone
+                        } else {
+                            Ended::Unlisted
+                        }
+                    }
+                    Fate::Recycle(path, saved) => self.recycle_row(&id, &path, &saved, bin),
+                };
+                (id, name, end)
+            })
+            .collect();
+        let mut tally = Tally::default();
+        let mut kept = Vec::new();
+        let (removed, leftovers): (Vec<String>, Vec<Leftover>) = {
+            let mut guard = lock(&self.transfers);
+            let book = &mut *guard;
+            let current = current_root(&self.save_root);
+            let mut removed = Vec::new();
+            let mut leftovers = Vec::new();
+            for (id, name, end) in ended {
+                let entry = book.entries.iter().find(|e| e.row.id == id);
+                let why = match (&end, entry) {
+                    (Ended::Kept(why), _) => Some(why.clone()),
+                    (_, Some(e)) if !e.row.state.is_final() => Some(STARTED_AGAIN.to_owned()),
+                    _ => None,
+                };
+                if let Some(why) = why {
+                    tally.kept.push((name, why));
+                    kept.push(id);
+                    continue;
+                }
+                if let Some(e) = entry.filter(|e| {
+                    recycle && e.row.direction == Direction::In && e.row.state != RowState::Done
+                }) {
+                    leftovers.push(Leftover {
+                        roots: e.roots_or(current.clone()),
+                        key: e.key,
+                        folder: e.folder(),
+                        members: if e.folder() {
+                            e.sent.iter().cloned().collect()
+                        } else {
+                            Vec::new()
+                        },
+                        only_unlisted: matches!(end, Ended::Unlisted),
+                    });
+                }
+                match end {
+                    Ended::Moved => tally.recycled += 1,
+                    Ended::LeftAlone => tally.left_alone.push(name),
+                    // (A kept row went on above.)
+                    Ended::Unlisted | Ended::Kept(_) => tally.unlisted += 1,
+                }
+                removed.push(id);
+            }
+            let gone: Vec<u64> = book
+                .entries
+                .iter()
+                .filter(|e| removed.contains(&e.row.id))
+                .map(|e| e.num)
+                .collect();
+            book.entries.retain(|e| !gone.contains(&e.num));
+            book.owners.retain(|_, o| !gone.contains(&o.row));
+            book.save_due |= !gone.is_empty();
+            drop(guard);
+            (removed, leftovers)
+        };
+        // Their partials and names go, and their members are no longer "received", so a retry
+        // from the phone fills one new folder. Off the list's lock, while their keys are still
+        // marked, so no retry can start on them meanwhile.
+        let discarded = self.clean_up(leftovers);
+        tally.discarded += discarded;
+        tally.unlisted -= discarded;
+        {
+            let mut book = lock(&self.transfers);
+            for key in marked.keys.drain(..) {
+                book.deleting.remove(&key);
+            }
+        }
+        if !removed.is_empty() {
+            self.notify_ui();
+        }
+        Deleted {
+            notice: delete_notice(recycle, &tally),
+            removed,
+            kept,
+        }
+    }
+
+    /// Move what row `id` saved at `path` to the Recycle Bin, if it is still that item and the
+    /// row has not started again.
+    fn recycle_row(&self, id: &str, path: &Path, saved: &Saved, bin: &dyn RecycleBin) -> Ended {
+        match find(path, saved) {
+            Ok(Found::Gone) => Ended::Unlisted,
+            Ok(Found::Other) => Ended::LeftAlone,
+            Ok(Found::Unreachable) => Ended::Kept(NOT_AVAILABLE.to_owned()),
+            Ok(Found::Same) if self.running(id) => Ended::Kept(STARTED_AGAIN.to_owned()),
+            Ok(Found::Same) => match bin.recycle(path) {
+                Ok(()) => Ended::Moved,
+                Err(err) if err.kind() == io::ErrorKind::NotFound => Ended::Unlisted,
+                Err(err) => {
+                    debug!(path = %path.display(), error = %err, "not moved to the Recycle Bin");
+                    Ended::Kept(err.to_string())
+                }
+            },
+            Err(err) => Ended::Kept(err.to_string()),
+        }
+    }
+
+    /// Drop what `leftovers` kept for a resume: at once in save roots on a local drive that is
+    /// there, later (`retry_cleanups`) in the others, so a network share or a missing drive never
+    /// holds anything up. Without the list's lock. Returns how many rows that only left the list
+    /// had a partial download dropped now.
+    fn clean_up(&self, leftovers: Vec<Leftover>) -> usize {
+        let mut discarded = 0;
+        let mut later = Vec::new();
+        for leftover in leftovers {
+            let mut dropped = false;
+            for root in &leftover.roots {
+                if on_local_drive(root) {
+                    dropped |= discard_partials(root, &leftover.key, leftover.folder);
+                    forget_received(root, &leftover.members);
+                } else {
+                    later.push(Cleanup {
+                        root: root.clone(),
+                        key: hex(&leftover.key),
+                        folder: leftover.folder,
+                        members: leftover.members.clone(),
+                        since: now_secs(),
+                    });
+                }
+            }
+            if dropped && leftover.only_unlisted {
+                discarded += 1;
+            }
+        }
+        if !later.is_empty() {
+            let mut book = lock(&self.transfers);
+            book.cleanups.extend(later);
+            book.save_due = true;
+        }
+        discarded
+    }
+
+    /// Try again what deletes left for later, on the sweep's own thread (asking a network share
+    /// may wait for its timeout). An entry goes once its drive is there, when a row of its key is
+    /// back (the partials there are that row's now), or after 7 days.
+    pub(crate) fn retry_cleanups(&self) {
+        let due: Vec<(Cleanup, [u8; 16])> = {
+            let mut guard = lock(&self.transfers);
+            let book = &mut *guard;
+            let now = now_secs();
+            let mut due = Vec::new();
+            for cleanup in std::mem::take(&mut book.cleanups) {
+                let key = unhex(&cleanup.key);
+                let back = key.is_some_and(|key| {
+                    book.entries
+                        .iter()
+                        .any(|e| e.source.is_none() && e.key == key)
+                });
+                let stale = now.saturating_sub(cleanup.since) > PARTIAL_MAX_AGE.as_secs();
+                match key {
+                    Some(key) if !back && !stale => {
+                        book.deleting.insert(key);
+                        due.push((cleanup, key));
+                    }
+                    _ => book.save_due = true,
+                }
+            }
+            drop(guard);
+            due
+        };
+        let mut later = Vec::new();
+        for (cleanup, key) in &due {
+            if cleanup.root.ancestors().last().is_some_and(Path::is_dir) {
+                discard_partials(&cleanup.root, key, cleanup.folder);
+                forget_received(&cleanup.root, &cleanup.members);
+            } else {
+                later.push(cleanup.clone());
+            }
+        }
+        let mut book = lock(&self.transfers);
+        for (_, key) in &due {
+            book.deleting.remove(key);
+        }
+        book.save_due |= later.len() != due.len();
+        book.cleanups.extend(later);
+    }
+
+    /// Whether row `id` is listed and no longer finished, or has a transfer open.
+    fn running(&self, id: &str) -> bool {
+        lock(&self.transfers)
+            .entries
+            .iter()
+            .any(|e| e.row.id == id && (!e.row.state.is_final() || e.live > 0))
+    }
+
+    /// Whether a delete is working on the incoming row with `key`: its offers are turned away.
+    pub(crate) fn being_deleted(&self, key: &[u8; 16]) -> bool {
+        lock(&self.transfers).deleting.contains(key)
     }
 
     /// Remove every finished row (done, failed, cancelled).
@@ -1522,6 +2120,51 @@ impl DaemonState {
 pub(crate) const TRANSFERS_FILE: &str = "transfers.toml";
 
 impl DaemonState {
+    /// Mark row `id` replaced, as a newer save at its path does.
+    #[cfg(test)]
+    pub(crate) fn mark_replaced(&self, id: &str) {
+        let mut book = lock(&self.transfers);
+        if let Some(e) = book.entries.iter_mut().find(|e| e.row.id == id) {
+            e.replaced = true;
+        }
+        drop(book);
+    }
+
+    /// The save roots deletes left for later.
+    #[cfg(test)]
+    pub(crate) fn cleanups_left(&self) -> Vec<PathBuf> {
+        lock(&self.transfers)
+            .cleanups
+            .iter()
+            .map(|c| c.root.clone())
+            .collect()
+    }
+
+    /// Drop row `id`'s file ID, as a save on FAT or exFAT records none.
+    #[cfg(test)]
+    pub(crate) fn forget_file_id(&self, id: &str) {
+        let mut book = lock(&self.transfers);
+        let identity = book
+            .entries
+            .iter_mut()
+            .find(|e| e.row.id == id)
+            .and_then(|e| e.identity.as_mut());
+        if let Some(identity) = identity {
+            identity.id = None;
+        }
+        drop(book);
+    }
+
+    /// What row `id` recorded it saved.
+    #[cfg(test)]
+    pub(crate) fn identity_of(&self, id: &str) -> Option<Identity> {
+        lock(&self.transfers)
+            .entries
+            .iter()
+            .find(|e| e.row.id == id)
+            .and_then(|e| e.identity.clone())
+    }
+
     /// The file or folder key of row `id`.
     #[cfg(test)]
     pub(crate) fn row_key(&self, id: &str) -> [u8; 16] {
@@ -1530,5 +2173,317 @@ impl DaemonState {
             .iter()
             .find(|e| e.row.id == id)
             .map_or_else(Default::default, |e| e.key)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Mutex;
+
+    use super::*;
+    use crate::files::identity::missing_drive;
+
+    struct TempDir(PathBuf);
+
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn temp(tag: &str) -> TempDir {
+        let dir = std::env::temp_dir().join(format!("synk-hub-{tag}-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(dir.join("downloads").join("Documents")).unwrap();
+        TempDir(dir)
+    }
+
+    /// Moves what it is given into its own folder, and records it.
+    struct Bin(PathBuf, Mutex<Vec<PathBuf>>);
+
+    impl RecycleBin for Bin {
+        fn recycle(&self, path: &Path) -> io::Result<()> {
+            lock(&self.1).push(path.to_owned());
+            fs::create_dir_all(&self.0)?;
+            fs::rename(path, self.0.join(path.file_name().unwrap()))
+        }
+    }
+
+    /// A done received file as a list from before 0.4.0 keeps it: no identity, no root.
+    fn received(num: u64, path: &Path, size: u64) -> StoredRow {
+        let finished = now_secs() + 60;
+        StoredRow {
+            row: TransferRow {
+                id: format!("t-{num}"),
+                direction: Direction::In,
+                name: path.file_name().unwrap().to_string_lossy().into_owned(),
+                category: "documents".into(),
+                files: 1,
+                total_bytes: size,
+                done_bytes: size,
+                bytes_per_sec: 0,
+                eta_secs: None,
+                state: RowState::Done,
+                reason: None,
+                path: Some(path.to_string_lossy().into_owned()),
+                peer: "Test Phone".into(),
+                started_at: finished - 120,
+                finished_at: Some(finished),
+            },
+            key: hex(&[u8::try_from(num).unwrap(); 16]),
+            source: None,
+            sent: Vec::new(),
+            identity: None,
+            roots: Vec::new(),
+            replaced: false,
+        }
+    }
+
+    /// A daemon whose saved list holds `rows`, newest first.
+    fn daemon(dir: &Path, rows: Vec<StoredRow>) -> Arc<DaemonState> {
+        let data = dir.join("data");
+        fs::create_dir_all(&data).unwrap();
+        let stored = Stored {
+            next_row: 10,
+            rows,
+            cleanups: Vec::new(),
+        };
+        fs::write(data.join(TRANSFERS_FILE), toml::to_string(&stored).unwrap()).unwrap();
+        DaemonState::with_dirs(data, dir.join("downloads")).unwrap()
+    }
+
+    /// A row from before 0.4.0 has no identity to check, but a newer row saved to its path
+    /// means its own file is gone: the newer file stays, even when it looks like the old one.
+    #[test]
+    fn a_path_a_newer_row_saved_to_is_left_alone() {
+        let dir = temp("claim");
+        let path = dir.0.join("downloads").join("Documents").join("report.pdf");
+        fs::write(&path, b"NEW").unwrap();
+        let state = daemon(&dir.0, vec![received(2, &path, 3), received(1, &path, 3)]);
+        let bin = Bin(dir.0.join("bin"), Mutex::default());
+        let deleted = state.delete_transfers(&["t-1".into()], true, &bin);
+        assert_eq!(
+            deleted.notice,
+            "Removed 1 item from the list. Left alone: report.pdf (another item is there now)"
+        );
+        assert_eq!(*lock(&bin.1), Vec::<PathBuf>::new());
+        assert_eq!(fs::read(&path).unwrap(), b"NEW");
+        assert_eq!(state.transfer_rows().len(), 1);
+    }
+
+    /// A failed received file as the list keeps it, with the save roots its attempts used.
+    fn failed(num: u64, roots: &[&Path]) -> StoredRow {
+        let mut stored = received(num, Path::new("unused.mov"), 3);
+        stored.row.state = RowState::Failed;
+        stored.row.path = None;
+        stored.roots = roots
+            .iter()
+            .map(|root| root.to_string_lossy().into_owned())
+            .collect();
+        stored
+    }
+
+    /// A partial download of the file `num` in `root`.
+    fn partial(root: &Path, num: u64) -> PathBuf {
+        let area = root.join(crate::files::receiver::PARTIAL_DIR);
+        fs::create_dir_all(&area).unwrap();
+        let stem = area.join(hex(&[u8::try_from(num).unwrap(); 16]));
+        fs::write(stem.with_extension("part"), b"half").unwrap();
+        fs::write(stem.with_extension("rec"), b"record").unwrap();
+        stem.with_extension("part")
+    }
+
+    /// Partials in a save root on a drive that is not there are left for later and the delete
+    /// goes on: those in a root that is there go at once, the others are tried again later.
+    #[test]
+    fn a_cleanup_on_a_drive_that_is_not_there_waits_for_later() {
+        let dir = temp("later");
+        let here = dir.0.join("downloads");
+        let away = missing_drive().join("Synk");
+        let part = partial(&here, 1);
+        let state = daemon(&dir.0, vec![failed(1, &[&away, &here])]);
+        let bin = Bin(dir.0.join("bin"), Mutex::default());
+        let deleted = state.delete_transfers(&["t-1".into()], true, &bin);
+        assert_eq!(deleted.notice, "Discarded 1 partial download");
+        assert!(!part.exists());
+        assert_eq!(state.cleanups_left(), std::slice::from_ref(&away));
+        state.retry_cleanups();
+        assert_eq!(
+            state.cleanups_left(),
+            [away],
+            "its drive is still not there"
+        );
+    }
+
+    /// What was left for later goes once its drive is there; an entry whose key has a row again
+    /// (the partials are that row's now) or that waited 7 days is dropped without touching
+    /// anything.
+    #[test]
+    fn a_cleanup_left_for_later_runs_once_its_drive_is_there() {
+        let dir = temp("retry");
+        let (back, again) = (dir.0.join("back"), dir.0.join("again"));
+        let (done_part, kept_part) = (partial(&back, 1), partial(&again, 2));
+        let left = |root: &Path, num: u64, since: u64| Cleanup {
+            root: root.to_owned(),
+            key: hex(&[u8::try_from(num).unwrap(); 16]),
+            folder: false,
+            members: Vec::new(),
+            since,
+        };
+        let data = dir.0.join("data");
+        fs::create_dir_all(&data).unwrap();
+        let stored = Stored {
+            next_row: 10,
+            rows: vec![failed(2, &[&again])],
+            cleanups: vec![
+                left(&back, 1, now_secs()),
+                left(&again, 2, now_secs()),
+                left(&missing_drive().join("Synk"), 3, now_secs() - 8 * 24 * 3600),
+            ],
+        };
+        fs::write(data.join(TRANSFERS_FILE), toml::to_string(&stored).unwrap()).unwrap();
+        let state = DaemonState::with_dirs(data, dir.0.join("downloads")).unwrap();
+        state.retry_cleanups();
+        assert!(!done_part.exists(), "its drive is there");
+        assert!(kept_part.exists(), "a row of its key is back");
+        assert_eq!(state.cleanups_left(), Vec::<PathBuf>::new());
+    }
+
+    /// A row whose drive is not there now keeps its row: its file may well be on that drive.
+    #[test]
+    fn a_row_on_a_drive_that_is_not_there_stays() {
+        let dir = temp("away");
+        let away = missing_drive()
+            .join("Synk")
+            .join("Documents")
+            .join("away.pdf");
+        let state = daemon(&dir.0, vec![received(1, &away, 3)]);
+        let bin = Bin(dir.0.join("bin"), Mutex::default());
+        let deleted = state.delete_transfers(&["t-1".into()], true, &bin);
+        assert_eq!(
+            deleted.notice,
+            "Not moved to the Recycle Bin: away.pdf (its drive is not available)"
+        );
+        assert_eq!(deleted.kept, ["t-1"]);
+        assert_eq!(state.transfer_rows().len(), 1);
+        assert_eq!(*lock(&bin.1), Vec::<PathBuf>::new());
+    }
+
+    /// A row from before 0.4.0 takes its file when the file has the row's size and was there
+    /// when the row finished; another file in its place just ends the row.
+    #[test]
+    fn a_row_from_before_0_4_0_takes_its_file_only_when_it_matches() {
+        let dir = temp("old");
+        let docs = dir.0.join("downloads").join("Documents");
+        let (same, other) = (docs.join("same.pdf"), docs.join("other.pdf"));
+        fs::write(&same, b"abc").unwrap();
+        fs::write(&other, b"abc").unwrap();
+        let state = daemon(&dir.0, vec![received(2, &other, 99), received(1, &same, 3)]);
+        let bin = Bin(dir.0.join("bin"), Mutex::default());
+        let deleted = state.delete_transfers(&["t-1".into(), "t-2".into()], true, &bin);
+        assert_eq!(
+            deleted.notice,
+            "Moved 1 item to the Recycle Bin and removed 1 from the list. Left alone: other.pdf \
+             (another item is there now)"
+        );
+        assert_eq!(*lock(&bin.1), [same]);
+        assert_eq!(fs::read(&other).unwrap(), b"abc");
+    }
+
+    fn stayed(names: &[&str]) -> Vec<(String, String)> {
+        names
+            .iter()
+            .map(|name| ((*name).to_owned(), "why".to_owned()))
+            .collect()
+    }
+
+    /// The notice counts what went to the Recycle Bin, what partial downloads were discarded
+    /// and what only left the list, then names what was left alone and what stayed with its
+    /// reason, at most three by name.
+    #[test]
+    fn a_delete_notice_counts_what_moved_and_names_what_stayed() {
+        let names = |names: &[&str]| -> Vec<String> {
+            names.iter().map(|name| (*name).to_owned()).collect()
+        };
+        let tally =
+            |recycled, discarded, unlisted, left: &[&str], kept: Vec<(String, String)>| Tally {
+                recycled,
+                discarded,
+                unlisted,
+                left_alone: names(left),
+                kept,
+            };
+        let cases = [
+            (
+                true,
+                tally(1, 0, 0, &[], stayed(&[])),
+                "Moved 1 item to the Recycle Bin",
+            ),
+            (
+                true,
+                tally(3, 0, 0, &[], stayed(&[])),
+                "Moved 3 items to the Recycle Bin",
+            ),
+            (
+                true,
+                tally(3, 0, 2, &[], stayed(&[])),
+                "Moved 3 items to the Recycle Bin and removed 2 from the list",
+            ),
+            (
+                true,
+                tally(3, 1, 2, &[], stayed(&[])),
+                "Moved 3 items to the Recycle Bin, discarded 1 partial download and removed 2 \
+                 from the list",
+            ),
+            (
+                true,
+                tally(0, 2, 0, &[], stayed(&[])),
+                "Discarded 2 partial downloads",
+            ),
+            (
+                true,
+                tally(0, 0, 2, &[], stayed(&[])),
+                "Removed 2 items from the list",
+            ),
+            (
+                false,
+                tally(0, 0, 1, &[], stayed(&[])),
+                "Removed 1 item from the list",
+            ),
+            (
+                true,
+                tally(0, 0, 0, &["report.pdf"], stayed(&[])),
+                "Removed 1 item from the list. Left alone: report.pdf (another item is there now)",
+            ),
+            (
+                true,
+                tally(1, 0, 0, &["a", "b"], stayed(&[])),
+                "Moved 1 item to the Recycle Bin and removed 2 from the list. Left alone: a and b \
+                 (other items are there now)",
+            ),
+            (
+                true,
+                tally(0, 0, 0, &[], stayed(&["a.pdf"])),
+                "Not moved to the Recycle Bin: a.pdf (why)",
+            ),
+            (
+                true,
+                tally(0, 0, 1, &[], stayed(&["a", "b"])),
+                "Removed 1 item from the list. Not moved to the Recycle Bin: a (why) and b (why)",
+            ),
+            (
+                true,
+                tally(2, 0, 0, &[], stayed(&["a", "b", "c", "d", "e"])),
+                "Moved 2 items to the Recycle Bin. Not moved: a (why), b (why), c (why) and 2 more",
+            ),
+            (
+                false,
+                tally(0, 0, 1, &[], stayed(&["x"])),
+                "Removed 1 item from the list. Not removed: x (why)",
+            ),
+        ];
+        for (recycle, tally, want) in cases {
+            assert_eq!(delete_notice(recycle, &tally), want);
+        }
     }
 }

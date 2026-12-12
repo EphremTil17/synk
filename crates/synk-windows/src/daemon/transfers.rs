@@ -32,6 +32,9 @@ use crate::notify::Received;
 
 pub(super) const MB: u64 = 1024 * 1024;
 
+/// What the phone hears for a file or folder whose row is being deleted on the PC.
+pub(crate) const BEING_DELETED: &str = "It is being deleted on the PC";
+
 /// Clipboard jobs that may wait for the clipboard thread before a lane waits for it.
 const CLIPBOARD_QUEUE: usize = 4;
 
@@ -196,9 +199,13 @@ impl HostSink {
         lock(&self.kinds).remove(&partial.transfer_id());
     }
 
-    /// Note the file or folder member `offer` for its row, unless the list has no room for it.
+    /// Note the file or folder member `offer` for its row, unless the list has no room for it or
+    /// a delete is taking its row.
     fn note(&self, offer: &IncomingFile<'_>) -> SynkResult<()> {
         let key = offer.group.map_or(offer.file_key, |group| group.key);
+        if self.state.being_deleted(&key) {
+            return Err(SynkError::Refused(BEING_DELETED.into()));
+        }
         if !self.state.has_room_for(&key) {
             return Err(SynkError::Refused(format!(
                 "The PC already lists {MAX_ROWS} unfinished transfers"
@@ -290,7 +297,9 @@ impl FileSink for HostSink {
     }
 
     fn already_received(&mut self, file: &IncomingFile<'_>) -> bool {
-        let received = self.disk.already_received(file);
+        // A file of a row being deleted is not "received": its offer is turned away in `begin`.
+        let key = file.group.map_or(file.file_key, |group| group.key);
+        let received = !self.state.being_deleted(&key) && self.disk.already_received(file);
         if received {
             // Its row (the one whose verdict was lost) takes the answer.
             self.state.note_incoming(file.transfer_id, file.file_key);

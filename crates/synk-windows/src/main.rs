@@ -207,6 +207,7 @@ fn main() {
             commands::send_paths,
             commands::pick_and_send,
             commands::transfer_action,
+            commands::delete_transfers,
             commands::clear_transfers,
             commands::pick_save_dir,
             commands::reset_save_dir,
