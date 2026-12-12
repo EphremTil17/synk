@@ -1,5 +1,7 @@
 package aa.synk.clipboard
 
+import aa.synk.BuildConfig
+
 /**
  * Decides which URIs an exported entry point may read. Only `content://` URIs are accepted,
  * and never one served by our own FileProvider: that would let another app have Synk read
@@ -7,7 +9,7 @@ package aa.synk.clipboard
  */
 object UriPolicy {
 
-    const val OWN_AUTHORITY = "aa.synk.fileprovider"
+    const val OWN_AUTHORITY = BuildConfig.APPLICATION_ID + ".fileprovider"
 
     fun isAcceptable(scheme: String?, authority: String?): Boolean {
         if (!"content".equals(scheme, ignoreCase = true)) return false

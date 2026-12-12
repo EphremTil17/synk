@@ -52,7 +52,7 @@ object SynkRows {
     }
 
     /** A title and an optional subtitle, stacked; it takes the width the row's other views leave. */
-    fun textStack(ctx: Context, title: String, subtitle: String): LinearLayout {
+    fun textStack(ctx: Context, title: String, subtitle: CharSequence): LinearLayout {
         return LinearLayout(ctx).apply {
             orientation = LinearLayout.VERTICAL
             layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply {
@@ -70,7 +70,7 @@ object SynkRows {
     }
 
     /** An icon, a [textStack] and an optional [trailing] control, at least 56 dp tall (68 dp with a subtitle). */
-    fun row(ctx: Context, iconRes: Int, title: String, subtitle: String, trailing: View? = null): LinearLayout {
+    fun row(ctx: Context, iconRes: Int, title: String, subtitle: CharSequence, trailing: View? = null): LinearLayout {
         return LinearLayout(ctx).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL

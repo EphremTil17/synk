@@ -1,6 +1,7 @@
 //! Sending a stream of unknown size, such as a pipe from a content provider. The offer states the
-//! size up front, so the stream is first copied to a temp file under `<cacheDir>/outgoing/`, with the
-//! size limit enforced while copying, and that file is then sent like any regular one.
+//! size up front, so the stream is first copied to a temp file under `<cacheDir>/outgoing/`, with
+//! a clipboard image's size limit enforced while copying, and that file is then sent like any
+//! regular one.
 //!
 //! A pipe can stall or never end, so the copy gives up when the session ends (checked at least once
 //! a second, also while the source is silent) and when the source sends nothing for `IDLE_LIMIT`.
@@ -12,14 +13,13 @@ use std::time::{Duration, Instant};
 
 use synk_core::protocol::TransferKind;
 use synk_core::sanitize::MAX_CLIPBOARD_IMAGE_BYTES;
+use synk_core::transfer::TransferState;
 use tokio::sync::mpsc::OwnedPermit;
 use tracing::debug;
 
 use crate::engine::{Link, OutJob, OutMeta};
 use crate::events::EventQueue;
 
-/// The largest file the phone sends.
-const MAX_FILE_BYTES: u64 = 4 << 30;
 const COPY_BUFFER: usize = 64 * 1024;
 /// A source that delivers nothing for this long is given up on.
 const IDLE_LIMIT: Duration = Duration::from_secs(30);
@@ -86,9 +86,10 @@ pub(crate) fn spool_and_queue(
     meta: OutMeta,
     source: impl Read,
 ) {
-    let limit = match meta.kind {
-        TransferKind::ClipboardImage => MAX_CLIPBOARD_IMAGE_BYTES as u64,
-        TransferKind::File => MAX_FILE_BYTES,
+    let limit = if meta.kind == TransferKind::ClipboardImage {
+        MAX_CLIPBOARD_IMAGE_BYTES as u64
+    } else {
+        u64::MAX
     };
     // Teardown closes `pending` before it stops the runtime, so this also stops a copy that
     // the shutdown of the engine left behind; `closed` only turns true once the session tasks ran.
@@ -113,7 +114,12 @@ pub(crate) fn spool_and_queue(
             "could not read the file"
         }
     };
-    link.finish_transfer(events, meta.id, false, reason);
+    link.finish_transfer(
+        events,
+        meta.id,
+        &TransferState::Failed(reason.into()),
+        false,
+    );
 }
 
 /// Copy `source` into a fresh temp file in `dir` and return it, rewound, with its length. The file is
@@ -411,9 +417,12 @@ mod tests {
             fx.statuses(),
             [Event::TransferStatus {
                 transfer_id: 6,
+                incoming: false,
                 file_name: "a.bin".into(),
-                ok: false,
+                state: "failed",
                 reason: "size over limit".into(),
+                by_peer: false,
+                uri: String::new(),
             }]
         );
         assert_eq!(left_behind(&fx.dir), 0);
@@ -440,7 +449,7 @@ mod tests {
         fx.spool(7, TransferKind::File, Broken(3));
         let statuses = fx.statuses();
         assert!(
-            matches!(&statuses[..], [Event::TransferStatus { ok: false, reason, .. }] if reason == "could not read the file"),
+            matches!(&statuses[..], [Event::TransferStatus { state: "failed", reason, .. }] if reason == "could not read the file"),
             "{statuses:?}"
         );
         assert_eq!(left_behind(&fx.dir), 0);

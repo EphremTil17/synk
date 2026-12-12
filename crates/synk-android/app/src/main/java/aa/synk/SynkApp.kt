@@ -1,5 +1,9 @@
 package aa.synk
 
+import aa.synk.files.NoTransfers
+import aa.synk.files.SynkTransferHub
+import aa.synk.files.TransferHub
+import aa.synk.nativebridge.NativeFiles
 import aa.synk.nativebridge.SynkNative
 import aa.synk.service.NetLocks
 import aa.synk.service.Outbound
@@ -21,7 +25,7 @@ data class PairingInfo(val hostName: String, val sasCode: String, val fingerprin
 /**
  * Process-scoped state shared by the UI, the foreground service and the headless entry points:
  * the Rust engine (started lazily by [ensureEngine]), the in-memory unlock state, settings,
- * the current link state and the Wi-Fi locks.
+ * the current link state, the Wi-Fi locks and the transfer list.
  */
 class SynkApp : Application() {
 
@@ -60,10 +64,20 @@ class SynkApp : Application() {
     @Volatile
     var onUserConnect: (() -> Unit)? = null
 
-    /** Zero-tap channels (share, clipboard grab, "Send to PC") send through this. */
+    /** Text and clipboard images ("Send to PC", clipboard grab, shared text) go through this. */
     val outbound: Outbound by lazy { Outbound(this) }
 
+    /** Files and folders in both directions: the service feeds it, the share sheet sends through it. */
+    lateinit var hub: SynkTransferHub
+        private set
+
+    /** The Files tab and Settings reach the transfer engine through this; [hub] from start-up. */
+    var transfers: TransferHub = NoTransfers
+
     private var engineReady = false
+
+    /** Whether the engine is running now (it is not started by asking). */
+    val engineRunning: Boolean get() = engineReady
     private var nativeMissing = false
 
     private val keyguardReceiver = object : BroadcastReceiver() {
@@ -122,6 +136,8 @@ class SynkApp : Application() {
         super.onCreate()
         prefs = getSharedPreferences("synk_prefs", MODE_PRIVATE)
         netLocks = NetLocks(this)
+        hub = SynkTransferHub(this)
+        transfers = hub
         getSystemService(NotificationManager::class.java)?.deleteNotificationChannel("synk_tips")
         registerReceiver(
             keyguardReceiver,
@@ -149,6 +165,8 @@ class SynkApp : Application() {
             false
         }
         if (engineReady) {
+            SynkNative.setFileStore(NativeFiles(hub.store))
+            SynkNative.setFilesReceive(hub.receiveFiles)
             SynkNative.setClipboardReceive(receiveWinClipboardEnabled)
             if (debugLoggingEnabled) SynkNative.setDebugLogging(true)
         }

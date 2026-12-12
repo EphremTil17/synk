@@ -23,4 +23,17 @@ class NetLocksTest {
         assertFalse(NetLocks.lowLatencyWanted(trackpadVisible = true, connected = false))
         assertFalse(NetLocks.lowLatencyWanted(trackpadVisible = false, connected = true))
     }
+
+    @Test
+    fun theHighPerformanceWifiLockIsTakenOnlyWhereItStillWorks() {
+        assertTrue(NetLocks.highPerfWifiWorks(33))
+        assertFalse("Android 14 turns it into a foreground-only low-latency lock", NetLocks.highPerfWifiWorks(34))
+    }
+
+    @Test
+    fun transferLocksAreHeldOnlyWhileATransferRunsOverALiveLink() {
+        assertTrue(NetLocks.transferWanted(transfersActive = true, connected = true))
+        assertFalse(NetLocks.transferWanted(transfersActive = true, connected = false))
+        assertFalse(NetLocks.transferWanted(transfersActive = false, connected = true))
+    }
 }

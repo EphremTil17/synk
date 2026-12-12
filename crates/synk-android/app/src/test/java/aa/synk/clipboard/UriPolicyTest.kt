@@ -30,13 +30,13 @@ class UriPolicyTest {
 
     @Test
     fun ourOwnProviderIsRejected() {
-        assertFalse(ok("content", "aa.synk.fileprovider"))
-        assertFalse(ok("content", "AA.SYNK.FILEPROVIDER"))
+        assertFalse(ok("content", UriPolicy.OWN_AUTHORITY))
+        assertFalse(ok("content", UriPolicy.OWN_AUTHORITY.uppercase()))
     }
 
     @Test
     fun ourOwnProviderIsRejectedEvenWithAUserIdPrefix() {
-        assertFalse(ok("content", "10@aa.synk.fileprovider"))
+        assertFalse(ok("content", "10@${UriPolicy.OWN_AUTHORITY}"))
         assertTrue(ok("content", "10@media"))
     }
 

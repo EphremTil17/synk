@@ -1,6 +1,8 @@
 package aa.synk.ui.components
 
 import aa.synk.R
+import aa.synk.ui.Part
+import aa.synk.ui.Readout
 import android.annotation.SuppressLint
 import android.content.Context
 import android.graphics.Color
@@ -8,13 +10,17 @@ import android.graphics.Typeface
 import android.graphics.drawable.Drawable
 import android.graphics.drawable.GradientDrawable
 import android.graphics.drawable.InsetDrawable
+import android.text.SpannableStringBuilder
+import android.text.Spanned
+import android.text.style.ScaleXSpan
+import android.text.style.TypefaceSpan
 import android.util.TypedValue
 import android.view.MotionEvent
 import android.view.View
 import android.widget.TextView
 
 /**
- * Design tokens and bundled `Outfit` typography for Android.
+ * Design tokens and the bundled type: `Outfit` for words, `JetBrains Mono` for live and measured numbers.
  */
 object SynkTheme {
     val BG_CANVAS = Color.parseColor("#0A0A0A")
@@ -34,6 +40,12 @@ object SynkTheme {
     val STATUS_GREEN = Color.parseColor("#34D399")
     val STATUS_IDLE = Color.parseColor("#525252")
 
+    // 7.2:1 on the canvas: failure reasons.
+    val TEXT_DANGER = Color.parseColor("#F87171")
+
+    /** Gap between the screen's edges and its content, the same on the left and the right. */
+    const val SCREEN_PAD_DP = 20
+
     /** Corner radius of buttons, inputs, the glide pill and anything else that sits inside a container. */
     const val RADIUS_CONTROL_DP = 12
 
@@ -43,6 +55,7 @@ object SynkTheme {
     private var medium: Typeface? = null
     private var semiBold: Typeface? = null
     private var bold: Typeface? = null
+    private var mono: Typeface? = null
 
     fun fontMedium(ctx: Context): Typeface =
         medium ?: ctx.resources.getFont(R.font.outfit_medium)
@@ -56,6 +69,24 @@ object SynkTheme {
         bold ?: ctx.resources.getFont(R.font.outfit_bold)
             .also { bold = it }
 
+    fun fontMono(ctx: Context): Typeface =
+        mono ?: ctx.resources.getFont(R.font.jetbrains_mono_medium)
+            .also { mono = it }
+
+    /** [parts] as styled text: numbers in JetBrains Mono, words in the view's own Outfit, and wider spaces where they meet and around a separator. */
+    fun readout(ctx: Context, parts: List<Part>): CharSequence {
+        val out = SpannableStringBuilder()
+        for (part in parts) {
+            val start = out.length
+            out.append(part.text)
+            if (part.mono) out.setSpan(TypefaceSpan(fontMono(ctx)), start, out.length, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
+        }
+        for (i in Readout.widenedSpaces(parts)) {
+            out.setSpan(ScaleXSpan(Readout.NUMBER_SPACE_SCALE), i, i + 1, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
+        }
+        return out
+    }
+
     fun dp(ctx: Context, value: Int): Int =
         (value * ctx.resources.displayMetrics.density).toInt()
 
@@ -64,7 +95,7 @@ object SynkTheme {
         TypedValue.applyDimension(TypedValue.COMPLEX_UNIT_SP, value, ctx.resources.displayMetrics)
 
     /** A text view in one of the app's type styles; [lineRatio] is the line height over the font size. */
-    fun text(ctx: Context, text: String, sizeSp: Float, typeface: Typeface, color: Int, lineRatio: Float): TextView =
+    fun text(ctx: Context, text: CharSequence, sizeSp: Float, typeface: Typeface, color: Int, lineRatio: Float): TextView =
         TextView(ctx).apply {
             this.text = text
             textSize = sizeSp

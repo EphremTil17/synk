@@ -6,8 +6,8 @@ import org.junit.Test
 class TabTest {
 
     @Test
-    fun theNavigationOrderIsTrackpadDevicesSettings() {
-        assertEquals(listOf(Tab.TRACKPAD, Tab.DEVICES, Tab.SETTINGS), Tab.entries)
+    fun theNavigationOrderIsTrackpadFilesDevicesSettings() {
+        assertEquals(listOf(Tab.TRACKPAD, Tab.FILES, Tab.DEVICES, Tab.SETTINGS), Tab.entries)
     }
 
     @Test

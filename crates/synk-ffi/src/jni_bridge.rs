@@ -6,10 +6,14 @@
 
 use std::panic::{catch_unwind, AssertUnwindSafe};
 
-use jni::objects::{JClass, JString};
+use jni::objects::{JClass, JObject, JString};
 use jni::sys::{jboolean, jint, jlong, jshort, jstring, JNI_FALSE, JNI_TRUE};
 use jni::JNIEnv;
 use tracing::error;
+
+use crate::incoming::parse_hex as parse_key;
+use crate::jni_storage::{file_from_fd, JniStorage};
+use crate::outgoing::OutItem;
 
 /// Run `f`, returning `fallback` if it panics.
 fn guarded<R>(entry: &str, fallback: R, f: impl FnOnce() -> R) -> R {
@@ -43,6 +47,12 @@ fn new_jstring(env: &JNIEnv<'_>, text: &str) -> jstring {
         .map_or(std::ptr::null_mut(), JString::into_raw)
 }
 
+/// The engine's id for a transfer id Kotlin holds: the same 64 bits read as unsigned, as events
+/// carry them (`events::kotlin_long`), so the PC's ids above `Long.MAX_VALUE` come back intact.
+pub const fn id_from_kotlin(id: i64) -> u64 {
+    id.cast_unsigned()
+}
+
 /// Plain-Rust implementation of every JNI call, over the process-wide engine.
 pub mod calls {
     use std::fs::File;
@@ -53,6 +63,8 @@ pub mod calls {
     use tracing::{error, info};
 
     use crate::engine::Engine;
+    use crate::outgoing::OutItem;
+    use crate::storage::Storage;
     use crate::{read, write};
 
     static ENGINE: RwLock<Option<Arc<Engine>>> = RwLock::new(None);
@@ -221,8 +233,55 @@ pub mod calls {
         engine().is_some_and(|engine| engine.send_image(file, size_hint))
     }
 
-    pub fn send_file(name: &str, file: File, size_hint: i64) -> bool {
-        engine().is_some_and(|engine| engine.send_file(name, file, size_hint))
+    pub fn set_storage(storage: Arc<dyn Storage>) {
+        if let Some(engine) = engine() {
+            engine.set_storage(storage);
+        }
+    }
+
+    pub fn set_files_receive(enabled: bool) {
+        if let Some(engine) = engine() {
+            engine.set_files_receive(enabled);
+        }
+    }
+
+    pub fn send_item(item: OutItem) -> bool {
+        engine().is_some_and(|engine| engine.send_item(item))
+    }
+
+    pub fn stop_transfer(transfer_id: i64, incoming: bool, keep: bool) -> bool {
+        let id = super::id_from_kotlin(transfer_id);
+        engine().is_some_and(|engine| engine.stop_transfer(id, incoming, keep))
+    }
+
+    pub fn stop_group(group_key: [u8; 16], incoming: bool, keep: bool) -> bool {
+        engine().is_some_and(|engine| engine.stop_group(group_key, incoming, keep))
+    }
+
+    /// `action`: 1 resume, 2 retry, 3 cancel (the wire's `AskAction` numbers).
+    pub fn ask(key: [u8; 16], whole_group: bool, action: i32) -> bool {
+        let action = match action {
+            1 => synk_core::protocol::AskAction::Resume,
+            2 => synk_core::protocol::AskAction::Retry,
+            3 => synk_core::protocol::AskAction::Cancel,
+            _ => return false,
+        };
+        engine().is_some_and(|engine| engine.ask(key, whole_group, action))
+    }
+
+    pub fn finish_group(key: [u8; 16]) {
+        if let Some(engine) = engine() {
+            engine.finish_group(key);
+        }
+    }
+
+    pub fn unavailable(key: [u8; 16], whole_group: bool, reason: &str) -> bool {
+        engine().is_some_and(|engine| engine.unavailable(key, whole_group, reason))
+    }
+
+    /// The kept partials' locations, one per line; `None` while no engine runs.
+    pub fn kept_partials() -> Option<String> {
+        engine().map(|engine| engine.kept_partials().join("\n"))
     }
 
     #[cfg(target_os = "android")]
@@ -264,19 +323,6 @@ pub mod calls {
             Some(data_dir.join("logs").join("synk.log")),
         );
     }
-}
-
-/// Take ownership of a descriptor Kotlin detached from its `ParcelFileDescriptor`.
-#[cfg(unix)]
-fn file_from_fd(fd: jint) -> Option<std::fs::File> {
-    use std::os::fd::FromRawFd;
-    // SAFETY: Kotlin hands over a detached, open descriptor that nothing else will close.
-    (fd >= 0).then(|| unsafe { std::fs::File::from_raw_fd(fd) })
-}
-
-#[cfg(not(unix))]
-const fn file_from_fd(_fd: jint) -> Option<std::fs::File> {
-    None
 }
 
 #[no_mangle]
@@ -486,22 +532,181 @@ pub extern "system" fn Java_aa_synk_nativebridge_SynkNative_sendImageFd(
 }
 
 #[no_mangle]
-pub extern "system" fn Java_aa_synk_nativebridge_SynkNative_sendFileFd(
+pub extern "system" fn Java_aa_synk_nativebridge_SynkNative_setFileStore(
+    env: JNIEnv<'_>,
+    _class: JClass<'_>,
+    files: JObject<'_>,
+) {
+    guarded("setFileStore", (), || match JniStorage::new(&env, &files) {
+        Ok(storage) => calls::set_storage(std::sync::Arc::new(storage)),
+        Err(err) => error!(error = %err, "could not keep the file store"),
+    });
+}
+
+#[no_mangle]
+pub extern "system" fn Java_aa_synk_nativebridge_SynkNative_setFilesReceive(
+    _env: JNIEnv<'_>,
+    _class: JClass<'_>,
+    enabled: jboolean,
+) {
+    guarded("setFilesReceive", (), || {
+        calls::set_files_receive(enabled == JNI_TRUE);
+    });
+}
+
+#[no_mangle]
+pub extern "system" fn Java_aa_synk_nativebridge_SynkNative_sendItem(
     mut env: JNIEnv<'_>,
     _class: JClass<'_>,
-    file_name: JString<'_>,
-    fd: jint,
-    size_hint: jlong,
+    transfer_id: jlong,
+    directory: jboolean,
+    to_clipboard: jboolean,
+    file_key: JString<'_>,
+    name: JString<'_>,
+    uri: JString<'_>,
+    size: jlong,
+    mtime_ms: jlong,
+    group_key: JString<'_>,
+    group_folder: JString<'_>,
+    group_files: jlong,
+    group_bytes: jlong,
 ) -> jboolean {
-    let file = file_from_fd(fd);
-    guarded("sendFileFd", JNI_FALSE, || {
-        let Some(file) = file else {
+    guarded("sendItem", JNI_FALSE, || {
+        let texts = [&file_key, &name, &uri, &group_key, &group_folder]
+            .map(|text| read_string(&mut env, text));
+        let [Some(file_key), Some(name), Some(uri), Some(group_key), Some(group_folder)] = texts
+        else {
             return JNI_FALSE;
         };
-        jbool(
-            read_string(&mut env, &file_name)
-                .is_some_and(|name| calls::send_file(&name, file, size_hint)),
-        )
+        let (Ok(transfer_id), Ok(size), Some(file_key)) = (
+            u64::try_from(transfer_id),
+            u64::try_from(size),
+            parse_key(&file_key),
+        ) else {
+            return JNI_FALSE;
+        };
+        let group = if group_key.is_empty() {
+            None
+        } else {
+            let Some(key) = parse_key(&group_key) else {
+                return JNI_FALSE;
+            };
+            Some(synk_core::protocol::TransferGroup {
+                key,
+                folder: group_folder,
+                files: u64::try_from(group_files).unwrap_or(0),
+                bytes: u64::try_from(group_bytes).unwrap_or(0),
+            })
+        };
+        jbool(calls::send_item(OutItem {
+            transfer_id,
+            directory: directory == JNI_TRUE,
+            to_clipboard: to_clipboard == JNI_TRUE,
+            file_key,
+            name,
+            uri,
+            size,
+            mtime_ms: u64::try_from(mtime_ms).unwrap_or(0),
+            group,
+        }))
+    })
+}
+
+#[no_mangle]
+pub extern "system" fn Java_aa_synk_nativebridge_SynkNative_stopTransfer(
+    _env: JNIEnv<'_>,
+    _class: JClass<'_>,
+    transfer_id: jlong,
+    incoming: jboolean,
+    keep: jboolean,
+) -> jboolean {
+    guarded("stopTransfer", JNI_FALSE, || {
+        jbool(calls::stop_transfer(
+            transfer_id,
+            incoming == JNI_TRUE,
+            keep == JNI_TRUE,
+        ))
+    })
+}
+
+#[no_mangle]
+pub extern "system" fn Java_aa_synk_nativebridge_SynkNative_askTransfer(
+    mut env: JNIEnv<'_>,
+    _class: JClass<'_>,
+    key: JString<'_>,
+    whole_group: jboolean,
+    action: jint,
+) -> jboolean {
+    guarded("askTransfer", JNI_FALSE, || {
+        let key = read_string(&mut env, &key).and_then(|hex| parse_key(&hex));
+        jbool(key.is_some_and(|key| calls::ask(key, whole_group == JNI_TRUE, action)))
+    })
+}
+
+#[no_mangle]
+pub extern "system" fn Java_aa_synk_nativebridge_SynkNative_answerUnavailable(
+    mut env: JNIEnv<'_>,
+    _class: JClass<'_>,
+    key: JString<'_>,
+    whole_group: jboolean,
+    reason: JString<'_>,
+) -> jboolean {
+    guarded("answerUnavailable", JNI_FALSE, || {
+        let key = read_string(&mut env, &key).and_then(|hex| parse_key(&hex));
+        let reason = read_string(&mut env, &reason).unwrap_or_default();
+        jbool(key.is_some_and(|key| calls::unavailable(key, whole_group == JNI_TRUE, &reason)))
+    })
+}
+
+#[no_mangle]
+pub extern "system" fn Java_aa_synk_nativebridge_SynkNative_finishGroup(
+    mut env: JNIEnv<'_>,
+    _class: JClass<'_>,
+    key: JString<'_>,
+) {
+    guarded("finishGroup", (), || {
+        if let Some(key) = read_string(&mut env, &key).and_then(|hex| parse_key(&hex)) {
+            calls::finish_group(key);
+        }
+    });
+}
+
+#[no_mangle]
+pub extern "system" fn Java_aa_synk_nativebridge_SynkNative_keptPartials(
+    env: JNIEnv<'_>,
+    _class: JClass<'_>,
+) -> jstring {
+    match guarded("keptPartials", None, calls::kept_partials) {
+        Some(text) => new_jstring(&env, &text),
+        None => std::ptr::null_mut(),
+    }
+}
+
+#[no_mangle]
+pub extern "system" fn Java_aa_synk_nativebridge_SynkNative_categoryOf(
+    mut env: JNIEnv<'_>,
+    _class: JClass<'_>,
+    name: JString<'_>,
+) -> jstring {
+    let key = guarded("categoryOf", "other", || {
+        read_string(&mut env, &name).map_or("other", |name| {
+            synk_core::transfer::category_of(&name).key()
+        })
+    });
+    new_jstring(&env, key)
+}
+
+#[no_mangle]
+pub extern "system" fn Java_aa_synk_nativebridge_SynkNative_stopGroup(
+    mut env: JNIEnv<'_>,
+    _class: JClass<'_>,
+    group_key: JString<'_>,
+    incoming: jboolean,
+    keep: jboolean,
+) -> jboolean {
+    guarded("stopGroup", JNI_FALSE, || {
+        let key = read_string(&mut env, &group_key).and_then(|hex| parse_key(&hex));
+        jbool(key.is_some_and(|key| calls::stop_group(key, incoming == JNI_TRUE, keep == JNI_TRUE)))
     })
 }
 

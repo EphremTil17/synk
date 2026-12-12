@@ -17,30 +17,17 @@ object ShareSummary {
     }
 
     /**
-     * [outcomes] has one entry per item the share contained (an item that could not be opened
-     * counts as [Outbound.Outcome.REJECTED]); [name] and [isImage] describe the first item.
+     * The message for a share of [total] files of which [opened] could be read; [name] is the
+     * first one's. Files wait for the PC when it is not [connected], so that is not a failure.
      */
-    fun message(outcomes: List<Outbound.Outcome>, name: String, isImage: Boolean): String {
-        val total = outcomes.size
-        val sent = outcomes.count { it == Outbound.Outcome.SENT }
-        val waiting = outcomes.count { it == Outbound.Outcome.PENDING }
-        val tooLarge = outcomes.count { it == Outbound.Outcome.TOO_LARGE }
-        val failed = total - sent - waiting
-        if (total > 1 && outcomes.all { it == Outbound.Outcome.NO_PC }) return NOT_CONNECTED
-
-        if (total == 1) {
-            return when (outcomes[0]) {
-                Outbound.Outcome.SENT -> if (isImage) "Sending image to PC clipboard" else "Sending $name to PC"
-                Outbound.Outcome.PENDING -> "Connecting to the PC to send $name"
-                Outbound.Outcome.TOO_LARGE -> "$name is too large to send"
-                Outbound.Outcome.NO_PC -> NOT_CONNECTED
-                Outbound.Outcome.REJECTED -> "Couldn't send $name"
-            }
+    fun files(total: Int, opened: Int, name: String, connected: Boolean): String {
+        if (opened == 0) return if (total == 1) "Could not read the shared item" else "Could not read the shared items"
+        if (opened < total) return "Couldn't read ${total - opened} of $total files"
+        return when {
+            total == 1 && connected -> "Sending $name to PC"
+            total == 1 -> "$name will be sent when your PC connects"
+            connected -> "Sending $total files to PC"
+            else -> "$total files will be sent when your PC connects"
         }
-        if (failed == 0) {
-            return if (waiting == 0) "Sending $total files to PC" else "Connecting to the PC to send $total files"
-        }
-        val base = "Couldn't send $failed of $total files"
-        return if (tooLarge > 0) "$base ($tooLarge too large)" else base
     }
 }

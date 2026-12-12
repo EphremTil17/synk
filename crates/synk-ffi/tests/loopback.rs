@@ -6,6 +6,7 @@
     reason = "integration-test helpers: a failed unwrap is a failed test"
 )]
 
+#[expect(dead_code, reason = "these tests use only some of the shared helpers")]
 mod common;
 
 use std::io::Write;
@@ -14,12 +15,17 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use common::{Mode, TestHost, TestPhone, WAIT};
-use synk_core::crypto::{sha256, UdpOpener};
+use synk_core::crypto::{random_bytes as random_key, UdpOpener};
 use synk_core::protocol::{ControlFrame, InputState, TransferKind, INPUT_STATE_WIRE_LEN};
 use synk_core::sanitize::MAX_CLIPBOARD_IMAGE_BYTES;
-use synk_core::session::transfer::{send_transfer, Offer, TransferReceiver, TransferSink};
+use synk_core::transfer::{
+    for_receiver, for_sender, Commit, FileSink, Held, IncomingFile, Limits, OutgoingFile,
+    TransferReceiver, TransferSender,
+};
 use synk_core::SynkResult;
 use synk_ffi::events::Event;
+use synk_ffi::incoming::FILES_OFF;
+use synk_ffi::outgoing::OutItem;
 use synk_ffi::telemetry::monotonic_nanos;
 
 /// Collects a received transfer in memory.
@@ -28,35 +34,59 @@ pub struct MemSink {
     pub data: Arc<Mutex<Vec<u8>>>,
 }
 
-impl TransferSink for MemSink {
-    fn begin(&mut self, _: &Offer<'_>) -> SynkResult<()> {
+impl FileSink for MemSink {
+    type Partial = ();
+
+    fn begin(&mut self, _: &IncomingFile<'_>) -> SynkResult<((), Option<Held>)> {
         self.data.lock().unwrap().clear();
+        Ok(((), None))
+    }
+    fn make_dir(&mut self, _: &IncomingFile<'_>) -> SynkResult<()> {
         Ok(())
     }
-    fn write(&mut self, data: &[u8]) -> SynkResult<()> {
+    fn group_folder(&mut self, _: &[u8; 16], folder: &str) -> SynkResult<String> {
+        Ok(folder.to_owned())
+    }
+    fn truncate(&mut self, (): &mut (), _: u64) -> SynkResult<()> {
+        Ok(())
+    }
+    fn write_at(&mut self, (): &mut (), _: u64, data: &[u8]) -> SynkResult<()> {
         self.data.lock().unwrap().extend_from_slice(data);
         Ok(())
     }
-    fn finish(&mut self, ok: bool) -> SynkResult<()> {
-        if !ok {
-            self.data.lock().unwrap().clear();
-        }
-        Ok(())
+    fn commit(&mut self, (): (), _: u64, done: Commit) {
+        done.finish(Ok(()));
     }
+    fn abort(&mut self, (): (), _: bool) {
+        self.data.lock().unwrap().clear();
+    }
+    fn discard(&mut self, _: &[u8; 16], _: bool) {}
 }
 
 impl common::HostSession {
     /// Receive one transfer the way the Windows host does, and return the result it sent back.
     pub(crate) async fn receive_one_transfer(&mut self, sink: MemSink) -> ControlFrame {
-        let mut receiver = TransferReceiver::new(sink, u64::MAX, u64::MAX);
+        let (reply_tx, mut replies) = tokio::sync::mpsc::unbounded_channel();
+        let limits = Limits {
+            max_image_bytes: u64::MAX,
+        };
+        let on_reply = Arc::new(move |reply| {
+            let _ = reply_tx.send(reply);
+        });
+        let mut receiver = TransferReceiver::new(sink, limits, on_reply, Arc::new(|_| {}));
         loop {
+            while let Ok(reply) = replies.try_recv() {
+                self.hi.send(reply.clone()).await.unwrap();
+                if matches!(reply, ControlFrame::TransferResult { .. }) {
+                    return reply;
+                }
+            }
             let frame = tokio::time::timeout(WAIT, self.incoming.recv())
                 .await
                 .expect("host timed out waiting for transfer frames")
                 .expect("session ended");
-            if let Some(reply) = receiver.handle(&frame) {
-                self.hi.send(reply.clone()).await.unwrap();
-                return reply;
+            if for_receiver(&frame) {
+                receiver.handle(&frame);
             }
         }
     }
@@ -76,6 +106,22 @@ pub fn random_bytes(len: usize, seed: u64) -> Vec<u8> {
             (state >> 24) as u8
         })
         .collect()
+}
+
+/// The file at `path`, as the transfer list hands it to the engine.
+fn item(path: &std::path::Path, name: &str) -> OutItem {
+    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+    OutItem {
+        transfer_id: NEXT.fetch_add(1, Ordering::Relaxed),
+        directory: false,
+        to_clipboard: false,
+        file_key: random_key(),
+        name: name.to_owned(),
+        uri: path.to_string_lossy().into_owned(),
+        size: std::fs::metadata(path).unwrap().len(),
+        mtime_ms: 0,
+        group: None,
+    }
 }
 
 pub fn png_header(width: u32, height: u32) -> Vec<u8> {
@@ -209,10 +255,7 @@ fn pairs_moves_the_pointer_clicks_once_and_transfers_a_file() {
         .unwrap()
         .write_all(&original)
         .unwrap();
-    let file = std::fs::File::open(&path).unwrap();
-    assert!(phone
-        .engine
-        .send_file("big.bin", file, i64::try_from(original.len()).unwrap()));
+    assert!(phone.engine.send_item(item(&path, "big.bin")));
 
     let sink = MemSink::default();
     let result = host.rt.block_on(session.receive_one_transfer(sink.clone()));
@@ -220,15 +263,19 @@ fn pairs_moves_the_pointer_clicks_once_and_transfers_a_file() {
         matches!(result, ControlFrame::TransferResult { ok: true, .. }),
         "{result:?}"
     );
-    assert_eq!(sha256(&sink.data.lock().unwrap()), sha256(&original));
+    assert!(*sink.data.lock().unwrap() == original);
 
-    let status = phone.wait_for(|e| matches!(e, Event::TransferStatus { .. }));
-    let Event::TransferStatus { file_name, ok, .. } = status else {
+    let status =
+        phone.wait_for(|e| matches!(e, Event::TransferStatus { state, .. } if *state != "active"));
+    let Event::TransferStatus {
+        file_name, state, ..
+    } = status
+    else {
         unreachable!()
     };
-    assert_eq!((file_name.as_str(), ok), ("big.bin", true));
+    assert_eq!((file_name.as_str(), state), ("big.bin", "done"));
     assert!(
-        phone.seen.iter().any(|e| matches!(e, Event::TransferProgress { total_bytes, .. } if *total_bytes == original.len() as u64)),
+        phone.seen.iter().any(|e| matches!(e, Event::TransferProgress { total, .. } if *total == original.len() as u64)),
         "progress is reported while streaming"
     );
     let _ = std::fs::remove_file(path);
@@ -239,6 +286,49 @@ fn pairs_moves_the_pointer_clicks_once_and_transfers_a_file() {
     assert_eq!(snapshot.connected_ip.as_deref(), Some("127.0.0.1"));
     assert!(snapshot.telemetry.packets_sent >= 7);
     assert_eq!(snapshot.trusted_hosts.len(), 1);
+}
+
+/// A33 (Decision 24): a file the transfer list marks for the PC's clipboard (a single image
+/// shared to Synk) is offered with the mark; an unmarked one, the same picture picked with Send
+/// files, is not.
+#[test]
+fn only_a_marked_item_is_offered_for_the_clipboard() {
+    let host = TestHost::start("AC24", Mode::Normal);
+    let mut phone = TestPhone::start("ac24");
+    phone.pair_and_connect(&host);
+    let mut session = host.accept_session();
+    let path = std::env::temp_dir().join(format!("synk-ffi-it-ac24-{}.jpg", std::process::id()));
+    std::fs::write(&path, random_bytes(1000, 24)).unwrap();
+    let shared = OutItem {
+        to_clipboard: true,
+        ..item(&path, "shared.jpg")
+    };
+    assert!(phone.engine.send_item(shared));
+    assert!(phone.engine.send_item(item(&path, "picked.jpg")));
+    let marks = host.rt.block_on(async {
+        let mut marks = Vec::new();
+        while marks.len() < 2 {
+            let frame = tokio::time::timeout(WAIT, session.incoming.recv())
+                .await
+                .expect("no offer")
+                .expect("session ended");
+            if let ControlFrame::TransferOffer {
+                name, to_clipboard, ..
+            } = frame
+            {
+                marks.push((name, to_clipboard));
+            }
+        }
+        marks
+    });
+    assert_eq!(
+        marks,
+        [
+            ("shared.jpg".to_owned(), true),
+            ("picked.jpg".to_owned(), false)
+        ]
+    );
+    let _ = std::fs::remove_file(path);
 }
 
 #[test]
@@ -445,16 +535,23 @@ fn disconnect_cancels_an_in_flight_transfer_and_forget_ends_the_session() {
     // The host never drains `incoming`, so a large file stays in flight.
     let path = std::env::temp_dir().join(format!("synk-ffi-it-cancel-{}.bin", std::process::id()));
     std::fs::write(&path, random_bytes(64 * 1024 * 1024, 3)).unwrap();
-    assert!(phone
-        .engine
-        .send_file("huge.bin", std::fs::File::open(&path).unwrap(), -1));
+    assert!(phone.engine.send_item(item(&path, "huge.bin")));
     std::thread::sleep(Duration::from_millis(300));
     phone.engine.disconnect();
-    let status = phone.wait_for(|e| matches!(e, Event::TransferStatus { .. }));
+    let status =
+        phone.wait_for(|e| matches!(e, Event::TransferStatus { state, .. } if *state != "active"));
     assert!(
-        matches!(status, Event::TransferStatus { ok: false, ref reason, .. } if reason == "disconnected"),
+        matches!(status, Event::TransferStatus { state: "failed", ref reason, .. } if reason == "disconnected"),
         "{status:?}"
     );
+    let closed = Instant::now();
+    while phone.storage.reading.load(Ordering::SeqCst) > 0 {
+        assert!(
+            closed.elapsed() < WAIT,
+            "the file being sent was never closed"
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    }
     let _ = std::fs::remove_file(path);
 
     phone.engine.connect("127.0.0.1", host.control_port, false);
@@ -504,16 +601,21 @@ fn incoming_images_that_are_not_acceptable_are_refused_and_the_session_survives(
             .send(synk_core::session::BulkItem::Frame(ControlFrame::TransferOffer {
                 transfer_id: 4,
                 kind: TransferKind::ClipboardImage,
+                to_clipboard: false,
+                file_key: random_key(),
                 name: "huge".into(),
-                total_bytes: MAX_CLIPBOARD_IMAGE_BYTES as u64 + 1,
+                size: MAX_CLIPBOARD_IMAGE_BYTES as u64 + 1,
+                mtime_ms: 0,
+                group: None,
             }))
             .await
             .unwrap();
-        let refused = result_for(&mut session, 4).await;
+        let refused = result_for(&mut session, 4, None).await;
         assert!(matches!(refused, ControlFrame::TransferResult { ok: false, ref reason, .. } if reason == "size over limit"), "{refused:?}");
     });
 
-    // A file offer is not something the phone accepts.
+    // With receiving files switched off a file offer is refused, and says why.
+    phone.engine.set_files_receive(false);
     host.rt.block_on(async {
         session
             .bulk
@@ -521,18 +623,23 @@ fn incoming_images_that_are_not_acceptable_are_refused_and_the_session_survives(
                 ControlFrame::TransferOffer {
                     transfer_id: 5,
                     kind: TransferKind::File,
+                    to_clipboard: false,
+                    file_key: random_key(),
                     name: "a.txt".into(),
-                    total_bytes: 4,
+                    size: 4,
+                    mtime_ms: 0,
+                    group: None,
                 },
             ))
             .await
             .unwrap();
-        let refused = result_for(&mut session, 5).await;
+        let refused = result_for(&mut session, 5, None).await;
         assert!(
-            matches!(refused, ControlFrame::TransferResult { ok: false, .. }),
+            matches!(refused, ControlFrame::TransferResult { ok: false, ref reason, .. } if reason == FILES_OFF),
             "{refused:?}"
         );
     });
+    phone.engine.set_files_receive(true);
 
     // With receiving switched off even a valid PNG is refused.
     phone.engine.set_clipboard_receive(false);
@@ -609,6 +716,11 @@ fn incoming_images_that_are_not_acceptable_are_refused_and_the_session_survives(
         .seen
         .iter()
         .all(|e| !matches!(e, Event::Disconnected { .. })));
+    assert_eq!(
+        phone.storage.calls(),
+        [],
+        "clipboard images never touch the file storage"
+    );
 }
 
 /// Send `bytes` as an image offer from the host and return the phone's result for it.
@@ -619,23 +731,26 @@ fn offer_image(
     bytes: &[u8],
 ) -> ControlFrame {
     host.rt.block_on(async {
-        send_transfer(
-            &session.bulk,
+        let sender = TransferSender::start(session.bulk.clone(), Arc::new(|_| {}));
+        let image = OutgoingFile::file(
             id,
             TransferKind::ClipboardImage,
+            random_key(),
             "img",
-            bytes,
-            bytes.len() as u64,
-            |_| {},
-        )
-        .await
-        .unwrap();
-        result_for(session, id).await
+            Arc::new(bytes.to_vec()),
+        );
+        assert!(sender.send(image));
+        result_for(session, id, Some(&sender)).await
     })
 }
 
-/// The first `TransferResult` for `id` the phone has sent to the host.
-async fn result_for(session: &mut common::HostSession, id: u64) -> ControlFrame {
+/// The first `TransferResult` for `id` the phone has sent to the host. Other answers go to
+/// `sender`, the host's sender, when there is one.
+async fn result_for(
+    session: &mut common::HostSession,
+    id: u64,
+    sender: Option<&TransferSender>,
+) -> ControlFrame {
     loop {
         let frame = tokio::time::timeout(WAIT, session.incoming.recv())
             .await
@@ -644,6 +759,9 @@ async fn result_for(session: &mut common::HostSession, id: u64) -> ControlFrame 
         if matches!(&frame, ControlFrame::TransferResult { transfer_id, .. } if *transfer_id == id)
         {
             return frame;
+        }
+        if let Some(sender) = sender.filter(|_| for_sender(&frame)) {
+            sender.handle(frame);
         }
     }
 }

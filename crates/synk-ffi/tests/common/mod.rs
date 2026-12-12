@@ -7,10 +7,12 @@
 )]
 
 use std::collections::HashSet;
+use std::fs::{File, OpenOptions};
 use std::future::Future;
-use std::path::PathBuf;
+use std::io;
+use std::path::{Path, PathBuf};
 use std::pin::Pin;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::mpsc as std_mpsc;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -23,6 +25,7 @@ use synk_core::session::{
 use synk_core::transport::{accept_mtls, UdpInputReceiver};
 use synk_ffi::engine::Engine;
 use synk_ffi::events::Event;
+use synk_ffi::storage::{ReadAt, Storage};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::tcp::{OwnedReadHalf, OwnedWriteHalf};
 use tokio::net::{TcpListener, TcpStream};
@@ -200,13 +203,197 @@ async fn relay(mut from: OwnedReadHalf, mut to: OwnedWriteHalf, frozen: Arc<Atom
     }
 }
 
+/// What the engine asked of a `DirStorage`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum Call {
+    Create(String),
+    Publish { rel_path: String, mtime_ms: u64 },
+    MakeDir { rel_path: String, mtime_ms: u64 },
+    Delete(String),
+}
+
+/// The phone's storage over a temp directory: partials under `.partials/`, published files at
+/// their relative path under `root` (`name (2).ext` when taken). It logs every call, can pretend
+/// to have little free space (a fixed amount, or a capacity that what it holds uses up), can fail
+/// every publish, and counts the files being read for sending.
+pub(crate) struct DirStorage {
+    pub root: PathBuf,
+    pub calls: Mutex<Vec<Call>>,
+    pub free: Mutex<Option<u64>>,
+    pub capacity: Mutex<Option<u64>>,
+    pub fail_publish: AtomicBool,
+    /// Each write to a partial takes 100 ms, like a disk that cannot keep up.
+    pub slow_writes: AtomicBool,
+    next: AtomicU64,
+    pub reading: Arc<AtomicUsize>,
+    pub most_reading: Arc<AtomicUsize>,
+}
+
+impl DirStorage {
+    pub(crate) fn new(root: PathBuf) -> Self {
+        Self {
+            root,
+            calls: Mutex::new(Vec::new()),
+            free: Mutex::new(None),
+            capacity: Mutex::new(None),
+            fail_publish: AtomicBool::new(false),
+            slow_writes: AtomicBool::new(false),
+            next: AtomicU64::new(0),
+            reading: Arc::default(),
+            most_reading: Arc::default(),
+        }
+    }
+
+    pub(crate) fn calls(&self) -> Vec<Call> {
+        self.calls.lock().unwrap().clone()
+    }
+
+    fn log(&self, call: Call) {
+        self.calls.lock().unwrap().push(call);
+    }
+
+    /// The partials directory, where every unpublished file lives.
+    pub(crate) fn partials(&self) -> PathBuf {
+        self.root.join(".partials")
+    }
+
+    fn at(&self, rel_path: &str) -> PathBuf {
+        rel_path
+            .split('/')
+            .fold(self.root.clone(), |path, part| path.join(part))
+    }
+}
+
+/// Bytes in the files under `dir`, asking each file (a directory listing lags behind an open file
+/// on Windows).
+fn used(dir: &Path) -> u64 {
+    std::fs::read_dir(dir).map_or(0, |entries| {
+        entries
+            .flatten()
+            .map(|entry| {
+                let path = entry.path();
+                if path.is_dir() {
+                    used(&path)
+                } else {
+                    std::fs::metadata(&path).map_or(0, |meta| meta.len())
+                }
+            })
+            .sum()
+    })
+}
+
+/// The first of `path`, `name (2).ext`, `name (3).ext`, ... that does not exist.
+fn free_path(path: &Path) -> PathBuf {
+    if !path.exists() {
+        return path.to_owned();
+    }
+    let stem = path.file_stem().unwrap().to_string_lossy().into_owned();
+    let ext = path
+        .extension()
+        .map_or_else(String::new, |e| format!(".{}", e.to_string_lossy()));
+    (2..10_000)
+        .map(|n| path.with_file_name(format!("{stem} ({n}){ext}")))
+        .find(|candidate| !candidate.exists())
+        .unwrap()
+}
+
+impl Storage for DirStorage {
+    fn free_bytes(&self) -> Option<u64> {
+        let capacity = *self.capacity.lock().unwrap();
+        self.free
+            .lock()
+            .unwrap()
+            .or_else(|| capacity.map(|capacity| capacity.saturating_sub(used(&self.root))))
+    }
+
+    fn create_partial(&self, rel_path: &str) -> io::Result<String> {
+        self.log(Call::Create(rel_path.to_owned()));
+        std::fs::create_dir_all(self.partials())?;
+        let n = self.next.fetch_add(1, Ordering::SeqCst);
+        let path = self.partials().join(format!("{n}.part"));
+        File::create(&path)?;
+        Ok(path.to_string_lossy().into_owned())
+    }
+
+    fn open_partial(&self, location: &str) -> io::Result<File> {
+        OpenOptions::new().read(true).write(true).open(location)
+    }
+
+    fn write_at(&self, file: &File, offset: u64, data: &[u8]) -> io::Result<()> {
+        if self.slow_writes.load(Ordering::SeqCst) {
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        synk_ffi::storage::write_all_at(file, offset, data)
+    }
+
+    fn delete_partial(&self, location: &str) {
+        self.log(Call::Delete(location.to_owned()));
+        let _ = std::fs::remove_file(location);
+    }
+
+    fn publish(&self, location: &str, rel_path: &str, mtime_ms: u64) -> io::Result<String> {
+        self.log(Call::Publish {
+            rel_path: rel_path.to_owned(),
+            mtime_ms,
+        });
+        if self.fail_publish.load(Ordering::SeqCst) {
+            return Err(io::Error::other("publish refused"));
+        }
+        let target = free_path(&self.at(rel_path));
+        std::fs::create_dir_all(target.parent().unwrap())?;
+        std::fs::rename(location, &target)?;
+        Ok(target.to_string_lossy().into_owned())
+    }
+
+    fn make_dir(&self, rel_path: &str, mtime_ms: u64) -> io::Result<()> {
+        self.log(Call::MakeDir {
+            rel_path: rel_path.to_owned(),
+            mtime_ms,
+        });
+        std::fs::create_dir_all(self.at(rel_path))
+    }
+
+    fn exists(&self, rel_path: &str) -> bool {
+        self.at(rel_path).exists()
+    }
+
+    fn open_read(&self, uri: &str) -> io::Result<Box<dyn ReadAt>> {
+        let file = File::open(uri)?;
+        let now = self.reading.fetch_add(1, Ordering::SeqCst) + 1;
+        self.most_reading.fetch_max(now, Ordering::SeqCst);
+        Ok(Box::new(Counted {
+            file,
+            reading: Arc::clone(&self.reading),
+        }))
+    }
+}
+
+/// A file being read for sending; it counts itself out when closed.
+struct Counted {
+    file: File,
+    reading: Arc<AtomicUsize>,
+}
+
+impl ReadAt for Counted {
+    fn read_at(&self, offset: u64, buf: &mut [u8]) -> io::Result<usize> {
+        self.file.read_at(offset, buf)
+    }
+}
+
+impl Drop for Counted {
+    fn drop(&mut self) {
+        self.reading.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
 /// A phone engine in a temp directory plus a pump thread that turns its blocking event wait into
-/// something a test can poll with a timeout.
+/// something a test can poll with a timeout. Files go to a `DirStorage` under `<root>/files`.
 pub(crate) struct TestPhone {
     pub engine: Arc<Engine>,
     pub cache_dir: PathBuf,
     pub data_dir: PathBuf,
-    root: PathBuf,
+    pub storage: Arc<DirStorage>,
+    pub root: PathBuf,
     events: std_mpsc::Receiver<Event>,
     pub seen: Vec<Event>,
 }
@@ -217,7 +404,27 @@ impl TestPhone {
         let _ = std::fs::remove_dir_all(&root);
         let cache_dir = root.join("cache");
         let data_dir = root.join("data");
-        let engine = Arc::new(Engine::start(&data_dir, &cache_dir, "Test phone").unwrap());
+        let storage = Arc::new(DirStorage::new(root.join("files")));
+        let (engine, events) = Self::boot(&data_dir, &cache_dir, &storage);
+        Self {
+            engine,
+            cache_dir,
+            data_dir,
+            storage,
+            root,
+            events,
+            seen: Vec::new(),
+        }
+    }
+
+    /// An engine over these directories and storage, with a thread pumping its events.
+    fn boot(
+        data_dir: &Path,
+        cache_dir: &Path,
+        storage: &Arc<DirStorage>,
+    ) -> (Arc<Engine>, std_mpsc::Receiver<Event>) {
+        let engine = Arc::new(Engine::start(data_dir, cache_dir, "Test phone").unwrap());
+        engine.set_storage(Arc::clone(storage) as Arc<dyn Storage>);
         let (tx, events) = std_mpsc::channel();
         let pump = Arc::clone(&engine);
         std::thread::spawn(move || {
@@ -227,14 +434,15 @@ impl TestPhone {
                 }
             }
         });
-        Self {
-            engine,
-            cache_dir,
-            data_dir,
-            root,
-            events,
-            seen: Vec::new(),
-        }
+        (engine, events)
+    }
+
+    /// Stop the engine and start a new one over the same data and files, as an app restart does.
+    pub(crate) fn restart(&mut self) {
+        self.engine.shutdown();
+        let (engine, events) = Self::boot(&self.data_dir, &self.cache_dir, &self.storage);
+        self.engine = engine;
+        self.events = events;
     }
 
     /// Wait up to `timeout` for the first event satisfying `pred`; earlier events are kept in `seen`.

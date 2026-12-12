@@ -23,7 +23,7 @@
         android:fullBackupContent="@xml/backup_rules"
         android:icon="@mipmap/ic_launcher"
         android:roundIcon="@mipmap/ic_launcher_round"
-        android:label="Synk"
+        android:label="${appLabel}"
         android:supportsRtl="true"
         android:theme="@style/Theme.Synk">
 
@@ -137,7 +137,7 @@
         <!-- FileProvider so incoming Windows PNG images can be inserted into Android's clipboard -->
         <provider
             android:name="androidx.core.content.FileProvider"
-            android:authorities="aa.synk.fileprovider"
+            android:authorities="${applicationId}.fileprovider"
             android:exported="false"
             android:grantUriPermissions="true">
             <meta-data

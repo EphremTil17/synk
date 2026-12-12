@@ -3,9 +3,11 @@ package aa.synk.ui.views
 import aa.synk.R
 import aa.synk.SynkApp
 import aa.synk.nativebridge.SynkNative
+import aa.synk.ui.SEP
 import aa.synk.ui.Toasts
 import aa.synk.ui.components.SynkRows
 import aa.synk.ui.components.SynkTheme
+import aa.synk.ui.word
 import android.content.Context
 import android.text.InputType
 import android.view.Gravity
@@ -79,7 +81,7 @@ object DevicesView {
                 ctx,
                 title = if (isConnected) connectedHost else "Ready on LAN",
                 subtitle = if (isConnected) {
-                    "Connected · $connectedIp · mTLS 1.3"
+                    SynkTheme.readout(ctx, listOf(word("Connected"), SEP, word(connectedIp), SEP, word("mTLS 1.3")))
                 } else {
                     "Listening for Windows Synk on local Wi-Fi"
                 },
@@ -142,7 +144,7 @@ object DevicesView {
                     ctx,
                     R.drawable.ic_monitor,
                     name,
-                    update ?: "$ip:$port · ${if (trusted) "Paired" else "New PC"}",
+                    update ?: SynkTheme.readout(ctx, listOf(word("$ip:$port"), SEP, word(if (trusted) "Paired" else "New PC"))),
                     action,
                 )
                 col.addView(row)
@@ -199,7 +201,7 @@ object DevicesView {
                     ctx,
                     R.drawable.ic_shield_check,
                     name,
-                    "Pinned · $fp",
+                    SynkTheme.readout(ctx, listOf(word("Pinned"), SEP, word(fp))),
                     SynkRows.secondaryButton(ctx, "Forget") {
                         if (h.optString("ip") == app.lastHostIp) app.forgetLastHost()
                         SynkNative.forgetHost(id)

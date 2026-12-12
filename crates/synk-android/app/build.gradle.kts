@@ -11,12 +11,17 @@ android {
         applicationId = "aa.synk"
         minSdk = 30
         targetSdk = 35
-        versionCode = 2
-        versionName = "0.2.0"
+        versionCode = 3
+        versionName = "0.3.0"
 
         ndk {
             abiFilters += listOf("arm64-v8a")
         }
+        manifestPlaceholders["appLabel"] = "Synk"
+    }
+
+    buildFeatures {
+        buildConfig = true
     }
 
     androidResources {
@@ -24,6 +29,11 @@ android {
     }
 
     buildTypes {
+        // Debug builds install beside the release app, so trying one never replaces the daily one.
+        debug {
+            applicationIdSuffix = ".debug"
+            manifestPlaceholders["appLabel"] = "Synk Debug"
+        }
         release {
             isMinifyEnabled = true
             isShrinkResources = true

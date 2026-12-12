@@ -1,21 +1,26 @@
 //! One connection attempt as a single task: connect, handshake, then run the session until it
-//! ends. Everything the attempt owns (pairing prompt, outbound transfer, receiver thread) is
+//! ends. Everything the attempt owns (pairing prompt, transfer sender, receiver thread) is
 //! dropped with the task, so aborting it from `Engine::connect`/`disconnect` cleans up by itself.
 
-use std::future::{pending, Future};
+use std::collections::HashSet;
+use std::future::Future;
 use std::net::{IpAddr, SocketAddr};
 use std::pin::Pin;
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
 use std::time::Duration;
 
+use synk_core::crypto::random_bytes;
 use synk_core::error::{SynkError, SynkResult};
-use synk_core::protocol::ControlFrame;
+use synk_core::protocol::{AskAction, ControlFrame};
 use synk_core::sanitize::sanitize_clipboard_text;
-use synk_core::session::transfer::send_transfer;
 use synk_core::session::{
-    handshake, BulkItem, HandshakeOutcome, LocalInfo, PairingPrompt, Role, Session, SessionClosed,
+    handshake, HandshakeOutcome, LocalInfo, PairingPrompt, Role, Session, SessionClosed,
     SessionEnd, SessionHandles,
+};
+use synk_core::transfer::{
+    for_receiver, for_sender, FileSource, OutgoingFile, TransferEvent, TransferSender,
+    TransferState, MAX_OFFERS_AHEAD,
 };
 use synk_core::transport::{connect_mtls, FrameReader, FrameWriter, UdpInputSender};
 use tokio::sync::{mpsc, oneshot};
@@ -24,16 +29,19 @@ use tracing::{debug, warn};
 
 use crate::engine::{Link, OutJob, Pending, PointerLink, Shared, JOB_QUEUE};
 use crate::events::Event;
-use crate::{incoming, lock};
+use crate::incoming::{self, ReceiverInputs};
+use crate::lock;
 
 /// How often the session's round-trip time is reported to the UI.
 const LATENCY_EVERY: Duration = Duration::from_secs(2);
 
-/// The outbound transfer being streamed: its id and the sending future.
-type Sending<'a> = (
-    u64,
-    Pin<Box<dyn Future<Output = SynkResult<()>> + Send + 'a>>,
-);
+/// Clipboard images handed to the sender and not finished yet. Jobs beyond this wait in the job
+/// queue (with their descriptors). The transfer list's files open theirs only while streaming and
+/// go to the sender directly.
+const IN_SENDER: usize = 2 * MAX_OFFERS_AHEAD;
+
+/// The jobs the pump handed to the sender and that have not finished.
+type Sent = HashSet<u64>;
 
 struct Established {
     outcome: HandshakeOutcome,
@@ -54,13 +62,7 @@ pub(crate) fn classify(err: &SynkError) -> (&'static str, String) {
             )
         }
         SynkError::PairingRejected | SynkError::PairingFailed(_) => "pairing_failed",
-        SynkError::ProtocolVersion(_) => {
-            return (
-                "protocol",
-                "the other device runs an incompatible Synk version".to_owned(),
-            )
-        }
-        SynkError::Protocol(_) => "protocol",
+        SynkError::ProtocolVersion(_) | SynkError::Protocol(_) => "protocol",
         SynkError::UntrustedPeer(_) => "pairing_required",
         SynkError::Timeout(_)
         | SynkError::PeerClosed
@@ -68,7 +70,8 @@ pub(crate) fn classify(err: &SynkError) -> (&'static str, String) {
         | SynkError::Io(_)
         | SynkError::Config(_)
         | SynkError::Crypto(_)
-        | SynkError::Sanitize(_) => "io",
+        | SynkError::Sanitize(_)
+        | SynkError::Refused(_) => "io",
     };
     (code, err.to_string())
 }
@@ -198,6 +201,13 @@ async fn drive(shared: &Arc<Shared>, generation: u64, established: Established) 
         }
     };
     let (jobs_tx, mut jobs) = mpsc::channel(JOB_QUEUE);
+    let (event_tx, mut sender_events) = mpsc::unbounded_channel();
+    let sender = TransferSender::start(
+        bulk,
+        Arc::new(move |event| {
+            let _ = event_tx.send(event);
+        }),
+    );
     let link = Arc::new(Link {
         peer_fp: outcome.peer_fp,
         host_name: outcome.peer_name,
@@ -205,6 +215,8 @@ async fn drive(shared: &Arc<Shared>, generation: u64, established: Established) 
         pointer: Arc::new(PointerLink::new(udp, Arc::clone(&shared.telemetry))),
         hi,
         jobs: jobs_tx,
+        sender,
+        receiver: receiver.clone(),
         closed: closed.clone(),
         rtt_us,
         pending: Pending::new(),
@@ -217,7 +229,7 @@ async fn drive(shared: &Arc<Shared>, generation: u64, established: Established) 
     let end = pump(
         shared,
         &link,
-        &bulk,
+        &mut sender_events,
         &mut incoming,
         &mut jobs,
         &receiver,
@@ -228,36 +240,30 @@ async fn drive(shared: &Arc<Shared>, generation: u64, established: Established) 
     shared.end_session(generation, code, &reason);
 }
 
-/// Serve the session until it ends: incoming frames, one outbound transfer at a time, and the
-/// periodic latency report.
+/// Serve the session until it ends: incoming frames, outbound jobs (handed to the sender while
+/// fewer than `IN_SENDER` are unfinished), the sender's reports, and the periodic latency report.
 async fn pump(
     shared: &Arc<Shared>,
     link: &Arc<Link>,
-    bulk: &mpsc::Sender<BulkItem>,
+    sender_events: &mut mpsc::UnboundedReceiver<TransferEvent>,
     incoming: &mut mpsc::Receiver<ControlFrame>,
     jobs: &mut mpsc::Receiver<OutJob>,
-    receiver: &mpsc::Sender<ControlFrame>,
+    receiver: &ReceiverInputs,
     closed: &mut SessionClosed,
 ) -> Arc<SessionEnd> {
+    let sender = &link.sender;
     let mut latency = interval_at(Instant::now() + LATENCY_EVERY, LATENCY_EVERY);
     latency.set_missed_tick_behavior(MissedTickBehavior::Delay);
-    let mut sending: Option<Sending<'_>> = None;
+    let mut sent = Sent::new();
     loop {
         tokio::select! {
             end = closed.wait() => return end,
             frame = incoming.recv() => match frame {
-                Some(frame) => on_frame(shared, link, receiver, &mut sending, frame).await,
+                Some(frame) => on_frame(shared, sender, receiver, frame).await,
                 None => return closed.wait().await,
             },
-            Some(job) = jobs.recv(), if sending.is_none() => {
-                sending = Some(start_job(shared, bulk, job));
-            }
-            (id, result) = stream_transfer(&mut sending), if sending.is_some() => {
-                sending = None;
-                if let Err(err) = result {
-                    link.finish_transfer(&shared.events, id, false, &failure_reason(&err));
-                }
-            }
+            Some(job) = jobs.recv(), if sent.len() < IN_SENDER => start_job(shared, link, sender, &mut sent, job),
+            Some(event) = sender_events.recv() => on_sender_event(shared, link, &mut sent, event),
             _ = latency.tick() => {
                 let rtt_us = link.rtt_us.load(Ordering::Relaxed);
                 if rtt_us != 0 {
@@ -270,9 +276,8 @@ async fn pump(
 
 async fn on_frame(
     shared: &Arc<Shared>,
-    link: &Link,
-    receiver: &mpsc::Sender<ControlFrame>,
-    sending: &mut Option<Sending<'_>>,
+    sender: &TransferSender,
+    receiver: &ReceiverInputs,
     frame: ControlFrame,
 ) {
     match frame {
@@ -287,42 +292,27 @@ async fn on_frame(
                 }
             }
         }
-        ControlFrame::TransferOffer { .. }
-        | ControlFrame::TransferChunk { .. }
-        | ControlFrame::TransferComplete { .. } => {
-            let _ = receiver.send(frame).await;
-        }
-        ControlFrame::TransferCancel { transfer_id } => {
-            if is_sending(sending.as_ref(), transfer_id) {
-                *sending = None;
+        // Answers to what the phone sends go to its sender, the PC's transfers to the receiver
+        // thread; a stop may be either. Both keep every frame, in the order it came; the PC keeps
+        // its file data within a credit window, so the receiver's queue has room for it.
+        frame if for_receiver(&frame) => {
+            if for_sender(&frame) {
+                sender.handle(frame.clone());
             }
-            link.finish_transfer(&shared.events, transfer_id, false, "cancelled by the PC");
-            let _ = receiver.send(frame).await;
+            let _ = receiver.frames.send(frame).await;
         }
-        ControlFrame::TransferResult {
-            transfer_id,
-            ok,
-            reason,
-        } => {
-            // A refusal can arrive while the file is still streaming: stop sending it.
-            if is_sending(sending.as_ref(), transfer_id) {
-                *sending = None;
-            }
-            link.finish_transfer(&shared.events, transfer_id, ok, &reason);
-        }
+        frame if for_sender(&frame) => sender.handle(frame),
         other => debug!(frame = other.kind_name(), "ignored an unexpected frame"),
     }
 }
 
-fn is_sending(sending: Option<&Sending<'_>>, transfer_id: u64) -> bool {
-    sending.is_some_and(|(id, _)| *id == transfer_id)
-}
-
-fn start_job<'a>(
+fn start_job(
     shared: &Arc<Shared>,
-    bulk: &'a mpsc::Sender<BulkItem>,
+    link: &Link,
+    sender: &TransferSender,
+    sent: &mut Sent,
     job: OutJob,
-) -> Sending<'a> {
+) {
     let OutJob {
         id,
         kind,
@@ -330,49 +320,72 @@ fn start_job<'a>(
         file,
         total,
     } = job;
-    let progress = progress_reporter(Arc::clone(shared), id, name.clone(), total);
-    let file = tokio::fs::File::from_std(file);
-    (
-        id,
-        Box::pin(async move { send_transfer(bulk, id, kind, &name, file, total, progress).await }),
-    )
+    let source = FileSource::with_size(file, total);
+    let item = OutgoingFile::file(id, kind, random_bytes(), name, Arc::new(source));
+    if sender.send(item) {
+        sent.insert(id);
+    } else {
+        let disconnected = TransferState::Failed("disconnected".into());
+        link.finish_transfer(&shared.events, id, &disconnected, false);
+    }
 }
 
-/// Reports sent bytes as `TransferProgress`, at most four times a second.
-fn progress_reporter(
-    shared: Arc<Shared>,
-    transfer_id: u64,
-    file_name: String,
-    total_bytes: u64,
-) -> impl FnMut(u64) {
-    const EVERY: Duration = Duration::from_millis(250);
-    let mut last: Option<Instant> = None;
-    move |sent_bytes| {
-        if last.is_none_or(|at| at.elapsed() >= EVERY) {
-            last = Some(Instant::now());
-            shared.events.push(Event::TransferProgress {
-                transfer_id,
-                file_name: file_name.clone(),
-                sent_bytes,
-                total_bytes,
-            });
+/// Turn the sender's reports into events for Kotlin: progress while a file streams, the moment it
+/// starts, and how it ended.
+fn on_sender_event(shared: &Arc<Shared>, link: &Link, sent: &mut Sent, event: TransferEvent) {
+    match event {
+        TransferEvent::Progress {
+            transfer_id,
+            done,
+            total,
+            bytes_per_sec,
+        } => {
+            if let Some(name) = link.pending.name(transfer_id) {
+                shared.events.push(Event::TransferProgress {
+                    transfer_id,
+                    incoming: false,
+                    file_name: name,
+                    done,
+                    total,
+                    bytes_per_sec,
+                });
+            }
         }
-    }
-}
-
-/// Drive the outbound transfer; never resolves when there is none.
-async fn stream_transfer(sending: &mut Option<Sending<'_>>) -> (u64, SynkResult<()>) {
-    match sending {
-        Some((id, transfer)) => (*id, transfer.as_mut().await),
-        None => pending().await,
-    }
-}
-
-fn failure_reason(err: &SynkError) -> String {
-    match err {
-        SynkError::Io(_) => "could not read the file".to_owned(),
-        SynkError::PeerClosed => "disconnected".to_owned(),
-        other => other.to_string(),
+        TransferEvent::State {
+            transfer_id,
+            state,
+            by_peer,
+        } => {
+            if state.is_final() {
+                sent.remove(&transfer_id);
+                link.finish_transfer(&shared.events, transfer_id, &state, by_peer);
+            } else if let Some(name) = link.pending.name(transfer_id) {
+                shared.events.push(Event::TransferStatus {
+                    transfer_id,
+                    incoming: false,
+                    file_name: name,
+                    state: "active",
+                    reason: String::new(),
+                    by_peer,
+                    uri: String::new(),
+                });
+            }
+        }
+        TransferEvent::Asked {
+            key,
+            whole_group,
+            action,
+        } => shared.events.push(Event::TransferAsked {
+            key: incoming::hex(&key),
+            whole_group,
+            action: match action {
+                AskAction::Resume => "resume",
+                AskAction::Retry => "retry",
+                AskAction::Cancel => "cancel",
+                AskAction::Unavailable => return,
+            },
+        }),
+        TransferEvent::Incoming { .. } | TransferEvent::Unavailable { .. } => {}
     }
 }
 

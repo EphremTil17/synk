@@ -7,8 +7,8 @@ import android.provider.OpenableColumns
 import android.webkit.MimeTypeMap
 
 /**
- * Opens content-provider streams as file descriptors for [aa.synk.service.Outbound], so nothing
- * is ever read into the Java heap. Every function blocks on provider I/O: call them off the
+ * Opens content-provider streams as file descriptors for the share sheet and the clipboard grab,
+ * so nothing is ever read into the Java heap. Every function blocks on provider I/O: call them off the
  * main thread.
  */
 object FdSender {

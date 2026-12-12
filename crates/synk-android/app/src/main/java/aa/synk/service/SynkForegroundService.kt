@@ -35,9 +35,10 @@ import org.json.JSONObject
  *   clipboard items itself and forwards everything else to the main thread;
  * - reconnecting to the last host after a timeout or error, with backoff, and immediately when
  *   Wi-Fi comes back;
- * - transfer notifications and error toasts.
+ * - feeding transfer events to the transfer list ([SynkApp.hub]), which posts their
+ *   notifications, and error toasts.
  *
- * The Wi-Fi locks are not held here: they follow the UI through [NetLocks].
+ * The Wi-Fi locks are not held here: they follow the UI and the transfers through [NetLocks].
  */
 class SynkForegroundService : Service() {
 
@@ -80,7 +81,6 @@ class SynkForegroundService : Service() {
     private val policy = ReconnectPolicy()
     private val hostsGate = RefreshGate(HOSTS_REFRESH_MS, SystemClock::elapsedRealtime)
     private lateinit var app: SynkApp
-    private lateinit var transfers: TransferNotifier
     private var engineUp = false
     private var reconnect: Runnable? = null
     private var attemptInFlight = false
@@ -111,7 +111,6 @@ class SynkForegroundService : Service() {
         engineUp = true
         app.serviceWanted = true
 
-        transfers = TransferNotifier(this)
         app.onUserConnect = ::onUserConnect
         registerNetworkCallback()
         Thread(::pumpEvents, "synk-events").apply {
@@ -149,6 +148,8 @@ class SynkForegroundService : Service() {
         }
         networkCallback = null
         app.netLocks.releaseAll()
+        // The engine's events for what was in flight die with it.
+        if (engineUp) app.hub.onEngineStopped()
         // Wakes the event thread, which then exits.
         app.shutdownEngine()
         super.onDestroy()
@@ -208,12 +209,13 @@ class SynkForegroundService : Service() {
                 cancelReconnect()
                 updateNotification("Connected to $host")
                 app.outbound.flush()
+                app.hub.onConnected(host)
             }
             "Disconnected" -> {
                 app.connectedHost = null
                 app.netLocks.setConnected(false)
                 attemptInFlight = false
-                transfers.cancelInProgress()
+                app.hub.onDisconnected()
                 updateNotification("Listening on LAN")
                 val code = event.optString("code")
                 if (code == "user") app.forgetLastHost()
@@ -226,18 +228,11 @@ class SynkForegroundService : Service() {
                 fingerprintShort = event.optString("fingerprint_short", ""),
             )
             "PairingResolved" -> app.pendingPairing = null
-            "TransferProgress" -> transfers.progress(
-                event.optLong("transfer_id"),
-                event.optString("file_name"),
-                event.optLong("sent_bytes"),
-                event.optLong("total_bytes"),
-            )
-            "TransferStatus" -> {
-                val ok = event.optBoolean("ok")
-                val name = event.optString("file_name")
+            "IncomingTransfer", "TransferProgress", "TransferAsked", "TransferUnavailable" -> app.hub.onEngineEvent(event)
+            "TransferStatus" -> if (!app.hub.onEngineEvent(event) && event.optString("state") == "failed") {
+                // A clipboard image: it has no row, so a failure is a toast.
                 val reason = event.optString("reason")
-                transfers.finished(event.optLong("transfer_id"), name, ok, reason)
-                if (!ok) showToast("Transfer failed: $name${if (reason.isBlank()) "" else " ($reason)"}")
+                showToast("Transfer failed: ${event.optString("file_name")}${if (reason.isBlank()) "" else " ($reason)"}")
             }
             "Error" -> {
                 val code = event.optString("code")

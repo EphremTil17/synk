@@ -31,7 +31,41 @@ object SynkNative {
     external fun sendVirtualKey(vk: Int, isDown: Boolean): Boolean
     external fun sendClipboardText(text: String, sensitive: Boolean): Boolean
     external fun sendImageFd(fd: Int, sizeHint: Long): Boolean
-    external fun sendFileFd(fileName: String, fd: Int, sizeHint: Long): Boolean
+
+    // Files and folders, both ways.
+    external fun setFileStore(files: NativeFiles)
+    external fun setFilesReceive(enabled: Boolean)
+    external fun sendItem(
+        transferId: Long,
+        directory: Boolean,
+        toClipboard: Boolean,
+        fileKey: String,
+        name: String,
+        uri: String,
+        size: Long,
+        mtimeMs: Long,
+        groupKey: String,
+        groupFolder: String,
+        groupFiles: Long,
+        groupBytes: Long,
+    ): Boolean
+    external fun stopTransfer(transferId: Long, incoming: Boolean, keep: Boolean): Boolean
+    external fun stopGroup(groupKey: String, incoming: Boolean, keep: Boolean): Boolean
+
+    /** Ask the PC to resume (1), retry (2) or cancel (3) the file or folder [key] it sends. */
+    external fun askTransfer(key: String, wholeGroup: Boolean, action: Int): Boolean
+
+    /** The incoming folder [groupKey] is done or cancelled: free its name, keep it for late directories. */
+    external fun finishGroup(groupKey: String)
+
+    /** Tell the PC this phone no longer has the file or folder [key] it asked about. */
+    external fun answerUnavailable(key: String, wholeGroup: Boolean, reason: String): Boolean
+
+    /** Where the partials kept for a resume are, one per line; null while the engine is not running. */
+    external fun keptPartials(): String?
+
+    /** The category key (`videos`, ..., `other`) of a file called [name], from synk-core's table. */
+    external fun categoryOf(name: String): String
 
     const val BUTTON_LEFT = 1
     const val BUTTON_RIGHT = 2

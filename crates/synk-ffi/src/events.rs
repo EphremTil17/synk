@@ -3,15 +3,15 @@
 use std::collections::VecDeque;
 use std::sync::{Condvar, Mutex, PoisonError};
 
-use serde::Serialize;
+use serde::{Serialize, Serializer};
+use synk_core::transfer::TransferState;
 
-use crate::engine::JOB_QUEUE;
 use crate::lock;
 
 /// Oldest events are dropped beyond this; the UI re-reads the snapshot on every wake-up anyway.
-/// Room for one `TransferStatus` per queued transfer, which a teardown pushes all at once, plus
-/// the other events around it.
-const CAPACITY: usize = JOB_QUEUE + 64;
+/// Room for the events of a folder of a thousand files arriving at once (an offer and a status
+/// per file), and for the `TransferStatus` of every transfer a teardown fails all at once.
+const CAPACITY: usize = 8192;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(tag = "type")]
@@ -39,16 +39,61 @@ pub enum Event {
     IncomingClipboardImage {
         path: String,
     },
-    TransferProgress {
+    /// The PC's file or directory offer was answered (accepted or refused; a refusal follows as
+    /// `TransferStatus`). `path` is where it goes relative to the save root, `/`-separated. The
+    /// group fields are empty or 0 for a single file.
+    IncomingTransfer {
+        #[serde(serialize_with = "kotlin_long")]
         transfer_id: u64,
+        file_key: String,
+        directory: bool,
+        name: String,
+        path: String,
+        category: &'static str,
+        size: u64,
+        resumable_bytes: u64,
+        group_key: String,
+        group_folder: String,
+        group_files: u64,
+        group_bytes: u64,
+    },
+    /// At most four a second per transfer; `done` counts from byte 0, including a resumed prefix.
+    TransferProgress {
+        #[serde(serialize_with = "kotlin_long")]
+        transfer_id: u64,
+        /// The PC sends it to the phone.
+        incoming: bool,
         file_name: String,
-        sent_bytes: u64,
-        total_bytes: u64,
+        done: u64,
+        total: u64,
+        bytes_per_sec: u64,
     },
     TransferStatus {
+        #[serde(serialize_with = "kotlin_long")]
         transfer_id: u64,
+        incoming: bool,
         file_name: String,
-        ok: bool,
+        /// `active`, `paused`, `done`, `failed` or `cancelled`.
+        state: &'static str,
+        /// Why it failed; empty otherwise.
+        reason: String,
+        /// The PC caused it (its stop, refusal or verdict).
+        by_peer: bool,
+        /// Where a received file was saved; empty otherwise.
+        uri: String,
+    },
+    /// The PC asks this phone, its sender, to `resume`, `retry` or `cancel` the file `key` (or the
+    /// folder `key` when `whole_group`). Answer by sending it again, ending the job, or
+    /// `unavailable`.
+    TransferAsked {
+        key: String,
+        whole_group: bool,
+        action: &'static str,
+    },
+    /// The PC could not do what this phone asked of it (`Engine::ask`), and says why.
+    TransferUnavailable {
+        key: String,
+        whole_group: bool,
         reason: String,
     },
     LatencySample {
@@ -60,6 +105,18 @@ pub enum Event {
         code: &'static str,
         message: String,
     },
+}
+
+/// A transfer id as Kotlin holds it: the same 64 bits in a `Long`, so every id round-trips through
+/// `optLong` and back through JNI (`jni_bridge::id_from_kotlin`). The PC picks ids anywhere in
+/// `u64`, and a JSON number above `Long.MAX_VALUE` would reach Kotlin as a `Double` that `optLong`
+/// turns into `Long.MAX_VALUE`, the same for every such transfer.
+#[expect(
+    clippy::trivially_copy_pass_by_ref,
+    reason = "serde's `serialize_with` passes the field by reference"
+)]
+fn kotlin_long<S: Serializer>(id: &u64, serializer: S) -> Result<S::Ok, S::Error> {
+    serializer.serialize_i64(id.cast_signed())
 }
 
 struct State {
@@ -96,9 +153,17 @@ impl EventQueue {
                 (Event::HostsChanged, Event::HostsChanged)
                 | (Event::LatencySample { .. }, Event::LatencySample { .. }) => true,
                 (
-                    Event::TransferProgress { transfer_id: a, .. },
-                    Event::TransferProgress { transfer_id: b, .. },
-                ) => a == b,
+                    Event::TransferProgress {
+                        transfer_id: a,
+                        incoming: x,
+                        ..
+                    },
+                    Event::TransferProgress {
+                        transfer_id: b,
+                        incoming: y,
+                        ..
+                    },
+                ) => a == b && x == y,
                 _ => false,
             };
             if superseded {
@@ -141,6 +206,17 @@ impl EventQueue {
     }
 }
 
+/// `state` as the word Kotlin reads, and the reason of a failure.
+pub(crate) fn status_of(state: &TransferState) -> (&'static str, String) {
+    match state {
+        TransferState::Active => ("active", String::new()),
+        TransferState::Paused => ("paused", String::new()),
+        TransferState::Done => ("done", String::new()),
+        TransferState::Failed(reason) => ("failed", reason.clone()),
+        TransferState::Cancelled => ("cancelled", String::new()),
+    }
+}
+
 impl Default for EventQueue {
     fn default() -> Self {
         Self::new()
@@ -154,12 +230,18 @@ mod tests {
 
     use super::*;
 
-    fn progress(id: u64, sent: u64) -> Event {
+    fn progress(id: u64, done: u64) -> Event {
+        progress_of(id, false, done)
+    }
+
+    fn progress_of(id: u64, incoming: bool, done: u64) -> Event {
         Event::TransferProgress {
             transfer_id: id,
+            incoming,
             file_name: "f".into(),
-            sent_bytes: sent,
-            total_bytes: 10,
+            done,
+            total: 10,
+            bytes_per_sec: 0,
         }
     }
 
@@ -180,6 +262,35 @@ mod tests {
         );
     }
 
+    /// Device test of `bdf2b9a`: the PC picks its first transfer id anywhere in `u64`. An id above
+    /// `Long.MAX_VALUE` reached Kotlin as a `Double`, which `optLong` turned into
+    /// `Long.MAX_VALUE` for every such transfer, so the members of a folder overwrote one another
+    /// in the transfer list and the folder never finished. Every id now reads as an exact,
+    /// distinct `Long` (`as_i64` fails where Kotlin would have rounded) and maps back to itself.
+    #[test]
+    fn every_transfer_id_reaches_kotlin_as_an_exact_long() {
+        let ids = [
+            1,
+            i64::MAX.cast_unsigned(),
+            1 << 63,
+            (1 << 63) + 1,
+            u64::MAX,
+        ];
+        let longs: Vec<i64> = ids
+            .iter()
+            .map(|&id| {
+                let json = serde_json::to_string(&progress_of(id, true, 1)).unwrap();
+                let value: serde_json::Value = serde_json::from_str(&json).unwrap();
+                value["transfer_id"].as_i64().expect("a Long")
+            })
+            .collect();
+        let back: Vec<u64> = longs
+            .iter()
+            .map(|&long| crate::jni_bridge::id_from_kotlin(long))
+            .collect();
+        assert_eq!(back, ids);
+    }
+
     #[test]
     fn repeats_are_coalesced_but_distinct_events_keep_their_order() {
         let q = EventQueue::new();
@@ -188,11 +299,17 @@ mod tests {
         q.push(progress(1, 1));
         q.push(progress(1, 2));
         q.push(progress(2, 1));
+        q.push(progress_of(2, true, 3));
         q.push(Event::LatencySample { rtt_us: 5 });
         q.push(Event::LatencySample { rtt_us: 6 });
         assert_eq!(q.wait(), Some(Event::HostsChanged));
         assert_eq!(q.wait(), Some(progress(1, 2)));
         assert_eq!(q.wait(), Some(progress(2, 1)));
+        assert_eq!(
+            q.wait(),
+            Some(progress_of(2, true, 3)),
+            "the same id in the other direction is another transfer"
+        );
         assert_eq!(q.wait(), Some(Event::LatencySample { rtt_us: 6 }));
     }
 
@@ -218,12 +335,15 @@ mod tests {
             message: "x".into(),
         };
         q.push(error.clone());
-        for id in 0..=JOB_QUEUE as u64 {
+        for id in 0..3000 {
             q.push(Event::TransferStatus {
                 transfer_id: id,
+                incoming: false,
                 file_name: "f".into(),
-                ok: false,
+                state: "failed",
                 reason: "disconnected".into(),
+                by_peer: false,
+                uri: String::new(),
             });
         }
         q.push(Event::Disconnected {

@@ -26,7 +26,7 @@ if ($LASTEXITCODE -ne 0) { Pop-Location; exit $LASTEXITCODE }
 
 Write-Host "[2/2] Assembling Android $variant APK..." -ForegroundColor Cyan
 Push-Location "crates\synk-android"
-& $gradleBin "assemble$($variant.Substring(0, 1).ToUpper() + $variant.Substring(1))" --no-daemon
+& $gradleBin "assemble$($variant.Substring(0, 1).ToUpper() + $variant.Substring(1))"
 $gradleExit = $LASTEXITCODE
 Pop-Location
 if ($gradleExit -ne 0) { Pop-Location; exit $gradleExit }

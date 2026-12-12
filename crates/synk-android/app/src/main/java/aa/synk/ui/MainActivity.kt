@@ -3,6 +3,7 @@ package aa.synk.ui
 import aa.synk.PairingInfo
 import aa.synk.R
 import aa.synk.SynkApp
+import aa.synk.files.TransferHub
 import aa.synk.nativebridge.SynkNative
 import aa.synk.security.BiometricGate
 import aa.synk.service.SynkForegroundService
@@ -11,12 +12,15 @@ import aa.synk.ui.components.GlideTabBar
 import aa.synk.ui.components.SynkRows
 import aa.synk.ui.components.SynkTheme
 import aa.synk.ui.views.DevicesView
+import aa.synk.ui.views.FilesView
 import aa.synk.ui.views.PairingSheet
 import aa.synk.ui.views.SettingsView
 import aa.synk.ui.views.TrackpadScreen
 import android.Manifest
 import android.app.Activity
 import android.app.Dialog
+import android.content.ActivityNotFoundException
+import android.content.Intent
 import android.content.pm.PackageManager
 import android.graphics.drawable.GradientDrawable
 import android.os.Build
@@ -24,6 +28,7 @@ import android.os.Bundle
 import android.os.CancellationSignal
 import android.os.Handler
 import android.os.Looper
+import android.provider.DocumentsContract
 import android.util.TypedValue
 import android.view.Choreographer
 import android.view.Gravity
@@ -37,14 +42,13 @@ import android.widget.ImageView
 import android.widget.LinearLayout
 import android.widget.TextView
 import org.json.JSONObject
-import java.util.Locale
 
 /**
- * Root activity: edge-to-edge shell, unlock gate, tab navigation between Trackpad, Devices and
- * Settings (opening on the trackpad once a PC is paired), and the pairing dialog. It is driven by
- * engine events (no polling except a once-per-second latency read while the trackpad is on
- * screen) and handles configuration changes itself, so rotation or a theme change keeps the
- * current tab and the pairing dialog.
+ * Root activity: edge-to-edge shell, unlock gate, tab navigation between Trackpad, Files, Devices
+ * and Settings (opening on the trackpad once a PC is paired), the system pickers the Files tab and
+ * Settings use, and the pairing dialog. It is driven by engine events (no polling except a
+ * once-per-second latency read while the trackpad is on screen) and handles configuration
+ * changes itself, so rotation or a theme change keeps the current tab and the pairing dialog.
  */
 class MainActivity : Activity() {
 
@@ -75,7 +79,12 @@ class MainActivity : Activity() {
     private var trackpad: TrackpadScreen.Built? = null
     private var tabBuilt = false
     private var latestRttUs = 0L
-    private var latencyText = LATENCY_PLACEHOLDER
+    private var latencyParts = Readout.latency(0L, 0L)
+    private var refreshSaveTo: (() -> Unit)? = null
+
+    // Debug builds can stand a demo hub in for the engine's (see Demo); release builds never do.
+    private var demoHub: TransferHub? = null
+    private val hub: TransferHub get() = demoHub ?: app.transfers
     private var pairingDialog: Dialog? = null
     private var shownPairing: PairingInfo? = null
     private var ipField: EditText? = null
@@ -93,7 +102,9 @@ class MainActivity : Activity() {
         private const val STATE_TAB = "tab"
         private const val BRAND_MARK_BOX_SP = 40
         private const val LATENCY_POLL_MS = 1000L
-        private const val LATENCY_PLACEHOLDER = "-- / -- ms"
+        private const val REQ_SEND_FILES = 1
+        private const val REQ_SEND_FOLDER = 2
+        private const val REQ_SAVE_TREE = 3
     }
 
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -106,15 +117,23 @@ class MainActivity : Activity() {
         window.setDecorFitsSystemWindows(false)
         requestRuntimePermissions()
 
+        demoHub = Demo.hub(intent)
         engineReady = app.ensureEngine()
         if (engineReady) {
             SynkForegroundService.start(this)
             val saved = savedInstanceState?.getString(STATE_TAB)?.let { name -> Tab.entries.firstOrNull { it.name == name } }
-            currentTab = Tab.start(app.connectedHost != null, pairedCount(), saved)
+            currentTab = Tab.start(app.connectedHost != null, pairedCount(), saved ?: Demo.tab(intent))
             setContentView(buildShellLayout())
         } else {
             setContentView(engineFailureView())
         }
+    }
+
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        val demo = Demo.hub(intent) ?: return
+        demoHub = demo
+        if (engineReady) showTab(Demo.tab(intent) ?: currentTab)
     }
 
     override fun onSaveInstanceState(outState: Bundle) {
@@ -183,7 +202,8 @@ class MainActivity : Activity() {
     private fun promptUnlock() {
         if (prompting) return
         prompting = true
-        promptSignal = BiometricGate.ensureUnlocked(
+        var signal: CancellationSignal? = null
+        signal = BiometricGate.ensureUnlocked(
             activity = this,
             onUnlocked = {
                 prompting = false
@@ -194,8 +214,15 @@ class MainActivity : Activity() {
                 prompting = false
                 finish()
             },
-            onInterrupted = { prompting = false },
+            onInterrupted = {
+                prompting = false
+                // A relaunch (launcher, notification) pauses the activity and cancels the prompt,
+                // but the cancel can report back only after the next onResume, which skipped
+                // prompting while this one was in flight: prompt again, or the content stays hidden.
+                if (resumed && signal?.isCanceled == true) promptUnlock()
+            },
         )
+        promptSignal = signal
     }
 
     private fun revealContent() {
@@ -215,7 +242,7 @@ class MainActivity : Activity() {
         val onTrackpad = visible && currentTab == Tab.TRACKPAD
         app.netLocks.setTrackpadVisible(onTrackpad)
         // The trackpad holds the multicast lock too, so the devices list is already filled when the user opens it.
-        app.netLocks.setDiscoveryWanted(visible && currentTab != Tab.SETTINGS)
+        app.netLocks.setDiscoveryWanted(visible && (currentTab == Tab.TRACKPAD || currentTab == Tab.DEVICES))
 
         main.removeCallbacks(latencyPoll)
         if (onTrackpad) {
@@ -234,12 +261,14 @@ class MainActivity : Activity() {
             )
         }
 
-        // Respect status bar, gesture nav, and the soft keyboard (IME) insets.
+        // Respect status bar, gesture nav, a side navigation bar or camera cutout in landscape, and
+        // the soft keyboard (IME) insets. A side inset is applied to both sides, so the screen's
+        // left and right gaps stay equal with the camera on one side.
         root.setOnApplyWindowInsetsListener { v, insets ->
-            val sysBars = insets.getInsets(WindowInsets.Type.systemBars())
+            val sysBars = insets.getInsets(WindowInsets.Type.systemBars() or WindowInsets.Type.displayCutout())
             val ime = insets.getInsets(WindowInsets.Type.ime())
             val imeVisible = insets.isVisible(WindowInsets.Type.ime())
-            val hPad = SynkTheme.dp(this, 20)
+            val hPad = SynkTheme.dp(this, SynkTheme.SCREEN_PAD_DP) + maxOf(sysBars.left, sysBars.right)
             val bottomInset = maxOf(sysBars.bottom, ime.bottom)
 
             v.setPadding(
@@ -318,14 +347,19 @@ class MainActivity : Activity() {
         }
         root.addView(pageTitle)
 
-        // Hidden until the unlock gate passes.
+        // Hidden until the unlock gate passes. It reaches into the screen padding on both sides so a
+        // screen whose rows are tappable edge to edge (Files) can be; every other screen is inset
+        // by the padding again (see showTab).
         contentContainer = FrameLayout(this).apply {
             visibility = View.INVISIBLE
             layoutParams = LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT,
                 0,
                 1f,
-            )
+            ).apply {
+                marginStart = -SynkTheme.dp(this@MainActivity, SynkTheme.SCREEN_PAD_DP)
+                marginEnd = -SynkTheme.dp(this@MainActivity, SynkTheme.SCREEN_PAD_DP)
+            }
         }
         root.addView(contentContainer)
 
@@ -358,6 +392,7 @@ class MainActivity : Activity() {
         pageTitle.text = tab.label
         navBar.moveTo(tab.ordinal)
         trackpad = null
+        refreshSaveTo = null
 
         // The address field outlives the screens: it is moved into each new Devices screen with its
         // text and cursor, and gets focus (and the keyboard) back if it had them.
@@ -380,14 +415,26 @@ class MainActivity : Activity() {
             ) { showTab(Tab.DEVICES) }
                 .also { trackpad = it }
                 .view
-            Tab.SETTINGS -> SettingsView.build(this, app) {
+            Tab.FILES -> FilesView(
+                this,
+                hub,
+                saveRootLabel = { SettingsView.saveToLabel(this, hub.saveTree) },
+                onSendFiles = { pick(REQ_SEND_FILES) },
+                onSendFolder = { pick(REQ_SEND_FOLDER) },
+            )
+            Tab.SETTINGS -> SettingsView.build(this, app, hub, onPickSaveTo = { pick(REQ_SAVE_TREE) }) {
                 app.lockSession()
                 contentContainer.visibility = View.INVISIBLE
                 syncVisibility()
                 promptUnlock()
-            }
+            }.also { refreshSaveTo = it.refreshSaveTo }.view
         }
 
+        val inset = if (tab == Tab.FILES) 0 else SynkTheme.dp(this, SynkTheme.SCREEN_PAD_DP)
+        view.layoutParams = FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT).apply {
+            marginStart = inset
+            marginEnd = inset
+        }
         contentContainer.removeAllViews()
         contentContainer.addView(view)
         if (refocus) {
@@ -396,6 +443,54 @@ class MainActivity : Activity() {
         }
         updateHeaderStatus()
         syncVisibility()
+    }
+
+    private fun pick(request: Int) {
+        val intent = when (request) {
+            REQ_SEND_FILES -> Intent(Intent.ACTION_OPEN_DOCUMENT).apply {
+                addCategory(Intent.CATEGORY_OPENABLE)
+                type = "*/*"
+                putExtra(Intent.EXTRA_ALLOW_MULTIPLE, true)
+            }
+            REQ_SAVE_TREE -> Intent(Intent.ACTION_OPEN_DOCUMENT_TREE).apply {
+                hub.saveTree?.let { putExtra(DocumentsContract.EXTRA_INITIAL_URI, it) }
+            }
+            else -> Intent(Intent.ACTION_OPEN_DOCUMENT_TREE)
+        }
+        try {
+            startActivityForResult(intent, request)
+        } catch (_: ActivityNotFoundException) {
+            Toasts.show(this, "This phone has no file picker")
+        }
+    }
+
+    // Sends work while disconnected: the hub queues them until the PC is back.
+    override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
+        super.onActivityResult(requestCode, resultCode, data)
+        if (resultCode != RESULT_OK || data == null) return
+        when (requestCode) {
+            REQ_SEND_FILES -> {
+                val clip = data.clipData
+                val uris = if (clip != null) List(clip.itemCount) { clip.getItemAt(it).uri } else listOfNotNull(data.data)
+                if (uris.isNotEmpty()) hub.sendDocuments(uris)
+            }
+            REQ_SEND_FOLDER -> data.data?.let { hub.sendFolder(it) }
+            REQ_SAVE_TREE -> data.data?.let { tree ->
+                // Received files keep landing there after a restart, so the access must outlive this run.
+                try {
+                    contentResolver.takePersistableUriPermission(
+                        tree,
+                        Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_GRANT_WRITE_URI_PERMISSION,
+                    )
+                } catch (_: SecurityException) {
+                    Toasts.show(this, "That folder cannot keep files from Synk; pick another")
+                    return
+                }
+                // The hub gives the old folder's access back once nothing waiting to resume is in it.
+                hub.saveTree = tree
+                refreshSaveTo?.invoke()
+            }
+        }
     }
 
     // Engine events arrive on the main thread; the service has already updated SynkApp's link state.
@@ -474,10 +569,10 @@ class MainActivity : Activity() {
         )
         setPill(
             when {
-                !connected -> "IDLE"
-                currentTab == Tab.TRACKPAD -> latencyText
-                latestRttUs > 0 -> String.format(Locale.US, "%.1f ms", latestRttUs / 1000.0)
-                else -> "LIVE"
+                !connected -> listOf(word("IDLE"))
+                currentTab == Tab.TRACKPAD -> latencyParts
+                latestRttUs > 0 -> Readout.rtt(latestRttUs)
+                else -> listOf(word("LIVE"))
             },
         )
     }
@@ -491,15 +586,11 @@ class MainActivity : Activity() {
         }
         val p50 = telemetry?.optLong("touch_to_wire_p50_us", 0L) ?: 0L
         val p99 = telemetry?.optLong("touch_to_wire_p99_us", 0L) ?: 0L
-        latencyText = if (p50 == 0L && p99 == 0L) {
-            LATENCY_PLACEHOLDER
-        } else {
-            String.format(Locale.US, "%.1f / %.1f ms", p50 / 1000.0, p99 / 1000.0)
-        }
+        latencyParts = Readout.latency(p50, p99)
         updateHeaderStatus()
     }
 
-    private fun setPill(text: String) {
-        if (telemetryPill.text.toString() != text) telemetryPill.text = text
+    private fun setPill(parts: List<Part>) {
+        if (telemetryPill.text.toString() != Readout.plain(parts)) telemetryPill.text = SynkTheme.readout(this, parts)
     }
 }

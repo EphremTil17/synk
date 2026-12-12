@@ -22,10 +22,11 @@ use synk_core::discovery::PeerAnnouncement;
 use synk_core::error::{SynkError, SynkResult};
 use synk_core::fsutil::write_atomic;
 use synk_core::protocol::{
-    ClipboardTextFrame, ControlFrame, InputState, KeyEventFrame, TransferKind,
+    AskAction, ClipboardTextFrame, ControlFrame, InputState, KeyEventFrame, TransferKind,
 };
-use synk_core::sanitize::{sanitize_clipboard_text, sanitize_filename, MAX_CLIPBOARD_IMAGE_BYTES};
+use synk_core::sanitize::{sanitize_clipboard_text, MAX_CLIPBOARD_IMAGE_BYTES};
 use synk_core::session::SessionClosed;
+use synk_core::transfer::{TransferSender, TransferState};
 use synk_core::transport::UdpInputSender;
 use tokio::runtime::{Builder, Handle, Runtime};
 use tokio::sync::mpsc::OwnedPermit;
@@ -33,9 +34,12 @@ use tokio::sync::{mpsc, oneshot, Semaphore};
 use tokio::task::AbortHandle;
 
 use crate::discovery::{self, Runner};
-use crate::events::{Event, EventQueue};
+use crate::events::{status_of, Event, EventQueue};
 use crate::hosts::HostList;
+use crate::incoming::{self, Groups, Input, Received, ReceiverInputs};
+use crate::outgoing::OutItem;
 use crate::spool;
+use crate::storage::Storage;
 use crate::telemetry::{monotonic_nanos, Telemetry, TelemetrySnapshot};
 use crate::trust::{HostTrustStore, TrustedHostView};
 use crate::{lock, read, session, write};
@@ -81,7 +85,7 @@ pub(crate) struct OutMeta {
     pub name: String,
 }
 
-/// A file or image queued for sending; the descriptor is already owned by `file`.
+/// A clipboard image queued for sending; the descriptor is already owned by `file`.
 pub(crate) struct OutJob {
     pub id: u64,
     pub kind: TransferKind,
@@ -183,6 +187,12 @@ impl Pending {
         }
     }
 
+    pub(crate) fn name(&self, id: u64) -> Option<String> {
+        lock(&self.0)
+            .as_ref()
+            .and_then(|pending| pending.get(&id).cloned())
+    }
+
     pub(crate) fn take(&self, id: u64) -> Option<String> {
         lock(&self.0)
             .as_mut()
@@ -212,20 +222,34 @@ pub(crate) struct Link {
     pub pointer: Arc<PointerLink>,
     pub hi: mpsc::Sender<ControlFrame>,
     pub jobs: mpsc::Sender<OutJob>,
+    /// What the phone sends: clipboard images from `jobs`, and the transfer list's files directly.
+    pub sender: TransferSender,
+    /// The receiver thread, for the user's stops of incoming transfers.
+    pub receiver: ReceiverInputs,
     pub closed: SessionClosed,
     pub rtt_us: Arc<AtomicU64>,
     pub pending: Pending,
 }
 
 impl Link {
-    /// Report the verdict for a transfer. Nothing happens for an id that is not pending.
-    pub(crate) fn finish_transfer(&self, events: &EventQueue, id: u64, ok: bool, reason: &str) {
+    /// Report how an outgoing transfer ended. Nothing happens for an id that is not pending.
+    pub(crate) fn finish_transfer(
+        &self,
+        events: &EventQueue,
+        id: u64,
+        state: &TransferState,
+        by_peer: bool,
+    ) {
         if let Some(file_name) = self.pending.take(id) {
+            let (state, reason) = status_of(state);
             events.push(Event::TransferStatus {
                 transfer_id: id,
+                incoming: false,
                 file_name,
-                ok,
-                reason: reason.to_owned(),
+                state,
+                reason,
+                by_peer,
+                uri: String::new(),
             });
         }
     }
@@ -234,9 +258,12 @@ impl Link {
         for (transfer_id, file_name) in self.pending.close() {
             events.push(Event::TransferStatus {
                 transfer_id,
+                incoming: false,
                 file_name,
-                ok: false,
+                state: "failed",
                 reason: "disconnected".to_owned(),
+                by_peer: false,
+                uri: String::new(),
             });
         }
     }
@@ -275,14 +302,24 @@ struct ClientConfigs {
 }
 
 pub(crate) struct Shared {
-    handle: Handle,
+    pub(crate) handle: Handle,
     pub device_id: String,
     pub device_name: String,
     pub identity: DeviceIdentity,
+    pub data_dir: PathBuf,
     pub cache_dir: PathBuf,
     pub events: EventQueue,
     pub trust: Mutex<HostTrustStore>,
+    /// Clipboard text and images from the PC.
     pub receive_enabled: AtomicBool,
+    /// Files and folders from the PC.
+    pub files_enabled: AtomicBool,
+    /// The folder each unfinished folder transfer from the PC landed in.
+    pub groups: Mutex<Groups>,
+    /// Files committed in the last 7 days, so one offered again is not saved twice.
+    pub received: Mutex<Received>,
+    /// Where received files go and sent files come from; set by Kotlin at start.
+    storage: RwLock<Option<Arc<dyn Storage>>>,
     pub telemetry: Arc<Telemetry>,
     /// Read by every hot call; written only when a session starts or ends.
     link: RwLock<Option<Arc<Link>>>,
@@ -301,6 +338,10 @@ pub(crate) struct Shared {
 impl Shared {
     pub(crate) fn current_link(&self) -> Option<Arc<Link>> {
         read(&self.link).clone()
+    }
+
+    pub(crate) fn storage(&self) -> Option<Arc<dyn Storage>> {
+        read(&self.storage).clone()
     }
 
     /// The TLS client config for a connect: one that accepts any host while pairing, else one
@@ -587,7 +628,8 @@ pub struct Engine {
 }
 
 impl Engine {
-    /// Start the engine inside the app's private `data_dir`; incoming images go under `cache_dir`.
+    /// Start the engine inside the app's private `data_dir`; incoming clipboard images go under
+    /// `cache_dir`, files through the `Storage` given to `set_storage`.
     pub fn start(data_dir: &Path, cache_dir: &Path, device_name: &str) -> SynkResult<Self> {
         // Discovery listens on 0.0.0.0:41720. Only the phone runs it: on a desktop test host that bind
         // raises a firewall prompt for every (hash-named) test binary.
@@ -628,10 +670,17 @@ impl Engine {
             device_id,
             device_name: device_name.to_owned(),
             identity,
+            data_dir: data_dir.to_owned(),
             cache_dir: cache_dir.to_owned(),
             events: EventQueue::new(),
             trust: Mutex::new(trust),
             receive_enabled: AtomicBool::new(true),
+            files_enabled: AtomicBool::new(true),
+            groups: Mutex::new(Groups::load(data_dir.join("transfers").join("groups.txt"))),
+            received: Mutex::new(Received::load(
+                data_dir.join("transfers").join("received.txt"),
+            )),
+            storage: RwLock::new(None),
             telemetry: Arc::new(Telemetry::new()),
             link: RwLock::new(None),
             state: Mutex::new(SessionState::default()),
@@ -736,6 +785,101 @@ impl Engine {
             .store(enabled, Ordering::Relaxed);
     }
 
+    /// Whether files and folders from the PC are accepted; when off they are refused with
+    /// `FILES_OFF`.
+    pub fn set_files_receive(&self, enabled: bool) {
+        self.shared.files_enabled.store(enabled, Ordering::Relaxed);
+    }
+
+    /// Where received files are saved and sent files are read from. Until it is set, files from
+    /// the PC are refused and none can be sent.
+    pub fn set_storage(&self, storage: Arc<dyn Storage>) {
+        *write(&self.shared.storage) = Some(storage);
+    }
+
+    /// Queue a file or directory of the transfer list behind everything queued before it. Its
+    /// progress and end arrive as `TransferProgress` and `TransferStatus`. False when not
+    /// connected, when no storage is set, or when the id is in use.
+    pub fn send_item(&self, item: OutItem) -> bool {
+        let (Some(link), Some(storage)) = (self.shared.current_link(), self.shared.storage())
+        else {
+            return false;
+        };
+        let id = item.transfer_id;
+        if link.pending.name(id).is_some() || !link.pending.register(id, item.name.clone()) {
+            return false;
+        }
+        if link.sender.send(item.into_outgoing(storage)) {
+            true
+        } else {
+            link.pending.take(id);
+            false
+        }
+    }
+
+    /// Pause (`keep`) or cancel one transfer in either direction. False when not connected.
+    pub fn stop_transfer(&self, transfer_id: u64, incoming: bool, keep: bool) -> bool {
+        let Some(link) = self.shared.current_link() else {
+            return false;
+        };
+        if incoming {
+            link.receiver.control(Input::Stop { transfer_id, keep });
+        } else {
+            drop(link.sender.stop(transfer_id, keep));
+        }
+        true
+    }
+
+    /// Pause (`keep`) or cancel every file of a folder transfer. False when not connected.
+    pub fn stop_group(&self, group_key: [u8; 16], incoming: bool, keep: bool) -> bool {
+        let Some(link) = self.shared.current_link() else {
+            return false;
+        };
+        if incoming {
+            link.receiver.control(Input::StopGroup { group_key, keep });
+        } else {
+            drop(link.sender.stop_group(group_key, keep));
+        }
+        true
+    }
+
+    /// Ask the PC about the file `key` it sends (or the folder `key` when `whole_group`): resume,
+    /// retry or cancel it. A cancel stops what is open of it and deletes what is kept at once.
+    /// False when not connected.
+    pub fn ask(&self, key: [u8; 16], whole_group: bool, action: AskAction) -> bool {
+        let Some(link) = self.shared.current_link() else {
+            return false;
+        };
+        link.receiver.control(Input::Ask {
+            key,
+            whole_group,
+            action,
+        });
+        true
+    }
+
+    /// The folder transfer `key` from the PC is done or cancelled: its directories arriving late
+    /// still land in its folder (for 7 days), and its name is free for a new folder.
+    pub fn finish_group(&self, key: [u8; 16]) {
+        lock(&self.shared.groups).finish(&key);
+    }
+
+    /// Where every partial kept for a resume is, so the platform keeps access to those places.
+    pub fn kept_partials(&self) -> Vec<String> {
+        incoming::stored(&incoming::records_dir(&self.shared.data_dir))
+            .into_iter()
+            .map(|(_, record)| record.partial)
+            .collect()
+    }
+
+    /// Tell the PC that this phone no longer has the file (or folder) `key` it asked about.
+    pub fn unavailable(&self, key: [u8; 16], whole_group: bool, reason: &str) -> bool {
+        self.shared.current_link().is_some_and(|link| {
+            link.sender.unavailable(key, whole_group, reason);
+            true
+        })
+    }
+
     /// Hot path, called from the touch thread: no allocation and no lock a slow path holds.
     /// `event_nanos` is the sample time on `CLOCK_MONOTONIC`.
     #[expect(
@@ -838,15 +982,6 @@ impl Engine {
         )
     }
 
-    /// Send `file` to the PC under `name`. Takes ownership of `file` whatever the outcome; the
-    /// result arrives as `TransferStatus`.
-    pub fn send_file(&self, name: &str, file: File, size_hint: i64) -> bool {
-        match sanitize_filename(name) {
-            Ok(name) => self.enqueue(TransferKind::File, name, file, size_hint),
-            Err(_) => false,
-        }
-    }
-
     /// End any session, wake every event waiter with `None`, and stop the runtime.
     pub fn shutdown(&self) {
         self.shared.disable_discovery();
@@ -865,15 +1000,16 @@ impl Engine {
     }
 
     /// Queue a transfer in one of the `JOB_QUEUE` slots; false when none is free or the session ended.
-    /// A source of unknown size is spooled to a temp file first (two at a time); its verdict,
+    /// A source that is not a regular file is spooled to a temp file first (two at a time); its verdict,
     /// including a refusal for size, then arrives as `TransferStatus`.
     fn enqueue(&self, kind: TransferKind, name: String, file: File, size_hint: i64) -> bool {
         let Some(link) = self.shared.current_link() else {
             return false;
         };
-        let known = source_len(&file, size_hint);
+        let known = regular_len(&file);
+        let hinted = known.or_else(|| u64::try_from(size_hint).ok());
         if kind == TransferKind::ClipboardImage
-            && known.is_some_and(|total| total > MAX_CLIPBOARD_IMAGE_BYTES as u64)
+            && hinted.is_some_and(|total| total > MAX_CLIPBOARD_IMAGE_BYTES as u64)
         {
             return false;
         }
@@ -918,12 +1054,13 @@ fn first_transfer_id() -> u64 {
     (u64::from_be_bytes(random_bytes::<8>()) >> 1).max(1)
 }
 
-/// The number of bytes to offer: the file size for a regular file, else the caller's hint, or `None`
-/// for a stream of unknown size, which the offer cannot state up front.
-fn source_len(file: &File, size_hint: i64) -> Option<u64> {
+/// The number of bytes to offer: the file size for a regular file. Anything else (a pipe, even
+/// with a size hint) gives `None` and is spooled to a regular file first, because the sender reads
+/// at offsets.
+fn regular_len(file: &File) -> Option<u64> {
     match file.metadata() {
         Ok(meta) if meta.is_file() => Some(meta.len()),
-        _ => u64::try_from(size_hint).ok(),
+        _ => None,
     }
 }
 
@@ -963,6 +1100,10 @@ pub(crate) mod test_support {
             UdpInputSender::connect(udp.local_addr().unwrap(), &random_bytes::<32>()).unwrap();
         let (jobs_tx, jobs) = mpsc::channel(queue);
         let (hi, hi_rx) = mpsc::channel(hi_queue);
+        let receiver = ReceiverInputs {
+            frames: mpsc::channel(1).0,
+            controls: mpsc::unbounded_channel().0,
+        };
         let link = Arc::new(Link {
             peer_fp,
             host_name: "PC".into(),
@@ -970,6 +1111,8 @@ pub(crate) mod test_support {
             pointer: Arc::new(PointerLink::new(sender, Arc::new(Telemetry::new()))),
             hi,
             jobs: jobs_tx,
+            sender: TransferSender::start(handles.bulk.clone(), Arc::new(|_| {})),
+            receiver,
             closed: handles.closed.clone(),
             rtt_us: Arc::clone(&handles.rtt_us),
             pending: Pending::new(),
@@ -1626,7 +1769,7 @@ mod tests {
         for i in 0..300 {
             let path = dir.join(format!("f{i}.bin"));
             let file = exclusive_file(&path);
-            if t.engine.send_file(&format!("f{i}.bin"), file, 0) {
+            if t.engine.send_image(file, 0) {
                 accepted.push(path);
             } else {
                 refused.push(path);
@@ -1839,12 +1982,10 @@ mod tests {
         spool(3, Box::new(Tracked(Arc::clone(&waiting_dropped))));
 
         // A file of known size is queued all the same.
-        let path = t.root.join("known.bin");
+        let path = t.root.join("known.png");
         std::fs::create_dir_all(&t.root).unwrap();
         std::fs::write(&path, b"data").unwrap();
-        assert!(t
-            .engine
-            .send_file("known.bin", File::open(&path).unwrap(), 0));
+        assert!(t.engine.send_image(File::open(&path).unwrap(), 0));
         let job = host.jobs.try_recv().expect("the known file is queued");
         assert_eq!(job.total, 4);
         assert!(!waiting_dropped.load(Ordering::SeqCst));
@@ -1859,7 +2000,7 @@ mod tests {
         let reported = |id: u64| {
             events
                 .iter()
-                .filter(|e| matches!(e, Event::TransferStatus { transfer_id, ok: false, .. } if *transfer_id == id))
+                .filter(|e| matches!(e, Event::TransferStatus { transfer_id, state: "failed", .. } if *transfer_id == id))
                 .count()
         };
         assert_eq!(reported(3), 1, "{events:?}");

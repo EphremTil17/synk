@@ -3,6 +3,7 @@ package aa.synk.ui
 /** The app's screens, in the order the navigation bar shows them. */
 enum class Tab(val label: String) {
     TRACKPAD("Trackpad"),
+    FILES("Files"),
     DEVICES("Devices"),
     SETTINGS("Settings"),
     ;

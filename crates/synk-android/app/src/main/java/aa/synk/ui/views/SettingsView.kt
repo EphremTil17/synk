@@ -2,6 +2,8 @@ package aa.synk.ui.views
 
 import aa.synk.R
 import aa.synk.SynkApp
+import aa.synk.clipboard.UriPolicy
+import aa.synk.files.TransferHub
 import aa.synk.nativebridge.SynkNative
 import aa.synk.trackpad.AccelPreset
 import aa.synk.ui.Toasts
@@ -10,6 +12,8 @@ import aa.synk.ui.components.SynkRows
 import aa.synk.ui.components.SynkTheme
 import android.content.Context
 import android.content.Intent
+import android.net.Uri
+import android.provider.DocumentsContract
 import android.view.View
 import android.view.ViewGroup
 import android.widget.LinearLayout
@@ -17,10 +21,13 @@ import android.widget.ScrollView
 import androidx.core.content.FileProvider
 import java.io.File
 
-/** The settings screen: toggles and navigation rows in four labelled groups. */
+/** The settings screen: toggles and navigation rows in five labelled groups. */
 object SettingsView {
 
-    fun build(ctx: Context, app: SynkApp, onLockNow: () -> Unit): View {
+    /** The screen, and [refreshSaveTo] for when the Save to folder changed outside it (the picker). */
+    class Built(val view: View, val refreshSaveTo: () -> Unit)
+
+    fun build(ctx: Context, app: SynkApp, hub: TransferHub, onPickSaveTo: () -> Unit, onLockNow: () -> Unit): Built {
         val scroll = ScrollView(ctx).apply {
             isVerticalScrollBarEnabled = false
         }
@@ -40,6 +47,38 @@ object SettingsView {
                 onToggle = { app.receiveWinClipboardEnabled = it },
             ),
         )
+
+        col.addView(SynkRows.sectionLabel(ctx, "Files"))
+        col.addView(
+            SynkRows.toggleRow(
+                ctx = ctx,
+                iconRes = R.drawable.ic_download,
+                title = "Receive files from PC",
+                subtitle = "Saved without asking; folders keep their structure",
+                checked = hub.receiveFiles,
+                onToggle = { hub.receiveFiles = it },
+            ),
+        )
+        val saveTo = LinearLayout(ctx).apply { orientation = LinearLayout.VERTICAL }
+        fun refreshSaveTo() {
+            saveTo.removeAllViews()
+            saveTo.addView(SynkRows.navRow(ctx, R.drawable.ic_folder, "Save to", saveToLabel(ctx, hub.saveTree), onPickSaveTo))
+            if (hub.saveTree != null) {
+                saveTo.addView(
+                    SynkRows.row(ctx, R.drawable.ic_rotate_ccw, "Use ${TransferFormat.DEFAULT_SAVE_ROOT} again", "").apply {
+                        isClickable = true
+                        isFocusable = true
+                        setOnClickListener {
+                            hub.saveTree = null
+                            refreshSaveTo()
+                        }
+                        SynkTheme.attachPressFeedback(this)
+                    },
+                )
+            }
+        }
+        refreshSaveTo()
+        col.addView(saveTo)
 
         col.addView(SynkRows.sectionLabel(ctx, "Trackpad"))
         val presets = GlideTabBar(ctx, AccelPreset.entries.map { it.label }).apply {
@@ -113,7 +152,29 @@ object SettingsView {
         )
 
         scroll.addView(col)
-        return scroll
+        return Built(scroll, ::refreshSaveTo)
+    }
+
+    /** "Download/Synk" for the default, else the chosen folder's name. */
+    fun saveToLabel(ctx: Context, tree: Uri?): String {
+        if (tree == null) return TransferFormat.DEFAULT_SAVE_ROOT
+        val treeId = try {
+            DocumentsContract.getTreeDocumentId(tree)
+        } catch (_: IllegalArgumentException) {
+            return tree.lastPathSegment ?: TransferFormat.DEFAULT_SAVE_ROOT
+        }
+        val name = try {
+            ctx.contentResolver.query(
+                DocumentsContract.buildDocumentUriUsingTree(tree, treeId),
+                arrayOf(DocumentsContract.Document.COLUMN_DISPLAY_NAME),
+                null,
+                null,
+                null,
+            )?.use { if (it.moveToFirst()) it.getString(0) else null }
+        } catch (_: SecurityException) {
+            null
+        }
+        return name ?: treeId.substringAfterLast(':').substringAfterLast('/').ifEmpty { treeId }
     }
 
     private fun shareBugReport(ctx: Context) {
@@ -123,7 +184,7 @@ object SettingsView {
             return
         }
         val file = File(path)
-        val uri = FileProvider.getUriForFile(ctx, "aa.synk.fileprovider", file)
+        val uri = FileProvider.getUriForFile(ctx, UriPolicy.OWN_AUTHORITY, file)
         val intent = Intent(Intent.ACTION_SEND).apply {
             type = "text/plain"
             putExtra(Intent.EXTRA_SUBJECT, "Synk Android Bug Report")

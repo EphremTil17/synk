@@ -1,7 +1,7 @@
 package aa.synk.clipboard
 
 import aa.synk.SynkApp
-import aa.synk.service.Outbound
+import aa.synk.files.SynkTransferHub
 import aa.synk.service.Outgoing
 import aa.synk.ui.Toasts
 import android.app.Activity
@@ -9,29 +9,26 @@ import android.content.Intent
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
-import android.os.ParcelFileDescriptor
 import java.util.concurrent.Executors
 
 /**
  * Android share-sheet receiver (exported, so it treats every intent as untrusted input).
  *
- * - One image: put on the PC clipboard.
- * - Any other file, or several files: saved on the PC.
+ * - Files, one image included: sent through the transfer list ([SynkApp.hub]), where they wait
+ *   for the PC without expiring. A single shared image is also put on the PC clipboard
+ *   ([ShareRoute.toClipboard]); several items are only saved.
  * - Text without a file: put on the PC clipboard.
  *
  * Only `content://` URIs from other apps are read (never `file://`, never our own provider).
- * Provider access happens off the main thread. Each stream is opened as a file descriptor
- * before the activity finishes, so the share's temporary URI grant cannot expire mid-read; the
- * descriptor is then handed to [Outbound], which gives it to the Rust engine (or holds it while
- * the PC connects). Nothing is read into memory, and a share reports one summary toast.
+ * Provider access happens off the main thread. Each stream is opened before the activity
+ * finishes, so the share's temporary URI grant cannot expire before the hub has kept the grant or
+ * the descriptor. Nothing is read into memory, and a share reports one summary toast.
  */
 class ShareReceiverActivity : Activity() {
 
     companion object {
         private val io = Executors.newSingleThreadExecutor()
     }
-
-    private class Item(val pfd: ParcelFileDescriptor, val name: String, val isImage: Boolean)
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -52,43 +49,41 @@ class ShareReceiverActivity : Activity() {
 
         val streams = streamUris(shared)
         val acceptable = streams.filter { UriPolicy.isAcceptable(it.scheme, it.authority) }
-        if (streams.isNotEmpty() && acceptable.isEmpty()) {
-            Toasts.show(this, "That item can't be shared to Synk")
-            finish()
-            return
-        }
-
-        if (acceptable.isEmpty()) {
-            val text = shared.getCharSequenceExtra(Intent.EXTRA_TEXT)?.toString()
-            if (text.isNullOrEmpty()) {
+        val text = shared.getCharSequenceExtra(Intent.EXTRA_TEXT)?.toString()
+        when (ShareRoute.of(streams.size, acceptable.size, text)) {
+            ShareRoute.REFUSED -> {
+                Toasts.show(this, "That item can't be shared to Synk")
+                finish()
+            }
+            ShareRoute.NOTHING -> {
                 Toasts.show(this, "Nothing to send")
                 finish()
-                return
             }
-            io.execute {
-                sendText(text)
+            ShareRoute.TEXT -> io.execute {
+                sendText(text.orEmpty())
                 runOnUiThread { finish() }
             }
-            return
-        }
-
-        val resolver = contentResolver
-        val intentMime = shared.type.orEmpty()
-        val multiple = action == Intent.ACTION_SEND_MULTIPLE
-        io.execute {
-            // Open everything first, while the activity (and with it the URI grant) is alive. The
-            // activity stays up until the send is handed over: while it is visible Android lets the
-            // app start the foreground service that connects to the PC.
-            val items = acceptable.map { uri ->
-                FdSender.open(resolver, uri)?.let { pfd ->
-                    val mime = resolver.getType(uri) ?: intentMime
-                    Item(pfd, FdSender.displayName(resolver, uri, mime), isImage = !multiple && mime.startsWith("image/"))
+            ShareRoute.FILES -> {
+                val resolver = contentResolver
+                val intentMime = shared.type.orEmpty()
+                io.execute {
+                    // Open everything while the activity (and with it the URI grant) is alive. The
+                    // activity stays up until the hub has the items: while it is visible Android
+                    // lets the app start the foreground service that connects to the PC.
+                    try {
+                        val shares = acceptable.mapNotNull { uri ->
+                            FdSender.open(resolver, uri)?.let { pfd ->
+                                val mime = resolver.getType(uri) ?: intentMime
+                                SynkTransferHub.Share(uri, FdSender.displayName(resolver, uri, mime), pfd, mime)
+                            }
+                        }
+                        app.hub.sendShared(shares, ShareRoute.toClipboard(streams.size, shares.singleOrNull()?.mime))
+                        val name = shares.firstOrNull()?.name.orEmpty()
+                        Toasts.show(this, ShareSummary.files(acceptable.size, shares.size, name, app.connectedHost != null))
+                    } finally {
+                        runOnUiThread { finish() }
+                    }
                 }
-            }
-            try {
-                sendAll(items)
-            } finally {
-                runOnUiThread { finish() }
             }
         }
     }
@@ -96,31 +91,6 @@ class ShareReceiverActivity : Activity() {
     private fun sendText(text: String) {
         val outcome = (application as SynkApp).outbound.send(Outgoing.Text(text, OtpExtractor.looksLikeOtp(text)))
         Toasts.show(this, ShareSummary.text(outcome, "Text sent to PC"))
-    }
-
-    // An item that could not be opened is null. Outbound owns each descriptor once it has the item.
-    private fun sendAll(items: List<Item?>) {
-        val first = items.firstOrNull { it != null }
-        if (first == null) {
-            Toasts.show(this, "Could not read the shared item")
-            return
-        }
-        val outbound = (application as SynkApp).outbound
-        val outcomes = ArrayList<Outbound.Outcome>(items.size)
-        try {
-            for (item in items) {
-                outcomes += when {
-                    item == null -> Outbound.Outcome.REJECTED
-                    item.isImage -> outbound.send(Outgoing.Image(item.pfd))
-                    else -> outbound.send(Outgoing.File(item.name, item.pfd))
-                }
-            }
-        } catch (err: Exception) {
-            items.drop(outcomes.size).forEach { it?.pfd?.close() }
-            Toasts.show(this, "Share failed: ${err.message}")
-            return
-        }
-        Toasts.show(this, ShareSummary.message(outcomes, first.name, first.isImage))
     }
 
     private fun streamUris(shared: Intent): List<Uri> =

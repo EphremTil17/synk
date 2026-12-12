@@ -7,10 +7,13 @@ mod discovery;
 pub mod engine;
 pub mod events;
 mod hosts;
-mod incoming;
+pub mod incoming;
 pub mod jni_bridge;
+mod jni_storage;
+pub mod outgoing;
 mod session;
 mod spool;
+pub mod storage;
 pub mod telemetry;
 pub mod trust;
 

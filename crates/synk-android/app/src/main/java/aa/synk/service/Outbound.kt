@@ -9,24 +9,22 @@ import android.os.ParcelFileDescriptor
 import android.os.SystemClock
 import java.util.concurrent.Executors
 
-/** What a zero-tap channel wants on the PC. A file or image owns its file descriptor. */
+/** What a zero-tap channel wants on the PC clipboard. An image owns its file descriptor. */
 sealed class Outgoing {
     class Text(val text: String, val sensitive: Boolean) : Outgoing()
     class Image(val pfd: ParcelFileDescriptor) : Outgoing()
-    class File(val name: String, val pfd: ParcelFileDescriptor) : Outgoing()
 
     fun close() {
         when (this) {
             is Image -> pfd.close()
-            is File -> pfd.close()
             is Text -> Unit
         }
     }
 }
 
 /**
- * The one way the share sheet, the clipboard grabber and "Send to PC" put something on the PC.
- * With a session up it goes straight to the engine. Without one (after a reboot or process
+ * The one way shared text, the clipboard grabber and "Send to PC" put something on the PC
+ * clipboard (files go through the transfer list, [aa.synk.files.SynkTransferHub]). With a session up it goes straight to the engine. Without one (after a reboot or process
  * death) and with a paired PC known, it waits in a small queue while the service connects to
  * that PC, and [flush] sends it when the connection is up. Waiting items expire after
  * [PENDING_TTL_MS], close their descriptors and are reported once.
@@ -39,7 +37,6 @@ class Outbound(private val app: SynkApp) {
 
     companion object {
         const val MAX_IMAGE_BYTES = 32L * 1024 * 1024
-        const val MAX_FILE_BYTES = 4096L * 1024 * 1024
         const val MAX_PENDING = 8
         const val PENDING_TTL_MS = 10_000L
         private const val EXPIRY_SLACK_MS = 50L
@@ -102,7 +99,6 @@ class Outbound(private val app: SynkApp) {
 
     private fun tooLarge(item: Outgoing): Boolean = when (item) {
         is Outgoing.Image -> item.pfd.statSize > MAX_IMAGE_BYTES
-        is Outgoing.File -> item.pfd.statSize > MAX_FILE_BYTES
         is Outgoing.Text -> false
     }
 
@@ -114,10 +110,6 @@ class Outbound(private val app: SynkApp) {
             is Outgoing.Image -> {
                 val size = item.pfd.statSize
                 SynkNative.sendImageFd(item.pfd.detachFd(), size)
-            }
-            is Outgoing.File -> {
-                val size = item.pfd.statSize
-                SynkNative.sendFileFd(item.name, item.pfd.detachFd(), size)
             }
         }
         return if (sent) Outcome.SENT else Outcome.REJECTED
