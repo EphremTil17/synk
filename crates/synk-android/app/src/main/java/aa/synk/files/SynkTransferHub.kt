@@ -16,6 +16,7 @@ import org.json.JSONObject
 import java.io.File
 import java.io.FileOutputStream
 import java.security.SecureRandom
+import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.Executors
 
 /**
@@ -23,6 +24,12 @@ import java.util.concurrent.Executors
  * fed by engine events (from the foreground service), saved in app storage, with the Android
  * parts around it: reading picked documents and folders, keeping their grants, the save folder,
  * notifications and the transfer locks.
+ *
+ * Deleting goes through a [Deleter] on a thread of its own, one delete at a time, judging each
+ * row by what it recorded when it saved its files (a newer row's file at the same path is never
+ * its). The last delete's trashed rows are kept for an undo, and the directories trashed folders
+ * leave are saved: they hold the trashed files until Android empties its Trash after 30 days, and
+ * every start removes those left with nothing at all.
  *
  * Grants are kept only while something needs them, because Android keeps at most 512 per app and
  * drops the oldest beyond that: a send's grant, held share and cached copy go once the send is
@@ -37,6 +44,13 @@ class SynkTransferHub(private val app: SynkApp) : TransferHub {
     class Share(val uri: Uri, val name: String, val pfd: ParcelFileDescriptor, val mime: String)
 
     val store = SaveStore(app.contentResolver)
+    private val deleter = Deleter(store)
+    private val deletes = Executors.newSingleThreadExecutor()
+    private val oneDelete = OneAtATime()
+
+    // The rows a running delete works on, and those of them the PC started sending again since.
+    private var deleting: Set<String> = emptySet()
+    private val revived: MutableSet<String> = ConcurrentHashMap.newKeySet()
 
     override var listener: ((TransferRow?) -> Unit)? = null
 
@@ -62,6 +76,12 @@ class SynkTransferHub(private val app: SynkApp) : TransferHub {
     // Old Save to folders, kept until no partial waiting to resume is in them.
     private val retired = app.prefs.getStringSet(PREF_RETIRED_TREES, null).orEmpty().toMutableSet()
 
+    // Download/Synk directories of folders moved to the Trash, still holding trashed files.
+    private val trashedDirs = app.prefs.getStringSet(PREF_TRASHED_DIRS, null).orEmpty().toMutableSet()
+
+    // The rows the last delete moved to the Trash, until the next delete or an undo.
+    private var lastTrash: Pair<List<Job>, List<Trashed>>? = null
+
     // Rows changed since the listener last heard, and whether any were removed.
     private val dirty = LinkedHashSet<String>()
     private var removed = false
@@ -79,6 +99,17 @@ class SynkTransferHub(private val app: SynkApp) : TransferHub {
         book.jobs().filter(book::released).let { done ->
             done.forEach { letGo += it.id }
             release(done)
+        }
+        // Folders received before folder rows kept their directory: those in Download/Synk are found by place.
+        book.jobs().filter { !it.outgoing && it.folder && it.state == TransferState.DONE && it.uri == null }
+            .filter { it.location == TransferBook.locationOf(DOWNLOAD_ROOT, it.place) }
+            .forEach { it.uri = SaveStore.downloadsDirUri(it.place) }
+        if (trashedDirs.isNotEmpty()) {
+            val dirs = trashedDirs.toList()
+            deletes.execute {
+                val gone = deleter.sweep(dirs)
+                main.post { forgetTrashedDirs(gone) }
+            }
         }
         scheduleSave()
     }
@@ -118,6 +149,100 @@ class SynkTransferHub(private val app: SynkApp) : TransferHub {
     override fun act(id: String, action: TransferAction) = book.act(id, action)
 
     override fun clearFinished() = book.clearFinished()
+
+    override fun remove(ids: Collection<String>) {
+        book.remove(ids)
+    }
+
+    override fun planDelete(ids: Collection<String>): DeletePlan =
+        Deleter.plan(ids.mapNotNull(book::job).filter { it.finished }.map { it.outgoing to Deleter.fate(it) })
+
+    override fun delete(ids: Collection<String>, done: (DeleteOutcome) -> Unit) {
+        // A delete already running ignores a repeat (a double tap, or the same rows again).
+        if (!oneDelete.take()) return
+        val owners = savedBy()
+        val targets = ids.mapNotNull(book::job).filter { it.finished }.map { job ->
+            val number = TransferBook.rowNumber(job.id)
+            Deleter.target(job) { uri -> (owners[uri] ?: 0L) > number }
+        }
+        deleting = targets.map { it.id }.toSet()
+        deletes.execute {
+            // Whatever happens, the rows stay unless deleted, and the next delete can run.
+            var deleted = Deleted(emptyList(), emptyList(), 0, targets.map { it.name }, emptyList(), emptyList(), emptyList())
+            try {
+                deleted = deleter.delete(targets) { it in revived }
+            } finally {
+                val result = deleted
+                main.post { finishDelete(targets, result, done) }
+            }
+        }
+    }
+
+    private fun finishDelete(targets: List<Target>, deleted: Deleted, done: (DeleteOutcome) -> Unit) {
+        // Only rows still finished now: one the PC is sending again keeps its partial (and the
+        // engine leaves a file it has open alone too).
+        val discards = Deleter.discards(targets, deleted) { book.job(it)?.finished == true }
+        val left = book.remove(deleted.left)
+        if (deleted.trashed.isNotEmpty()) lastTrash = left.filter { job -> deleted.trashed.any { it.id == job.id } } to deleted.trashed
+        val remaining = deleted.trashed.flatMap { it.remaining }
+        if (remaining.isNotEmpty()) {
+            trashedDirs += remaining
+            saveTrashedDirs()
+        }
+        done(DeleteOutcome(deleted.trashed.size, deleted.erased, deleted.failed, deleted.unavailable, deleted.noAccess, deleted.leftBehind, deleted.older))
+        // Off the main thread, and checked once more there: a row the PC resumed after the check
+        // above (and paused again since) keeps its partial. The next delete waits for this.
+        deletes.execute {
+            discards.filter { it.first !in revived }.forEach { (_, key, wholeGroup) -> discardKept(key, wholeGroup) }
+            main.post {
+                deleting = emptySet()
+                revived.clear()
+                oneDelete.release()
+            }
+        }
+    }
+
+    override fun undoTrash(done: (Boolean) -> Unit) {
+        val (jobs, rows) = lastTrash ?: return
+        lastTrash = null
+        deletes.execute {
+            val untrashed = deleter.untrash(rows)
+            main.post {
+                val ids = untrashed.back.map { it.id }.toSet()
+                book.putBack(jobs.filter { it.id in ids })
+                // Their directories hold files again.
+                if (untrashed.complete) forgetTrashedDirs(untrashed.back.flatMap { it.remaining })
+                done(untrashed.complete)
+            }
+        }
+    }
+
+    // Each saved file's newest row: a picked folder's document ID is its path, so a newer row's
+    // file may sit where an older row's was.
+    private fun savedBy(): Map<String, Long> {
+        val owners = HashMap<String, Long>()
+        for (job in book.jobs()) {
+            if (job.outgoing) continue
+            val number = TransferBook.rowNumber(job.id)
+            val saved = job.entries.mapNotNull { it.saved } + listOfNotNull(job.uri.takeIf { !job.folder })
+            saved.forEach { owners.merge(it, number, ::maxOf) }
+        }
+        return owners
+    }
+
+    private fun discardKept(key: String, wholeGroup: Boolean) {
+        try {
+            SynkNative.discardKept(key, wholeGroup)
+        } catch (_: LinkageError) {
+            // No engine library: nothing was kept by it either.
+        }
+    }
+
+    override fun containingFolder(id: String): Uri? {
+        val job = book.job(id)?.takeIf { !it.outgoing && it.state == TransferState.DONE } ?: return null
+        val saved = job.uri ?: return null
+        return store.dirUri(saved, if (job.folder) SaveStore.parentOf(job.place) else job.place)?.let(Uri::parse)
+    }
 
     override var saveTree: Uri?
         get() = store.tree
@@ -190,6 +315,7 @@ class SynkTransferHub(private val app: SynkApp) : TransferHub {
                 event.optString("reason"),
                 event.optBoolean("by_peer"),
                 uri,
+                store.takeStamp(uri),
             )
             if (job != null && !job.outgoing) received(job, uri)
             job != null
@@ -205,13 +331,21 @@ class SynkTransferHub(private val app: SynkApp) : TransferHub {
         else -> false
     }
 
-    /** Note where a received file went: Download/Synk instead of the picked folder, and once done, where. */
+    /**
+     * Note where a received file went: Download/Synk instead of the picked folder, once done where,
+     * and for a folder, the document of its directory in the save root its files went to.
+     */
     private fun received(job: Job, uri: String) {
         val fallback = store.isFallback(uri)
         if (fallback && job.note == null) job.note = FALLBACK
+        if (job.folder && job.uri == null && uri.isNotEmpty()) job.uri = store.dirUri(uri, job.place)
+        // A folder landing where a trashed one was is not swept with it.
+        if (job.folder) forgetTrashedDirs(trashedDirs.filter { it == job.place || it.startsWith("${job.place}/") })
         if (job.state == TransferState.DONE && job.location == null) {
-            val root = if (store.tree == null || fallback) DOWNLOAD_ROOT else treeLabel()
-            job.location = TransferBook.locationOf(root, job.place)
+            val tree = store.tree?.takeUnless { fallback }
+            job.location = TransferBook.locationOf(if (tree == null) DOWNLOAD_ROOT else treeLabel(), job.place)
+            // A folder of empty directories only: no file said where it went.
+            if (job.folder && job.uri == null) job.uri = if (tree == null) SaveStore.downloadsDirUri(job.place) else store.dirUri(tree.toString(), job.place)
         }
         if (job.finished) releaseRetired()
         changed(job)
@@ -340,6 +474,14 @@ class SynkTransferHub(private val app: SynkApp) : TransferHub {
         app.prefs.edit().putStringSet(PREF_RETIRED_TREES, retired.toSet()).apply()
     }
 
+    private fun forgetTrashedDirs(dirs: Collection<String>) {
+        if (dirs.isNotEmpty() && trashedDirs.removeAll(dirs.toSet())) saveTrashedDirs()
+    }
+
+    private fun saveTrashedDirs() {
+        app.prefs.edit().putStringSet(PREF_TRASHED_DIRS, trashedDirs.toSet()).apply()
+    }
+
     private fun takeGrant(uri: Uri, write: Boolean): Boolean {
         val flags = Intent.FLAG_GRANT_READ_URI_PERMISSION or (if (write) Intent.FLAG_GRANT_WRITE_URI_PERMISSION else 0)
         return try {
@@ -372,6 +514,7 @@ class SynkTransferHub(private val app: SynkApp) : TransferHub {
 
     private fun changed(job: Job?) {
         if (job == null) removed = true else dirty += job.id
+        if (job != null && !job.finished && job.id in deleting) revived += job.id
         if (job != null) notifier.update(book.view(job))
         if (job != null && book.released(job) && letGo.add(job.id)) release(listOf(job))
         app.netLocks.setTransfersActive(book.hasActive())
@@ -480,6 +623,7 @@ class SynkTransferHub(private val app: SynkApp) : TransferHub {
         private const val PREF_RECEIVE = "receive_files"
         private const val PREF_LAST_PEER = "last_peer_name"
         private const val PREF_RETIRED_TREES = "retired_save_trees"
+        private const val PREF_TRASHED_DIRS = "trashed_dirs"
         private const val LISTENER_EVERY_MS = 100L
         private const val SAVE_EVERY_MS = 1_000L
 

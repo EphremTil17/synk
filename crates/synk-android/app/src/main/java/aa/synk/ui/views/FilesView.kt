@@ -1,21 +1,23 @@
 package aa.synk.ui.views
 
-import aa.synk.files.TransferAction
+import aa.synk.files.DeleteOutcome
 import aa.synk.files.TransferHub
 import aa.synk.files.TransferRow
-import aa.synk.files.TransferState
 import aa.synk.ui.Toasts
 import aa.synk.ui.components.SynkRows
 import aa.synk.ui.components.SynkTheme
+import android.animation.LayoutTransition
 import android.content.ActivityNotFoundException
 import android.content.Context
 import android.content.Intent
+import android.net.Uri
+import android.provider.DocumentsContract
 import android.text.format.DateFormat
 import android.view.Gravity
 import android.view.View
 import android.view.ViewGroup
+import android.widget.FrameLayout
 import android.widget.LinearLayout
-import android.widget.PopupMenu
 import android.widget.ScrollView
 import android.widget.TextView
 import java.time.ZoneId
@@ -28,6 +30,11 @@ import aa.synk.ui.views.FilesLayout as L
  * and keeps the [FilesLayout.EDGE_DP] gap on both sides. Rows follow [TransferHub.listener]: a
  * changed row is patched in place, and a row that appears, moves section or goes away keeps the
  * rows on screen where they were.
+ *
+ * A tap opens a received file, or a received folder in the system Files app. A long press on a
+ * finished row starts selecting: the [SelectionBar] takes the Send buttons' place, taps toggle
+ * rows, and Back or the close button ends it. Deleting shows a [NoticeBar] ("Moved 3 items to
+ * Trash", with Undo); deleting for good asks first.
  */
 class FilesView(
     context: Context,
@@ -39,6 +46,9 @@ class FilesView(
 ) : LinearLayout(context) {
 
     private val views = HashMap<String, TransferRowView>()
+
+    // The selected rows' ids, in the order they were picked; selecting while not empty.
+    private val selected = LinkedHashSet<String>()
 
     // A row on screen and its offset from the top of the viewport, put back in the same layout
     // pass that moves it, so the frame after a row appears, moves or goes never shows a jump.
@@ -53,7 +63,7 @@ class FilesView(
         }
     }.apply {
         isVerticalScrollBarEnabled = false
-        layoutParams = LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f)
+        layoutParams = FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT)
     }
     private val empty = SynkTheme.text(
         context,
@@ -69,7 +79,42 @@ class FilesView(
         hub.clearFinished()
         refresh()
     }
+
+    // Hidden while selecting: the bar's actions are the only ones then.
+    private val clearFinished: View get() = finishedLabel.getChildAt(1)
     private val finishedList = list()
+    private val sendButtons = LinearLayout(context)
+    private val bar = SelectionBar(
+        context,
+        onClose = { endSelection() },
+        onSelectAll = {
+            selected += hub.rows().filter { TransferFormat.selectable(it.state) }.map { it.id }
+            applySelection()
+        },
+        onShowInFolder = { selected.singleOrNull()?.let { id -> views[id]?.row?.let { showInFolder(it) } } },
+        onRemove = {
+            hub.remove(selected.toList())
+            endSelection()
+            refresh()
+        },
+        onDelete = { deleteSelected() },
+    ).apply { visibility = View.GONE }
+    private val notice = NoticeBar(context)
+    private val opener = FolderOpener(
+        launch = { folder ->
+            try {
+                val view = Intent(Intent.ACTION_VIEW).setDataAndType(Uri.parse(folder), DocumentsContract.Document.MIME_TYPE_DIR)
+                if (FolderOpener.grants(folder)) view.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                context.startActivity(view)
+                true
+            } catch (_: ActivityNotFoundException) {
+                false
+            } catch (_: SecurityException) {
+                false
+            }
+        },
+        tell = { Toasts.show(context, it) },
+    )
 
     private val clock: (Long) -> String = { secs ->
         TransferFormat.clock(
@@ -83,7 +128,14 @@ class FilesView(
 
     init {
         orientation = VERTICAL
-        val buttons = LinearLayout(context).apply {
+        // The selection bar and the Send buttons swap with a short crossfade, and the list slides to fit.
+        layoutTransition = LayoutTransition().apply {
+            setDuration(SWAP_MS)
+            for (type in listOf(LayoutTransition.APPEARING, LayoutTransition.DISAPPEARING, LayoutTransition.CHANGE_APPEARING, LayoutTransition.CHANGE_DISAPPEARING)) {
+                setStartDelay(type, 0)
+            }
+        }
+        val buttons = sendButtons.apply {
             orientation = HORIZONTAL
             // The bottom pad lines up with a row's, so the first section label sits one section gap below.
             setPadding(dp(L.EDGE_DP), 0, dp(L.EDGE_DP), dp(L.ROW_PAD_DP))
@@ -99,6 +151,7 @@ class FilesView(
             },
         )
         addView(buttons)
+        addView(bar)
 
         val col = LinearLayout(context).apply {
             orientation = VERTICAL
@@ -110,7 +163,27 @@ class FilesView(
         col.addView(finishedLabel)
         col.addView(finishedList)
         scroll.addView(col)
-        addView(scroll)
+        val content = FrameLayout(context).apply {
+            layoutParams = LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f)
+        }
+        content.addView(scroll)
+        content.addView(
+            notice,
+            FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT, Gravity.BOTTOM).apply {
+                marginStart = dp(L.EDGE_DP)
+                marginEnd = dp(L.EDGE_DP)
+                bottomMargin = dp(NOTICE_GAP_DP)
+            },
+        )
+        addView(content)
+    }
+
+    /** Ends selecting, if it was; returns whether it was (Back is then used up). */
+    fun endSelection(): Boolean {
+        if (selected.isEmpty()) return false
+        selected.clear()
+        applySelection()
+        return true
     }
 
     private val listener: (TransferRow?) -> Unit = { changed -> onChanged(changed) }
@@ -151,14 +224,16 @@ class FilesView(
         anchorOffset = anchor?.let { topInScroll(it) - scroll.scrollY } ?: 0
 
         views.keys.retainAll(alive)
+        // A row that left, or went back in progress (a retry), is no longer selected.
+        selected.retainAll(rows.filter { TransferFormat.selectable(it.state) }.mapTo(HashSet()) { it.id })
         val active = mutableListOf<View>()
         val finished = mutableListOf<View>()
         for (row in rows) {
             val view = views.getOrPut(row.id) { newRowView() }
             view.bind(row)
-            configureTap(view, row)
             (if (TransferFormat.inProgress(row.state)) active else finished).add(view)
         }
+        applySelection()
         arrange(activeList, active)
         arrange(finishedList, finished)
 
@@ -201,51 +276,90 @@ class FilesView(
     }
 
     private fun newRowView(): TransferRowView =
-        TransferRowView(context, clock) { row, action -> hub.act(row.id, action) }
+        TransferRowView(context, clock) { row, action -> hub.act(row.id, action) }.apply {
+            setOnClickListener { row?.let(::tapped) }
+            setOnLongClickListener { row?.let(::pressed) ?: false }
+        }
 
-    // A received file opens on tap and a received folder says where it went; any finished row
-    // offers removal from the list on a long press, where a history of sixty rows keeps its buttons.
-    private fun configureTap(view: TransferRowView, row: TransferRow) {
-        val tap = TransferFormat.tap(row)
-        val removable = row.state == TransferState.DONE
-        view.setOnClickListener(if (tap == TransferFormat.Tap.NONE) null else View.OnClickListener { view.row?.let(::activate) })
-        view.isClickable = tap != TransferFormat.Tap.NONE
-        view.setOnLongClickListener(if (removable) View.OnLongClickListener { showMenu(view) } else null)
-        view.isLongClickable = removable
-        if (tap == TransferFormat.Tap.NONE && !removable) view.setOnTouchListener(null) else SynkTheme.attachPressFeedback(view)
+    /**
+     * Brings the rows, the bar and the top of the tab in line with [selected]: while selecting, a
+     * finished row shows its checkbox and toggles on tap; otherwise a received item opens on tap.
+     * A long press selects any finished row; one in progress takes neither.
+     */
+    private fun applySelection() {
+        val selecting = selected.isNotEmpty()
+        sendButtons.visibility = if (selecting) View.GONE else View.VISIBLE
+        bar.visibility = if (selecting) View.VISIBLE else View.GONE
+        clearFinished.visibility = if (selecting) View.INVISIBLE else View.VISIBLE
+        for (view in views.values) {
+            val row = view.row ?: continue
+            view.setSelection(selecting, row.id in selected, animate = isAttachedToWindow)
+            val selectable = TransferFormat.selectable(row.state)
+            view.isClickable = if (selecting) selectable else TransferFormat.tap(row) != TransferFormat.Tap.NONE
+            view.isLongClickable = selectable
+            if (view.isClickable || view.isLongClickable) SynkTheme.attachPressFeedback(view) else view.setOnTouchListener(null)
+        }
+        if (!selecting) return
+        val rows = hub.rows()
+        val only = selected.singleOrNull()?.let { id -> rows.firstOrNull { it.id == id } }
+        bar.bind(
+            selected = selected.size,
+            plan = hub.planDelete(selected),
+            folder = only != null && TransferFormat.showsFolder(only),
+            all = rows.all { !TransferFormat.selectable(it.state) || it.id in selected },
+        )
     }
 
-    private fun showMenu(view: TransferRowView): Boolean {
-        val row = view.row ?: return false
-        PopupMenu(context, view.menuAnchor, Gravity.END).apply {
-            if (TransferFormat.tap(row) == TransferFormat.Tap.OPEN) {
-                menu.add("Open").setOnMenuItemClickListener {
-                    open(row)
-                    true
-                }
-            }
-            if (TransferFormat.locatable(row)) {
-                menu.add("Where it was saved").setOnMenuItemClickListener {
-                    showLocation(row)
-                    true
-                }
-            }
-            menu.add("Remove from list").setOnMenuItemClickListener {
-                hub.act(row.id, TransferAction.REMOVE)
-                refresh()
-                true
-            }
-        }.show()
+    private fun tapped(row: TransferRow) {
+        if (selected.isEmpty()) {
+            activate(row)
+        } else if (TransferFormat.selectable(row.state)) {
+            if (!selected.remove(row.id)) selected += row.id
+            applySelection()
+        }
+    }
+
+    private fun pressed(row: TransferRow): Boolean {
+        if (!TransferFormat.selectable(row.state)) return false
+        if (!selected.remove(row.id)) selected += row.id
+        applySelection()
         return true
+    }
+
+    // Moving to the Trash needs no question (Undo follows); deleting for good asks first.
+    private fun deleteSelected() {
+        val ids = selected.toList()
+        val plan = hub.planDelete(ids)
+        val run = {
+            endSelection()
+            hub.delete(ids, ::deleted)
+        }
+        if (plan.erase > 0) {
+            ConfirmSheet.show(context, "Delete permanently?", SynkTheme.readout(context, TransferFormat.eraseWarning(plan)), "Delete", run)
+        } else {
+            run()
+        }
+    }
+
+    private fun deleted(outcome: DeleteOutcome) {
+        val parts = TransferFormat.deletedNotice(outcome) ?: return
+        if (outcome.trashed > 0) {
+            notice.show(parts, "Undo") { hub.undoTrash { all -> if (!all) notice.show(TransferFormat.undoIncomplete()) } }
+        } else {
+            notice.show(parts)
+        }
     }
 
     private fun activate(row: TransferRow) {
         when (TransferFormat.tap(row)) {
             TransferFormat.Tap.OPEN -> open(row)
-            TransferFormat.Tap.LOCATE -> showLocation(row)
+            TransferFormat.Tap.BROWSE -> opener.open(row.uri?.toString(), TransferFormat.savedIn(row, saveRootLabel()))
             TransferFormat.Tap.NONE -> Unit
         }
     }
+
+    private fun showInFolder(row: TransferRow) =
+        opener.open(hub.containingFolder(row.id)?.toString(), TransferFormat.savedIn(row, saveRootLabel()))
 
     private fun open(row: TransferRow) {
         val uri = row.uri
@@ -263,9 +377,6 @@ class FilesView(
             Toasts.show(context, "${row.name} was moved or deleted")
         }
     }
-
-    private fun showLocation(row: TransferRow) =
-        Toasts.show(context, "Saved in ${TransferFormat.savedIn(row, saveRootLabel())}")
 
     private fun list(): LinearLayout = LinearLayout(context).apply { orientation = VERTICAL }
 
@@ -305,5 +416,7 @@ class FilesView(
 
     private companion object {
         const val SECTION_GAP_DP = 28
+        const val NOTICE_GAP_DP = 12
+        const val SWAP_MS = 180L
     }
 }

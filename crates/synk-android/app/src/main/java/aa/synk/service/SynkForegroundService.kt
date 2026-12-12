@@ -1,8 +1,8 @@
 package aa.synk.service
 
+import aa.synk.PairingInfo
 import aa.synk.R
 import aa.synk.SynkApp
-import aa.synk.PairingInfo
 import aa.synk.clipboard.ClipboardGrabActivity
 import aa.synk.clipboard.IncomingClipboard
 import aa.synk.nativebridge.SynkNative

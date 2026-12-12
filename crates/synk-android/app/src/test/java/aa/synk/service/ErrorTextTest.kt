@@ -9,8 +9,14 @@ class ErrorTextTest {
     @Test
     fun everyCodeKeepsItsOwnTextAndCode() {
         val codes = listOf(
-            "handshake_rejected", "pairing_required", "not_connected", "io", "protocol", "pairing_failed",
-            "peer_mismatch", "host_closed",
+            "handshake_rejected",
+            "pairing_required",
+            "not_connected",
+            "io",
+            "protocol",
+            "pairing_failed",
+            "peer_mismatch",
+            "host_closed",
         )
         val texts = codes.map { ErrorText.describe(it, "") }
         assertEquals(codes.size, texts.toSet().size)

@@ -58,6 +58,9 @@ object SynkNative {
     /** The incoming folder [groupKey] is done or cancelled: free its name, keep it for late directories. */
     external fun finishGroup(groupKey: String)
 
+    /** Delete what is kept for a resume of the file [key] (the folder [key] when [wholeGroup]); needs no PC. */
+    external fun discardKept(key: String, wholeGroup: Boolean)
+
     /** Tell the PC this phone no longer has the file or folder [key] it asked about. */
     external fun answerUnavailable(key: String, wholeGroup: Boolean, reason: String): Boolean
 

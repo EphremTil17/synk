@@ -1,6 +1,8 @@
 package aa.synk.ui.views
 
 import aa.synk.files.Category
+import aa.synk.files.DeleteOutcome
+import aa.synk.files.DeletePlan
 import aa.synk.files.TransferAction
 import aa.synk.files.TransferRow
 import aa.synk.files.TransferState
@@ -59,8 +61,8 @@ object FilesLayout {
 /** What a transfer row says and offers, per the files contract; plain text, so it is tested on the JVM. */
 object TransferFormat {
 
-    /** What a tap on the row itself does. */
-    enum class Tap { OPEN, LOCATE, NONE }
+    /** What a tap on the row itself does: open a received file, browse a received folder in the Files app, or nothing. */
+    enum class Tap { OPEN, BROWSE, NONE }
 
     private val UNITS = listOf("B", "KB", "MB", "GB", "TB")
     private const val MIB = 1024.0 * 1024.0
@@ -71,7 +73,7 @@ object TransferFormat {
 
     /**
      * The buttons a row shows. A finished file shows none: a tap opens it and a long press
-     * offers removal, so sixty history rows do not carry sixty buttons.
+     * selects it, so sixty history rows do not carry sixty buttons.
      */
     fun actions(state: TransferState): List<TransferAction> = when (state) {
         TransferState.QUEUED -> listOf(TransferAction.CANCEL)
@@ -83,9 +85,15 @@ object TransferFormat {
 
     fun tap(row: TransferRow): Tap = when {
         row.state != TransferState.DONE || row.outgoing -> Tap.NONE
-        row.category == Category.FOLDERS -> Tap.LOCATE
+        row.category == Category.FOLDERS -> Tap.BROWSE
         else -> Tap.OPEN
     }
+
+    /** Only finished rows can be selected: one in progress is paused or cancelled first. */
+    fun selectable(state: TransferState): Boolean = !inProgress(state)
+
+    /** Whether a selection of just [row] offers "Show in folder": a received item that was saved. */
+    fun showsFolder(row: TransferRow): Boolean = !row.outgoing && row.state == TransferState.DONE
 
     fun showsBar(state: TransferState): Boolean = state == TransferState.ACTIVE || state == TransferState.PAUSED
 
@@ -164,13 +172,95 @@ object TransferFormat {
         return at.format(DateTimeFormatter.ofPattern(pattern, locale))
     }
 
-    /** Whether a finished row can say where it was saved: a received folder always, a received file once the engine says. */
-    fun locatable(row: TransferRow): Boolean = when (tap(row)) {
-        Tap.LOCATE -> true
-        Tap.OPEN -> row.location != null
-        Tap.NONE -> false
-    }
-
     /** Where a received item was saved: the engine's [TransferRow.location], else (a folder) its place under the save root. */
     fun savedIn(row: TransferRow, rootLabel: String): String = row.location ?: "$rootLabel/Folders/${row.name}"
+
+    fun selectedCount(count: Int): List<Part> = listOf(num(count.toString()), word(" selected"))
+
+    /**
+     * The selection bar's delete button, by what the selection holds: offered for any received row
+     * (one that saved nothing discards what it kept for a resume), never for sent rows alone.
+     */
+    fun deleteLabel(plan: DeletePlan): String? = when {
+        plan.trash == 0 && plan.erase == 0 && plan.unsaved == 0 && plan.older == 0 -> null
+        plan.trash > 0 && plan.erase == 0 -> "Move to Trash"
+        plan.trash == 0 && plan.erase > 0 -> "Delete permanently"
+        else -> "Delete"
+    }
+
+    /** What deleting the selection does to each kind of row, stated before anything happens. */
+    fun planLine(plan: DeletePlan): List<Part> {
+        val clauses = listOfNotNull(
+            if (plan.trash > 0) listOf(word("move "), num(plan.trash.toString()), word(" ${items(plan.trash)} to Trash")) else null,
+            if (plan.erase > 0) listOf(word("delete "), num(plan.erase.toString()), word(" ${items(plan.erase)} for good")) else null,
+            if (plan.sent > 0) listOf(num(plan.sent.toString()), word(" sent ${items(plan.sent)} will only leave the list")) else null,
+            // Failed or cancelled rows that saved nothing: Delete also drops what they kept for a resume.
+            if (plan.unsaved > 0) listOf(num(plan.unsaved.toString()), word(" ${items(plan.unsaved)} with nothing saved will leave the list")) else null,
+            if (plan.older > 0) listOf(num(plan.older.toString()), word(" ${items(plan.older)} saved by an older Synk will stay in place")) else null,
+        )
+        val parts = clauses.flatMapIndexed { i, clause -> if (i == 0) clause else listOf(word("; ")) + clause }
+        return parts.mapIndexed { i, part -> if (i == 0) part.copy(text = part.text.replaceFirstChar { it.uppercase() }) else part }
+    }
+
+    /** The "Delete permanently?" confirmation's text: what has no Trash, and what else happens. */
+    fun eraseWarning(plan: DeletePlan): List<Part> {
+        val parts = mutableListOf(
+            num(plan.erase.toString()),
+            word(" ${items(plan.erase)} will be deleted for good: the folder ${if (plan.erase == 1) "it is" else "they are"} in has no Trash, so this cannot be undone."),
+        )
+        if (plan.trash > 0) parts += listOf(word(" "), num(plan.trash.toString()), word(" in ${DEFAULT_SAVE_ROOT} will move to the Trash."))
+        if (plan.older > 0) parts += listOf(word(" "), num(plan.older.toString()), word(" saved by an older Synk will stay in place."))
+        val listOnly = plan.sent + plan.unsaved
+        if (listOnly > 0) {
+            parts += listOf(word(" "), num(listOnly.toString()), word(" ${if (plan.unsaved == 0) "sent ${items(listOnly)}" else items(listOnly)} will only leave the list."))
+        }
+        return parts
+    }
+
+    /** The notice after a delete; null when there is nothing to say (the rows only left the list). */
+    fun deletedNotice(outcome: DeleteOutcome): List<Part>? {
+        val done = when {
+            outcome.trashed > 0 && outcome.erased > 0 ->
+                listOf(word("moved "), num(outcome.trashed.toString()), word(" to Trash, deleted "), num(outcome.erased.toString()))
+            outcome.trashed > 0 -> listOf(word("moved "), num(outcome.trashed.toString()), word(" ${items(outcome.trashed)} to Trash"))
+            outcome.erased > 0 -> listOf(word("deleted "), num(outcome.erased.toString()), word(" ${items(outcome.erased)}"))
+            else -> null
+        }
+        val failed = when (outcome.failed.size) {
+            0 -> null
+            1 -> listOf(word("could not delete ${outcome.failed[0]}"))
+            else -> listOf(num(outcome.failed.size.toString()), word(" could not be deleted"))
+        }
+        // Not "gone": its rows stay, and deleting works again once the storage is back.
+        val unavailable = when (outcome.unavailable.size) {
+            0 -> null
+            1 -> listOf(word("the storage of ${outcome.unavailable[0]} is not available"))
+            else -> listOf(word("the storage of "), num(outcome.unavailable.size.toString()), word(" items is not available"))
+        }
+        // Those rows stay; Remove from list still takes them off.
+        val noAccess = when (outcome.noAccess.size) {
+            0 -> null
+            1 -> listOf(word("Synk no longer has access to the folder of ${outcome.noAccess[0]}"))
+            else -> listOf(word("Synk no longer has access to the folder of "), num(outcome.noAccess.size.toString()), word(" items"))
+        }
+        // Their rows stay: the files are the owner's to delete in Files.
+        val older = when (outcome.older.size) {
+            0 -> null
+            1 -> listOf(word("an older Synk saved ${outcome.older[0]}, so it was left in place; delete it in Files"))
+            else -> listOf(word("an older Synk saved "), num(outcome.older.size.toString()), word(" items, so they were left in place; delete them in Files"))
+        }
+        val leftBehind = when (outcome.leftBehind.size) {
+            0 -> null
+            1 -> listOf(word("the files of ${outcome.leftBehind[0]} were left in place"))
+            else -> listOf(word("the files of "), num(outcome.leftBehind.size.toString()), word(" items were left in place"))
+        }
+        val parts = listOfNotNull(done, failed, unavailable, noAccess, leftBehind, older).flatMapIndexed { i, clause -> if (i == 0) clause else listOf(word("; ")) + clause }
+        if (parts.isEmpty()) return null
+        return parts.mapIndexed { i, part -> if (i == 0) part.copy(text = part.text.replaceFirstChar { it.uppercase() }) else part }
+    }
+
+    /** The notice when an undo could not bring everything back. */
+    fun undoIncomplete(): List<Part> = listOf(word("Some items stayed in the Trash; restore them in the Files app"))
+
+    private fun items(count: Int): String = if (count == 1) "item" else "items"
 }

@@ -16,12 +16,12 @@ object JobStore {
                 "job", job.id, flag(job.outgoing), job.state.name, job.category.name, job.files.toString(),
                 job.totalBytes.toString(), job.startedAt.toString(), job.finishedAt?.toString(), job.groupKey,
                 job.name, job.peer, job.reason, job.uri, job.source, job.note, job.place, job.location,
-                job.pendingAsk,
+                job.pendingAsk, flag(job.replaced),
             )
             for (e in job.entries) {
                 line(
                     "entry", flag(e.done), e.failed, e.progress.toString(), e.size.toString(), e.mtimeMs.toString(),
-                    flag(e.directory), flag(e.transient), e.fileKey, e.name, e.uri, flag(e.toClipboard),
+                    flag(e.directory), flag(e.transient), e.fileKey, e.name, e.uri, flag(e.toClipboard), e.saved, e.stamp,
                 )
             }
         }
@@ -65,6 +65,7 @@ object JobStore {
                             place = f[16]!!
                             location = f[17]
                             pendingAsk = f.getOrNull(18)
+                            replaced = f.getOrNull(19) == "1"
                         }.also { jobs += it }
                     }
                     "entry" -> current?.add(
@@ -81,6 +82,8 @@ object JobStore {
                             done = f[1] == "1"
                             failed = f[2]
                             progress = f[3]!!.toLong()
+                            saved = f.getOrNull(12)
+                            stamp = f.getOrNull(13)
                         },
                     )
                 }

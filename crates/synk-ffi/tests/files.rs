@@ -1330,3 +1330,114 @@ fn a_folder_of_a_thousand_files_is_sent_with_a_handful_of_files_open() {
         "all closed"
     );
 }
+
+/// Deleting a failed or cancelled row on the phone, with no PC connected, discards what it kept
+/// for a resume: a file's partial and a folder's kept member go, another file's partial stays.
+#[test]
+fn deleting_a_row_offline_discards_what_it_kept_for_a_resume() {
+    let host = TestHost::start("F13", Mode::Normal);
+    let mut phone = TestPhone::start("f13");
+    phone.pair_and_connect(&host);
+    let pc = Pc::start(&host);
+    let gate = Arc::new(AtomicU64::new(5 * MIB));
+    let group = TransferGroup {
+        key: random_key(),
+        folder: "Docs".into(),
+        files: 2,
+        bytes: 16 * MIB + 10,
+    };
+    let file_key = random_key();
+    let items = [
+        (
+            file(1, file_key, "a.pdf", gated(data(16 * MIB, 21), 0, &gate)),
+            "a.pdf",
+        ),
+        (
+            file(
+                2,
+                random_key(),
+                "big.pdf",
+                gated(data(16 * MIB, 22), 0, &gate),
+            )
+            .in_group(group.clone()),
+            "Folders/Docs/big.pdf",
+        ),
+        (
+            file(
+                3,
+                random_key(),
+                "c.pdf",
+                gated(data(16 * MIB, 23), 0, &gate),
+            ),
+            "c.pdf",
+        ),
+    ];
+    for (n, (item, path)) in (1..).zip(items) {
+        pc.send(item);
+        let id = incoming_id(&offer_of(&mut phone, path));
+        phone.wait_for(|e| {
+            matches!(e, Event::TransferProgress { transfer_id, incoming: true, done, .. } if *transfer_id == id && *done > 0)
+        });
+        if n == 2 {
+            assert!(phone.engine.stop_group(group.key, true, true));
+        } else {
+            assert!(phone.engine.stop_transfer(id, true, true));
+        }
+        assert_eq!(pc.wait_end(n), TransferState::Paused);
+    }
+    assert_eq!(phone.engine.kept_partials().len(), 3);
+    phone.engine.disconnect();
+    phone.wait_for(|e| matches!(e, Event::Disconnected { .. }));
+
+    phone.engine.discard_kept(file_key, false);
+    assert_eq!(
+        phone.engine.kept_partials().len(),
+        2,
+        "the file's partial went"
+    );
+    phone.engine.discard_kept(group.key, true);
+    assert_eq!(
+        phone.engine.kept_partials().len(),
+        1,
+        "the folder's kept member went"
+    );
+    assert_eq!(
+        std::fs::read_dir(phone.storage.partials()).unwrap().count(),
+        1,
+        "only the other file's partial is left"
+    );
+}
+
+/// What a file the PC is sending right now keeps is not discarded, even when its row is deleted
+/// at that moment, and the transfer finishes.
+#[test]
+fn discarding_leaves_a_file_being_received_alone() {
+    let host = TestHost::start("F14", Mode::Normal);
+    let mut phone = TestPhone::start("f14");
+    phone.pair_and_connect(&host);
+    let pc = Pc::start(&host);
+    let gate = Arc::new(AtomicU64::new(5 * MIB));
+    let group = TransferGroup {
+        key: random_key(),
+        folder: "Docs".into(),
+        files: 1,
+        bytes: 16 * MIB,
+    };
+    let key = random_key();
+    let doc = data(16 * MIB, 31);
+    pc.send(file(1, key, "big.pdf", gated(doc.clone(), 0, &gate)).in_group(group.clone()));
+    let id = incoming_id(&offer_of(&mut phone, "Folders/Docs/big.pdf"));
+    phone.wait_for(|e| {
+        matches!(e, Event::TransferProgress { transfer_id, incoming: true, done, .. } if *transfer_id == id && *done > 0)
+    });
+    phone.engine.discard_kept(key, false);
+    phone.engine.discard_kept(group.key, true);
+    assert_eq!(
+        phone.engine.kept_partials().len(),
+        1,
+        "the open file keeps its record"
+    );
+    gate.store(u64::MAX, Ordering::SeqCst);
+    assert_eq!(pc.wait_end(1), TransferState::Done);
+    assert!(std::fs::read(phone.storage.root.join("Folders/Docs/big.pdf")).unwrap() == doc);
+}

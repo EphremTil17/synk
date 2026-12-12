@@ -378,6 +378,16 @@ impl PhoneSink {
     }
 
     fn begin_file(&mut self, offer: &IncomingFile<'_>) -> SynkResult<(Partial, Option<Held>)> {
+        // Live before its kept partial is reopened, so discarding its row waits for this or leaves it.
+        lock(&self.shared.live).insert(offer.file_key, offer.group.map(|group| group.key));
+        let begun = self.open_file(offer);
+        if begun.is_err() {
+            lock(&self.shared.live).remove(&offer.file_key);
+        }
+        begun
+    }
+
+    fn open_file(&mut self, offer: &IncomingFile<'_>) -> SynkResult<(Partial, Option<Held>)> {
         let storage = self.storage()?;
         self.check_folder(offer, &*storage)?;
         let rel_path = rel_path(offer.placement);
@@ -442,6 +452,33 @@ impl PhoneSink {
         let path = self.shared.cache_dir.join("clipboard").join(name);
         write_atomic(&path, png)?;
         Ok(path)
+    }
+}
+
+/// Delete what is kept for a resume of the file `key`, or of every member of the folder `key`
+/// (whose name is then forgotten too): the records and their partials. Needs no link. A file
+/// open now (`Shared::live`, the PC sending it again) keeps its own, and a folder with one keeps
+/// its name.
+pub(crate) fn discard_kept(shared: &Shared, key: &[u8; 16], whole_group: bool) {
+    // Held throughout: a file is marked live before its kept partial is reopened, so it is either
+    // discarded before that or left alone.
+    let live = lock(&shared.live);
+    if whole_group && !live.values().any(|group| group.as_ref() == Some(key)) {
+        lock(&shared.groups).remove(key);
+    }
+    let Some(storage) = shared.storage() else {
+        return;
+    };
+    for (path, record) in stored(&records_dir(&shared.data_dir)) {
+        let hit = if whole_group {
+            record.group.as_ref().is_some_and(|group| group.key == *key)
+        } else {
+            record.file_key == *key
+        };
+        if hit && !live.contains_key(&record.file_key) {
+            storage.delete_partial(&record.partial);
+            let _ = std::fs::remove_file(path);
+        }
     }
 }
 
@@ -620,6 +657,7 @@ impl FileSink for PhoneSink {
                     reserved.fetch_sub(partial.reserved, Ordering::Relaxed);
                     let (id, key, size) = (partial.transfer_id, partial.file_key, partial.size);
                     let result = finish_file(partial, mtime_ms);
+                    lock(&shared.live).remove(&key);
                     if let Ok(uri) = &result {
                         lock(&shared.received).insert(key, size, uri);
                         if let Some(seen) = lock(&registry).get_mut(&id) {
@@ -634,29 +672,14 @@ impl FileSink for PhoneSink {
 
     /// Delete what is kept of the file `key`, or of every member of the folder `key`.
     fn discard(&mut self, key: &[u8; 16], whole_group: bool) {
-        if whole_group {
-            lock(&self.shared.groups).remove(key);
-        }
-        let Some(storage) = self.shared.storage() else {
-            return;
-        };
-        for (path, record) in self.stored() {
-            let hit = if whole_group {
-                record.group.as_ref().is_some_and(|group| group.key == *key)
-            } else {
-                record.file_key == *key
-            };
-            if hit {
-                storage.delete_partial(&record.partial);
-                let _ = std::fs::remove_file(path);
-            }
-        }
+        discard_kept(&self.shared, key, whole_group);
     }
 
     fn abort(&mut self, partial: Partial, keep: bool) {
         if let Partial::File(partial) = partial {
             self.reserved.fetch_sub(partial.reserved, Ordering::Relaxed);
             let FilePartial {
+                file_key,
                 file,
                 location,
                 record,
@@ -664,6 +687,7 @@ impl FileSink for PhoneSink {
                 ..
             } = partial;
             drop(file);
+            lock(&self.shared.live).remove(&file_key);
             if !keep {
                 storage.delete_partial(&location);
                 let _ = std::fs::remove_file(record);

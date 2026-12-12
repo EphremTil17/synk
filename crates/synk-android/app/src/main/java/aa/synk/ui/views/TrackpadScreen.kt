@@ -176,11 +176,13 @@ object TrackpadScreen {
         }
 
         val statusDot = GradientDrawable().apply { shape = GradientDrawable.OVAL }
-        keyBar.addView(View(ctx).apply {
-            val size = SynkTheme.dp(ctx, 7)
-            layoutParams = LinearLayout.LayoutParams(size, size)
-            background = statusDot
-        })
+        keyBar.addView(
+            View(ctx).apply {
+                val size = SynkTheme.dp(ctx, 7)
+                layoutParams = LinearLayout.LayoutParams(size, size)
+                background = statusDot
+            },
+        )
         keyBar.addView(keyInput)
         keyBar.addView(privateToggle(ctx, keyInput, onPrivateKeyboardChange))
         keyBar.addView(keyButton(ctx, R.drawable.ic_backspace, "Backspace") { keyInput.sendBackspace() })

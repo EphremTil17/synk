@@ -136,6 +136,14 @@ class MainActivity : Activity() {
         if (engineReady) showTab(Demo.tab(intent) ?: currentTab)
     }
 
+    // Back ends selecting on the Files tab before it leaves the app.
+    @Suppress("OVERRIDE_DEPRECATION")
+    override fun onBackPressed() {
+        if (::contentContainer.isInitialized && (contentContainer.getChildAt(0) as? FilesView)?.endSelection() == true) return
+        @Suppress("DEPRECATION")
+        super.onBackPressed()
+    }
+
     override fun onSaveInstanceState(outState: Bundle) {
         super.onSaveInstanceState(outState)
         outState.putString(STATE_TAB, currentTab.name)
@@ -298,22 +306,26 @@ class MainActivity : Activity() {
         // The mark's strokes sit inside a padded 108-unit canvas; the margins pull the visible
         // glyph flush with the page edge and a normal gap from the wordmark. Sized in sp, like
         // the wordmark, so the two scale together with the font size.
-        brandRow.addView(ImageView(this).apply {
-            setImageResource(R.drawable.ic_synk_mark)
-            importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO
-            val box = sp(BRAND_MARK_BOX_SP)
-            layoutParams = LinearLayout.LayoutParams(box, box).apply {
-                marginStart = -sp(9)
-                marginEnd = -sp(2)
-            }
-        })
-        brandRow.addView(TextView(this).apply {
-            text = "Synk"
-            textSize = 30f
-            typeface = SynkTheme.fontBold(this@MainActivity)
-            includeFontPadding = false
-            setTextColor(SynkTheme.TEXT_PRIMARY)
-        })
+        brandRow.addView(
+            ImageView(this).apply {
+                setImageResource(R.drawable.ic_synk_mark)
+                importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO
+                val box = sp(BRAND_MARK_BOX_SP)
+                layoutParams = LinearLayout.LayoutParams(box, box).apply {
+                    marginStart = -sp(9)
+                    marginEnd = -sp(2)
+                }
+            },
+        )
+        brandRow.addView(
+            TextView(this).apply {
+                text = "Synk"
+                textSize = 30f
+                typeface = SynkTheme.fontBold(this@MainActivity)
+                includeFontPadding = false
+                setTextColor(SynkTheme.TEXT_PRIMARY)
+            },
+        )
         statusDot = View(this).apply {
             val size = SynkTheme.dp(this@MainActivity, 7)
             layoutParams = LinearLayout.LayoutParams(size, size).apply {

@@ -58,18 +58,20 @@ object PairingSheet {
             sasCode
         }
 
-        card.addView(SynkTheme.text(ctx, spaced, 28f, SynkTheme.fontSemiBold(ctx), SynkTheme.TEXT_PRIMARY, 1.2f).apply {
-            fontFeatureSettings = "tnum"
-            letterSpacing = 0.14f
-            gravity = Gravity.CENTER
-            setPadding(SynkTheme.dp(ctx, 12), SynkTheme.dp(ctx, 16), SynkTheme.dp(ctx, 12), SynkTheme.dp(ctx, 16))
-            background = SynkTheme.roundedBox(
-                fillColor = SynkTheme.BG_CANVAS,
-                strokeColor = SynkTheme.BORDER_SUBTLE,
-                radiusPx = SynkTheme.dp(ctx, SynkTheme.RADIUS_CONTROL_DP).toFloat(),
-                strokePx = SynkTheme.dp(ctx, 1),
-            )
-        })
+        card.addView(
+            SynkTheme.text(ctx, spaced, 28f, SynkTheme.fontSemiBold(ctx), SynkTheme.TEXT_PRIMARY, 1.2f).apply {
+                fontFeatureSettings = "tnum"
+                letterSpacing = 0.14f
+                gravity = Gravity.CENTER
+                setPadding(SynkTheme.dp(ctx, 12), SynkTheme.dp(ctx, 16), SynkTheme.dp(ctx, 12), SynkTheme.dp(ctx, 16))
+                background = SynkTheme.roundedBox(
+                    fillColor = SynkTheme.BG_CANVAS,
+                    strokeColor = SynkTheme.BORDER_SUBTLE,
+                    radiusPx = SynkTheme.dp(ctx, SynkTheme.RADIUS_CONTROL_DP).toFloat(),
+                    strokePx = SynkTheme.dp(ctx, 1),
+                )
+            },
+        )
 
         val actions = LinearLayout(ctx).apply {
             orientation = LinearLayout.HORIZONTAL

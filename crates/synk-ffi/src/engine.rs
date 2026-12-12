@@ -316,6 +316,9 @@ pub(crate) struct Shared {
     pub files_enabled: AtomicBool,
     /// The folder each unfinished folder transfer from the PC landed in.
     pub groups: Mutex<Groups>,
+    /// Incoming files open now, by file key, with their folder transfer's key: what is kept for
+    /// them is never discarded (`incoming::discard_kept`).
+    pub live: Mutex<HashMap<[u8; 16], Option<[u8; 16]>>>,
     /// Files committed in the last 7 days, so one offered again is not saved twice.
     pub received: Mutex<Received>,
     /// Where received files go and sent files come from; set by Kotlin at start.
@@ -677,6 +680,7 @@ impl Engine {
             receive_enabled: AtomicBool::new(true),
             files_enabled: AtomicBool::new(true),
             groups: Mutex::new(Groups::load(data_dir.join("transfers").join("groups.txt"))),
+            live: Mutex::new(HashMap::new()),
             received: Mutex::new(Received::load(
                 data_dir.join("transfers").join("received.txt"),
             )),
@@ -862,6 +866,13 @@ impl Engine {
     /// still land in its folder (for 7 days), and its name is free for a new folder.
     pub fn finish_group(&self, key: [u8; 16]) {
         lock(&self.shared.groups).finish(&key);
+    }
+
+    /// Delete what is kept for a resume of the file `key` (of every member of the folder `key`
+    /// when `whole_group`), connected or not: the user deleted its failed or cancelled row. A file
+    /// the PC is sending again right now keeps its own.
+    pub fn discard_kept(&self, key: [u8; 16], whole_group: bool) {
+        incoming::discard_kept(&self.shared, &key, whole_group);
     }
 
     /// Where every partial kept for a resume is, so the platform keeps access to those places.
@@ -1205,18 +1216,19 @@ mod tests {
         assert_eq!((right.buttons, right.press), (0b010, [1, 1, 1]));
     }
 
+    /// Each packet is read as it is sent: Linux's default receive buffer holds only a few hundred
+    /// small datagrams, so 513 unread ones would be dropped there.
     #[test]
     fn press_counters_wrap_at_256_and_bits_above_the_mask_are_ignored() {
         let (pointer, rx, mut opener) = pointer_pair();
         for _ in 0..256 {
             pointer.set_buttons(0b001);
+            next(&rx, &mut opener);
             pointer.set_buttons(0);
+            next(&rx, &mut opener);
         }
         pointer.set_buttons(0b1000_0001);
-        let mut last = InputState::default();
-        for _ in 0..513 {
-            last = next(&rx, &mut opener);
-        }
+        let last = next(&rx, &mut opener);
         assert_eq!((last.buttons, last.press[0]), (1, 1));
     }
 

@@ -62,6 +62,12 @@ class Entry(
     var done = false
     var failed: String? = null
 
+    /** Where an incoming file was saved once done: its own URI, which deleting goes by. */
+    var saved: String? = null
+
+    /** A picked folder's saved document as it was then, "size:last modified"; null otherwise. */
+    var stamp: String? = null
+
     /** Verified bytes; the size once done. */
     var progress = 0L
 
@@ -109,7 +115,7 @@ class Job(
     var state = TransferState.QUEUED
     var reason: String? = null
 
-    /** Where a received file was saved. */
+    /** Where a received file was saved; for a folder, its directory's document (set by the hub). */
     var uri: String? = null
 
     /** Shown when there is no [reason], such as where a received file ended up instead. */
@@ -130,6 +136,12 @@ class Job(
 
     /** An incoming row's request for the PC, waiting for a connection (saved); null when none. */
     var pendingAsk: String? = null
+
+    /**
+     * A newer save took a received row's place (its picked folder document, whose ID is its path,
+     * or its folder): what is there now is not this row's, and deleting never touches it (saved).
+     */
+    var replaced = false
 
     val folder: Boolean get() = groupKey.isNotEmpty()
 
@@ -445,7 +457,9 @@ class TransferBook(
             jobs.add(0, it)
             trim()
         }
-        val entry = job.entry(fileKey) ?: Entry(name, "", size, 0L, directory, fileKey).also(job::add)
+        // A folder member keeps its path inside the folder, so deleting knows its directories.
+        val entryName = if (groupKey.isEmpty()) name else path.removePrefix("Folders/$groupFolder").removePrefix("/")
+        val entry = job.entry(fileKey) ?: Entry(entryName, "", size, 0L, directory, fileKey).also(job::add)
         job.update(entry) {
             done = false
             failed = null
@@ -459,7 +473,8 @@ class TransferBook(
         job.reason = null
         job.note = null
         job.finishedAt = null
-        job.uri = null
+        // A folder's directory stays where it is while its files come.
+        if (!job.folder) job.uri = null
         job.location = null
         onChange(job)
     }
@@ -486,9 +501,10 @@ class TransferBook(
 
     /**
      * A transfer started or ended. [state] is `active`, `paused`, `done`, `failed` or `cancelled`;
-     * [uri] is where a received file went. Returns its row, or null when it is not the book's.
+     * [uri] is where a received file went, and [stamp] what a picked folder's document was then.
+     * Returns its row, or null when it is not the book's.
      */
-    fun onStatus(incoming: Boolean, transferId: Long, state: String, reason: String, byPeer: Boolean, uri: String): Job? {
+    fun onStatus(incoming: Boolean, transferId: Long, state: String, reason: String, byPeer: Boolean, uri: String, stamp: String = ""): Job? {
         val key = !incoming to transferId
         // The engine's own report of a pause made here changes nothing more.
         if (pausing.remove(key) != null) return null
@@ -507,8 +523,14 @@ class TransferBook(
                 job.update(entry) {
                     done = true
                     progress = size
+                    if (uri.isNotEmpty()) {
+                        // An "already received" answer names the same file with no new stamp: keep the recorded one.
+                        if (saved != uri || stamp.isNotEmpty()) this.stamp = stamp.ifEmpty { null }
+                        saved = uri
+                    }
                 }
-                if (uri.isNotEmpty()) job.uri = if (job.folder) null else uri
+                if (uri.isNotEmpty() && !job.folder) job.uri = uri
+                if (uri.isNotEmpty() && !job.outgoing) supersede(job, uri)
             }
             "failed" -> if (job.outgoing && !byPeer && reason == DISCONNECTED) {
                 wait(job)
@@ -543,10 +565,8 @@ class TransferBook(
             TransferAction.RETRY -> if (job.state == TransferState.FAILED || job.state == TransferState.CANCELLED) {
                 if (job.outgoing) restart(job) else askPc(job, "retry")
             }
-            TransferAction.REMOVE -> if (job.finished) {
-                jobs.remove(job)
-                onChange(null)
-                onDropped(listOf(job))
+            TransferAction.REMOVE -> {
+                remove(listOf(id))
                 return
             }
         }
@@ -555,7 +575,53 @@ class TransferBook(
 
     /** Removes done, failed and cancelled rows. */
     fun clearFinished() {
-        val gone = jobs.filter { it.finished }
+        drop(jobs.filter { it.finished })
+    }
+
+    /** Removes the finished rows among [ids] and returns them. */
+    fun remove(ids: Collection<String>): List<Job> {
+        val wanted = ids.toSet()
+        return jobs.filter { it.finished && it.id in wanted }.also(::drop)
+    }
+
+    /**
+     * Puts rows that left the list (a delete that was undone) back where they were: the list is
+     * newest first, and row numbers count up. A full list makes room by dropping other rows.
+     */
+    fun putBack(back: List<Job>) {
+        for (job in back) {
+            if (job(job.id) != null) continue
+            val number = rowNumber(job.id)
+            val at = jobs.indexOfFirst { rowNumber(it.id) < number }
+            jobs.add(if (at < 0) jobs.size else at, job)
+            onChange(job)
+        }
+        trim(keep = back.toSet())
+    }
+
+    /**
+     * [saver] just saved a file at [uri]: a picked folder's document ID is its path, so another
+     * single-file row whose file was there now names [saver]'s file, and a folder that lands in
+     * another folder row's folder (same save root) was free only because that one was gone.
+     * Either is marked [Job.replaced]. Download/Synk entries have IDs never reused, so only a
+     * folder can take another's place there.
+     */
+    private fun supersede(saver: Job, uri: String) {
+        for (other in jobs) {
+            if (other === saver || other.outgoing || other.replaced) continue
+            val took = if (saver.folder) {
+                other.folder && other.place == saver.place && SaveStore.sameRoot(other.uri, uri)
+            } else {
+                !other.folder && (other.uri == uri || other.entries.any { it.saved == uri })
+            }
+            if (took) {
+                other.replaced = true
+                onChange(other)
+            }
+        }
+    }
+
+    private fun drop(gone: List<Job>) {
         if (gone.isEmpty()) return
         jobs.removeAll(gone.toSet())
         onChange(null)
@@ -691,11 +757,11 @@ class TransferBook(
 
     private fun newRowId(): String = "t-${nextRow++}"
 
-    /** Keep at most [MAX_ROWS], dropping the oldest finished rows first. */
-    private fun trim() {
+    /** Keep at most [MAX_ROWS], dropping the oldest finished rows first, but none of [keep]. */
+    private fun trim(keep: Set<Job> = emptySet()) {
         val dropped = ArrayList<Job>()
         while (jobs.size > MAX_ROWS) {
-            val oldest = jobs.lastOrNull { it.finished } ?: break
+            val oldest = jobs.lastOrNull { it.finished && it !in keep } ?: break
             jobs.remove(oldest)
             dropped += oldest
         }
@@ -712,6 +778,9 @@ class TransferBook(
         const val ASKED = "Asked the PC to send it again"
         const val GONE = "This phone no longer has it"
         const val ALREADY_SENT = "It was already sent"
+
+        /** A row's number: ids count up, newest highest. */
+        fun rowNumber(id: String): Long = id.substringAfter('-').toLongOrNull() ?: 0L
 
         /** A received row's location as people read it: [root] and the row's [place] under it. */
         fun locationOf(root: String, place: String): String = listOf(root, place).filter { it.isNotEmpty() }.joinToString("/")

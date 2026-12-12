@@ -1,6 +1,11 @@
 package aa.synk.ui
 
 import aa.synk.files.Category
+import aa.synk.files.DeleteOutcome
+import aa.synk.files.DeletePlan
+import aa.synk.files.Deleter
+import aa.synk.files.Fate
+import aa.synk.files.SaveStore
 import aa.synk.files.TransferAction
 import aa.synk.files.TransferHub
 import aa.synk.files.TransferRow
@@ -13,7 +18,7 @@ import android.os.Looper
 /**
  * Debug builds only: a stand-in transfer hub filled with representative rows, so every state of
  * the Files tab can be screenshotted without a PC. Started with
- * `adb shell am start -n aa.synk.debug/aa.synk.ui.MainActivity --es synk.demo busy` (or history, long, empty,
+ * `adb shell am start -n aa.wirebird.synk.debug/aa.synk.ui.MainActivity --es synk.demo busy` (or history, long, empty,
  * live; live keeps the running rows moving) and optionally `--es synk.demo.tab settings`.
  */
 object Demo {
@@ -72,7 +77,7 @@ object Demo {
         row("a6", "Synk-setup-0.3.0.msi", Category.PROGRAMS, TransferState.CANCELLED, false, 14 * MB, 3 * MB, reason = "Cancelled on the PC", startedAt = now - 1200, finishedAt = now - 1190),
         row(
             "a7", "Photos 2024", Category.FOLDERS, TransferState.DONE, false, 1_900 * MB, files = 19,
-            uri = Uri.parse("content://com.android.externalstorage.documents/tree/primary%3ADownload%2FSynk%2FFolders%2FPhotos%202024"),
+            uri = Uri.parse("content://com.android.externalstorage.documents/document/primary%3ADownload%2FSynk%2FFolders%2FPhotos%202024"),
             location = locationOf("Photos 2024", Category.FOLDERS),
             startedAt = now - 1500, finishedAt = now - 1400,
         ),
@@ -98,7 +103,7 @@ object Demo {
             if (failed) TransferState.FAILED else TransferState.DONE,
             outgoing = i % 2 == 0, total = size,
             reason = if (failed) "Connection lost" else null,
-            uri = if (received) Uri.parse("content://aa.synk.demo/h$i") else null,
+            uri = if (received) Uri.parse("content://media/external_primary/downloads/${900 + i}") else null,
             location = if (received) locationOf(name, category) else null,
             startedAt = finished - 30, finishedAt = finished,
         )
@@ -110,8 +115,14 @@ object Demo {
             TransferState.ACTIVE, true, 41 * GB, 12 * GB, 12_408, 104_857_600, 17_000, startedAt = now - 60,
         ),
         row(
-            "l2", "A very long file name that a camera app would never pick but a person might, final (3).mov",
-            Category.VIDEOS, TransferState.PAUSED, false, 1023 * MB, 1022 * MB, startedAt = now - 90,
+            "l2",
+            "A very long file name that a camera app would never pick but a person might, final (3).mov",
+            Category.VIDEOS,
+            TransferState.PAUSED,
+            false,
+            1023 * MB,
+            1022 * MB,
+            startedAt = now - 90,
         ),
         row(
             "l3", "Installer with an unusually long product name and version 10.24.1023.4096.exe", Category.PROGRAMS,
@@ -119,14 +130,23 @@ object Demo {
             reason = "Phone storage is full: free 2.4 GB in Settings > Storage, then retry", startedAt = now - 300, finishedAt = now - 200,
         ),
         row(
-            "l4", "Quarterly-report-with-a-name-that-has-no-spaces-at-all-anywhere-in-it.xlsx", Category.DOCUMENTS,
-            TransferState.QUEUED, true, 2_400_000, reason = "Waiting for Studio PC with a very long device name", startedAt = now - 20,
+            "l4",
+            "Quarterly-report-with-a-name-that-has-no-spaces-at-all-anywhere-in-it.xlsx",
+            Category.DOCUMENTS,
+            TransferState.QUEUED,
+            true,
+            2_400_000,
+            reason = "Waiting for Studio PC with a very long device name",
+            startedAt = now - 20,
         ),
     )
 
     /** Acts on its own rows like the engine would, and with [ticking] moves running rows four times a second while watched. */
     private class DemoHub(private val list: MutableList<TransferRow>, private val ticking: Boolean) : TransferHub {
         private val main = Handler(Looper.getMainLooper())
+
+        // The rows the last delete moved to the Trash, with where they were.
+        private var trashed: List<Pair<Int, TransferRow>> = emptyList()
         private val tick = object : Runnable {
             override fun run() {
                 list.toList().filter { it.state == TransferState.ACTIVE }.forEach { row ->
@@ -177,6 +197,41 @@ object Demo {
         override fun clearFinished() {
             list.removeAll { it.state == TransferState.DONE || it.state == TransferState.FAILED || it.state == TransferState.CANCELLED }
             listener?.invoke(null)
+        }
+
+        override fun remove(ids: Collection<String>) {
+            list.removeAll(finished(ids))
+            listener?.invoke(null)
+        }
+
+        override fun planDelete(ids: Collection<String>): DeletePlan = Deleter.plan(finished(ids).map { it.outgoing to fate(it) })
+
+        override fun delete(ids: Collection<String>, done: (DeleteOutcome) -> Unit) {
+            val gone = finished(ids)
+            trashed = gone.filter { fate(it) == Fate.TRASH }.map { list.indexOf(it) to it }
+            list.removeAll(gone)
+            listener?.invoke(null)
+            done(DeleteOutcome(trashed.size, gone.count { fate(it) == Fate.ERASE }, emptyList()))
+        }
+
+        override fun undoTrash(done: (Boolean) -> Unit) {
+            trashed.forEach { (at, row) -> list.add(at.coerceAtMost(list.size), row) }
+            trashed = emptyList()
+            listener?.invoke(null)
+            done(true)
+        }
+
+        override fun containingFolder(id: String): Uri? = null
+
+        private fun finished(ids: Collection<String>) = list.filter { it.id in ids && it.state != TransferState.ACTIVE && it.state != TransferState.PAUSED && it.state != TransferState.QUEUED }
+
+        private fun fate(row: TransferRow): Fate {
+            val uri = row.uri?.toString()
+            return when {
+                row.outgoing || row.state != TransferState.DONE || uri == null -> Fate.LIST
+                SaveStore.inDownloads(uri) -> Fate.TRASH
+                else -> Fate.ERASE
+            }
         }
 
         override var saveTree: Uri? = null

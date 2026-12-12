@@ -19,8 +19,10 @@ class ProcessTextActivity : Activity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
 
-        val selected = (intent?.getCharSequenceExtra(Intent.EXTRA_PROCESS_TEXT)?.toString()
-            ?: intent?.takeIf { it.action == Intent.ACTION_VIEW }?.dataString)?.trim()
+        val selected = (
+            intent?.getCharSequenceExtra(Intent.EXTRA_PROCESS_TEXT)?.toString()
+                ?: intent?.takeIf { it.action == Intent.ACTION_VIEW }?.dataString
+            )?.trim()
         if (!selected.isNullOrEmpty()) {
             val app = application as SynkApp
             if (app.ensureEngine()) {

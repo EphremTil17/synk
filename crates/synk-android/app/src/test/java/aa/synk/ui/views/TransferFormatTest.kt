@@ -1,6 +1,8 @@
 package aa.synk.ui.views
 
 import aa.synk.files.Category
+import aa.synk.files.DeleteOutcome
+import aa.synk.files.DeletePlan
 import aa.synk.files.TransferAction
 import aa.synk.files.TransferRow
 import aa.synk.files.TransferState
@@ -121,14 +123,14 @@ class TransferFormatTest {
         assertEquals(listOf(TransferAction.RESUME, TransferAction.CANCEL), TransferFormat.actions(TransferState.PAUSED))
         assertEquals(listOf(TransferAction.RETRY, TransferAction.REMOVE), TransferFormat.actions(TransferState.FAILED))
         assertEquals(listOf(TransferAction.RETRY, TransferAction.REMOVE), TransferFormat.actions(TransferState.CANCELLED))
-        // Done rows carry no buttons: a tap opens, a long press removes.
+        // Done rows carry no buttons: a tap opens, a long press selects.
         assertTrue(TransferFormat.actions(TransferState.DONE).isEmpty())
     }
 
     @Test
-    fun onlyAFinishedReceivedRowOpensOnTap() {
+    fun onlyAFinishedReceivedRowOpensOnTapAndAFolderOpensInTheFilesApp() {
         assertEquals(TransferFormat.Tap.OPEN, TransferFormat.tap(row(TransferState.DONE, outgoing = false)))
-        assertEquals(TransferFormat.Tap.LOCATE, TransferFormat.tap(row(TransferState.DONE, outgoing = false, category = Category.FOLDERS)))
+        assertEquals(TransferFormat.Tap.BROWSE, TransferFormat.tap(row(TransferState.DONE, outgoing = false, category = Category.FOLDERS)))
         assertEquals(TransferFormat.Tap.NONE, TransferFormat.tap(row(TransferState.DONE, outgoing = true)))
         assertEquals(TransferFormat.Tap.NONE, TransferFormat.tap(row(TransferState.ACTIVE, outgoing = false)))
         assertEquals(TransferFormat.Tap.NONE, TransferFormat.tap(row(TransferState.FAILED, outgoing = false)))
@@ -173,12 +175,110 @@ class TransferFormatTest {
     }
 
     @Test
-    fun aReceivedFileOffersItsPlaceOnlyOnceTheEngineGivesIt() {
-        assertTrue(TransferFormat.locatable(row(TransferState.DONE, outgoing = false, category = Category.FOLDERS)))
-        assertTrue(TransferFormat.locatable(row(TransferState.DONE, outgoing = false, location = "Download/Synk/Videos/a.mp4")))
-        assertFalse(TransferFormat.locatable(row(TransferState.DONE, outgoing = false)))
-        assertFalse(TransferFormat.locatable(row(TransferState.DONE, outgoing = true, location = "x")))
-        assertFalse(TransferFormat.locatable(row(TransferState.FAILED, outgoing = false, location = "x")))
+    fun onlyDoneFailedAndCancelledRowsCanBeSelected() {
+        // P6: a paused row counts as in progress; it is cancelled first.
+        assertEquals(
+            setOf(TransferState.DONE, TransferState.FAILED, TransferState.CANCELLED),
+            TransferState.entries.filter { TransferFormat.selectable(it) }.toSet(),
+        )
+    }
+
+    @Test
+    fun showInFolderIsForOneReceivedItemThatWasSaved() {
+        assertTrue(TransferFormat.showsFolder(row(TransferState.DONE, outgoing = false)))
+        assertTrue(TransferFormat.showsFolder(row(TransferState.DONE, outgoing = false, category = Category.FOLDERS)))
+        assertFalse(TransferFormat.showsFolder(row(TransferState.DONE, outgoing = true)))
+        assertFalse(TransferFormat.showsFolder(row(TransferState.FAILED, outgoing = false)))
+    }
+
+    @Test
+    fun theBarNamesTheDeleteByWhereTheItemsAre() {
+        assertEquals("Move to Trash", TransferFormat.deleteLabel(DeletePlan(3, 0, 2, 0)))
+        assertEquals("Delete permanently", TransferFormat.deleteLabel(DeletePlan(0, 2, 0, 1)))
+        assertEquals("Delete", TransferFormat.deleteLabel(DeletePlan(1, 1, 0, 0)))
+        // Sent rows only: Remove from list is the only action.
+        assertNull(TransferFormat.deleteLabel(DeletePlan(0, 0, 2, 0)))
+        // A failed or cancelled received row that saved nothing: Delete discards what it kept.
+        assertEquals("Delete", TransferFormat.deleteLabel(DeletePlan(0, 0, 0, 1)))
+        assertEquals("Delete", TransferFormat.deleteLabel(DeletePlan(0, 0, 1, 1)))
+        assertEquals("Move to Trash", TransferFormat.deleteLabel(DeletePlan(2, 0, 0, 1)))
+        // Only items saved by an older Synk: Delete is offered, and says what stays.
+        assertEquals("Delete", TransferFormat.deleteLabel(DeletePlan(0, 0, 0, 0, older = 1)))
+        assertEquals("1 item saved by an older Synk will stay in place", text(TransferFormat.planLine(DeletePlan(0, 0, 0, 0, older = 1))))
+    }
+
+    @Test
+    fun aMixedSelectionSaysWhatHappensToEachBeforeAnythingDoes() {
+        // P2: 3 received and 2 sent.
+        assertEquals("Move 3 items to Trash; 2 sent items will only leave the list", text(TransferFormat.planLine(DeletePlan(3, 0, 2, 0))))
+        assertEquals("Move 1 item to Trash", text(TransferFormat.planLine(DeletePlan(1, 0, 0, 0))))
+        assertEquals("Delete 2 items for good", text(TransferFormat.planLine(DeletePlan(0, 2, 0, 0))))
+        assertEquals("1 sent item will only leave the list", text(TransferFormat.planLine(DeletePlan(0, 0, 1, 0))))
+        // Failed or cancelled received rows that saved nothing leave too (Delete drops what they kept).
+        assertEquals(
+            "Move 1 item to Trash; delete 1 item for good; 1 sent item will only leave the list; 2 items with nothing saved will leave the list",
+            text(TransferFormat.planLine(DeletePlan(1, 1, 1, 2))),
+        )
+        // Counts are numbers, in mono.
+        assertTrue(TransferFormat.planLine(DeletePlan(3, 0, 2, 0)).filter { it.mono }.map { it.text } == listOf("3", "2"))
+    }
+
+    @Test
+    fun deletingForGoodWarnsThatThereIsNoTrash() {
+        // P4: a picked folder.
+        assertEquals(
+            "2 items will be deleted for good: the folder they are in has no Trash, so this cannot be undone.",
+            text(TransferFormat.eraseWarning(DeletePlan(0, 2, 0, 0))),
+        )
+        assertEquals(
+            "1 item will be deleted for good: the folder it is in has no Trash, so this cannot be undone. " +
+                "2 in Download/Synk will move to the Trash. 1 sent item will only leave the list.",
+            text(TransferFormat.eraseWarning(DeletePlan(2, 1, 1, 0))),
+        )
+    }
+
+    @Test
+    fun theNoticeCountsWhatWentAndNamesWhatCouldNot() {
+        assertEquals("Moved 3 items to Trash", text(TransferFormat.deletedNotice(DeleteOutcome(3, 0, emptyList()))!!))
+        assertEquals("Moved 1 item to Trash", text(TransferFormat.deletedNotice(DeleteOutcome(1, 0, emptyList()))!!))
+        assertEquals("Deleted 2 items", text(TransferFormat.deletedNotice(DeleteOutcome(0, 2, emptyList()))!!))
+        assertEquals("Moved 2 to Trash, deleted 1", text(TransferFormat.deletedNotice(DeleteOutcome(2, 1, emptyList()))!!))
+        assertEquals("Moved 1 item to Trash; could not delete a.jpg", text(TransferFormat.deletedNotice(DeleteOutcome(1, 0, listOf("a.jpg")))!!))
+        assertEquals("Could not delete a.jpg", text(TransferFormat.deletedNotice(DeleteOutcome(0, 0, listOf("a.jpg")))!!))
+        assertEquals("2 could not be deleted", text(TransferFormat.deletedNotice(DeleteOutcome(0, 0, listOf("a", "b")))!!))
+        // P5 and sent rows: rows that only left the list need no notice.
+        assertNull(TransferFormat.deletedNotice(DeleteOutcome(0, 0, emptyList())))
+        // Storage that does not answer is not "gone": its rows stay, and the notice says why.
+        assertEquals("The storage of a.jpg is not available", text(TransferFormat.deletedNotice(DeleteOutcome(0, 0, emptyList(), listOf("a.jpg")))!!))
+        assertEquals(
+            "Moved 1 item to Trash; the storage of 2 items is not available",
+            text(TransferFormat.deletedNotice(DeleteOutcome(1, 0, emptyList(), listOf("a", "b")))!!),
+        )
+        // R5: Synk gave the folder's access back; Remove from list still works.
+        assertEquals(
+            "Synk no longer has access to the folder of a.jpg",
+            text(TransferFormat.deletedNotice(DeleteOutcome(0, 0, emptyList(), noAccess = listOf("a.jpg")))!!),
+        )
+        // A picked folder's file saved by 0.3.0: left in place, its row stays.
+        assertEquals(
+            "An older Synk saved a.pdf, so it was left in place; delete it in Files",
+            text(TransferFormat.deletedNotice(DeleteOutcome(0, 0, emptyList(), older = listOf("a.pdf")))!!),
+        )
+        assertEquals(
+            "Moved 1 item to Trash; an older Synk saved 2 items, so they were left in place; delete them in Files",
+            text(TransferFormat.deletedNotice(DeleteOutcome(1, 0, emptyList(), older = listOf("a", "b")))!!),
+        )
+        // R4: a row from before 0.4.0 whose files Synk could not tell were its own.
+        assertEquals(
+            "Moved 1 item to Trash; the files of Trip were left in place",
+            text(TransferFormat.deletedNotice(DeleteOutcome(1, 0, emptyList(), leftBehind = listOf("Trip")))!!),
+        )
+    }
+
+    @Test
+    fun theCountIsANumberThenWords() {
+        assertEquals("12 selected", text(TransferFormat.selectedCount(12)))
+        assertTrue(TransferFormat.selectedCount(12).first().mono)
     }
 
     @Test

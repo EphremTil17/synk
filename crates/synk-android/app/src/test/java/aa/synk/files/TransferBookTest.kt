@@ -421,6 +421,134 @@ class TransferBookTest {
     }
 
     @Test
+    fun removingManyRowsTakesOnlyFinishedOnesAndHandsThemBack() {
+        connect()
+        val done = book.addSend("a", Category.OTHER, "", listOf(file("a")))
+        val running = book.addSend("b", Category.OTHER, "", listOf(file("b")))
+        val failed = book.addSend("c", Category.OTHER, "", listOf(file("c")))
+        book.onStatus(false, 100L, "done", "", true, "")
+        book.onStatus(false, 102L, "failed", "could not read the file", false, "")
+        changes.clear()
+        val removed = book.remove(listOf(done.id, running.id, failed.id, "t-404"))
+        assertEquals(listOf(failed.id, done.id), removed.map { it.id })
+        assertEquals("one change for the lot", listOf<String?>(null), changes)
+        assertEquals(listOf(failed.id, done.id), dropped)
+        assertEquals(listOf(running.id), book.rows().map { it.id })
+        assertTrue("nothing left the list", book.remove(listOf(running.id)).isEmpty())
+    }
+
+    @Test
+    fun undoneRowsGoBackWhereTheyWereAmongRowsAddedSince() {
+        connect()
+        val jobs = (1..4).map { book.addSend("f$it", Category.OTHER, "", listOf(file("f$it"))) }
+        jobs.forEach { book.onStatus(false, engine.sent.first { s -> s.name == it.name }.transferId, "done", "", true, "") }
+        val removed = book.remove(listOf(jobs[0].id, jobs[2].id))
+        val later = book.addSend("later", Category.OTHER, "", listOf(file("later")))
+        book.putBack(removed)
+        assertEquals(listOf(later.id, jobs[3].id, jobs[2].id, jobs[1].id, jobs[0].id), book.rows().map { it.id })
+        book.putBack(removed)
+        assertEquals("a row already back is not doubled", 5, book.rows().size)
+    }
+
+    @Test
+    fun aSavedFileRecordsWhereAndWhatItWasAndAFolderMemberKeepsItsPathInTheFolder() {
+        connect()
+        book.onIncoming(7L, "fk", false, "x.jpg", "x.jpg", Category.PICTURES, 3L, 0L, "", "", 0L, 0L)
+        book.onStatus(true, 7L, "done", "", false, "content://tree/document/x", "3:111")
+        val single = book.jobs().first().entries.single()
+        assertEquals("content://tree/document/x", single.saved)
+        assertEquals("3:111", single.stamp)
+
+        book.onIncoming(8L, "f1", false, "b.txt", "Folders/Trip (2)/sub/b.txt", Category.FOLDERS, 3L, 0L, "g", "Trip (2)", 1L, 3L)
+        book.onIncoming(9L, "d0", true, "Trip (2)", "Folders/Trip (2)", Category.FOLDERS, 0L, 0L, "g", "Trip (2)", 1L, 3L)
+        book.onStatus(true, 8L, "done", "", false, "content://media/5")
+        val folder = book.jobs().first()
+        assertEquals("the folder itself has no path in it", listOf("sub/b.txt", ""), folder.entries.map { it.name })
+        assertEquals("content://media/5", folder.entries[0].saved)
+        assertNull(folder.entries[0].stamp)
+        assertNull("a member's own URI is not the folder's", folder.uri)
+    }
+
+    @Test
+    fun aNewerSaveAtAnOlderRowsPathOrFolderMarksThatRowReplaced() {
+        connect()
+        val doc = "content://com.android.externalstorage.documents/tree/primary%3ADocs/document/primary%3ADocs%2Fa.pdf"
+        book.onIncoming(1L, "ka", false, "a.pdf", "a.pdf", Category.DOCUMENTS, 3L, 0L, "", "", 0L, 0L)
+        book.onStatus(true, 1L, "done", "", false, doc, "3:111")
+        val older = book.jobs().first()
+        // A Download/Synk entry: its ID is never reused, so it replaces nothing.
+        book.onIncoming(2L, "kb", false, "a.pdf", "a.pdf", Category.DOCUMENTS, 3L, 0L, "", "", 0L, 0L)
+        book.onStatus(true, 2L, "done", "", false, "content://media/external_primary/downloads/7", "")
+        assertFalse(older.replaced)
+        book.onIncoming(3L, "kc", false, "a.pdf", "a.pdf", Category.DOCUMENTS, 3L, 0L, "", "", 0L, 0L)
+        changes.clear()
+        book.onStatus(true, 3L, "done", "", false, doc, "3:111")
+        assertTrue("the same document saved again", older.replaced)
+        assertTrue("and the change is heard, so it is saved", older.id in changes)
+        assertFalse(book.jobs().first().replaced)
+
+        // Folders: a new one in the same folder of Download/Synk replaces the old; one in a picked folder does not.
+        book.onIncoming(4L, "f1", false, "x", "Folders/Trip/x", Category.FOLDERS, 3L, 0L, "g1", "Trip", 1L, 3L)
+        book.onStatus(true, 4L, "done", "", false, "content://media/external_primary/downloads/8", "")
+        val trip = book.jobs().first().apply { uri = "content://com.android.externalstorage.documents/document/primary%3ADownload%2FSynk%2FFolders%2FTrip" }
+        book.onIncoming(5L, "f2", false, "y", "Folders/Trip/y", Category.FOLDERS, 3L, 0L, "g2", "Trip", 1L, 3L)
+        book.onStatus(true, 5L, "done", "", false, "content://com.android.externalstorage.documents/tree/primary%3ADocs/document/primary%3ADocs%2FFolders%2FTrip%2Fy", "3:1")
+        assertFalse("another save root", trip.replaced)
+        book.onIncoming(6L, "f3", false, "z", "Folders/Trip/z", Category.FOLDERS, 3L, 0L, "g3", "Trip", 1L, 3L)
+        book.onStatus(true, 6L, "done", "", false, "content://media/external_primary/downloads/9", "")
+        assertTrue(trip.replaced)
+    }
+
+    @Test
+    fun anAlreadyReceivedAnswerKeepsTheRecordedStamp() {
+        connect()
+        val doc = "content://com.android.externalstorage.documents/tree/t/document/t%2Fa.pdf"
+        book.onIncoming(1L, "ka", false, "a.pdf", "a.pdf", Category.DOCUMENTS, 3L, 0L, "", "", 0L, 0L)
+        book.onStatus(true, 1L, "done", "", false, doc, "3:111")
+        // Offered again after its result was lost: the engine answers with the same file and no new publish.
+        book.onIncoming(2L, "ka", false, "a.pdf", "a.pdf", Category.DOCUMENTS, 3L, 3L, "", "", 0L, 0L)
+        book.onStatus(true, 2L, "done", "", false, doc, "")
+        val entry = book.jobs().single().entries.single()
+        assertEquals(doc, entry.saved)
+        assertEquals("3:111", entry.stamp)
+        assertFalse("its own file replaces nothing of it", book.jobs().single().replaced)
+    }
+
+    @Test
+    fun rowsBroughtBackIntoAFullListStayAndOthersMakeRoom() {
+        connect()
+        repeat(TransferBook.MAX_ROWS) { i ->
+            book.addSend("f$i", Category.OTHER, "", listOf(file("f$i")))
+            book.onStatus(false, engine.sent.last().transferId, "done", "", true, "")
+        }
+        val oldest = book.jobs().takeLast(2)
+        val removed = book.remove(oldest.map { it.id })
+        repeat(2) { i ->
+            book.addSend("g$i", Category.OTHER, "", listOf(file("g$i")))
+            book.onStatus(false, engine.sent.last().transferId, "done", "", true, "")
+        }
+        book.putBack(removed)
+        assertEquals(TransferBook.MAX_ROWS, book.rows().size)
+        assertTrue(book.rows().map { it.id }.containsAll(removed.map { it.id }))
+    }
+
+    @Test
+    fun aReceivedFolderKeepsItsDirectoryWhileItsFilesAndDirectoriesCome() {
+        connect()
+        book.onIncoming(9L, "f1", false, "a", "Folders/Trip/a", Category.FOLDERS, 10L, 0L, "g", "Trip", 2L, 30L)
+        val folder = book.jobs().first()
+        book.onStatus(true, 9L, "done", "", false, "content://media/2")
+        assertEquals("a member's own URI is not the folder's", null, folder.uri)
+        folder.uri = "content://com.android.externalstorage.documents/document/primary%3ADownload%2FSynk%2FFolders%2FTrip"
+        book.onIncoming(10L, "f2", false, "b", "Folders/Trip/b", Category.FOLDERS, 20L, 0L, "g", "Trip", 2L, 30L)
+        book.onIncoming(11L, "d1", true, "empty", "Folders/Trip/empty", Category.FOLDERS, 0L, 0L, "g", "Trip", 2L, 30L)
+        book.onStatus(true, 11L, "done", "", false, "")
+        book.onStatus(true, 10L, "done", "", false, "content://media/3")
+        assertEquals(TransferState.DONE, folder.state)
+        assertEquals("content://com.android.externalstorage.documents/document/primary%3ADownload%2FSynk%2FFolders%2FTrip", folder.uri)
+    }
+
+    @Test
     fun rowsTrimmedPastTheLimitAreHandedBackToLetGoOfWhatTheyHeld() {
         connect()
         repeat(TransferBook.MAX_ROWS) { i ->

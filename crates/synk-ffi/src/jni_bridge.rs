@@ -275,6 +275,12 @@ pub mod calls {
         }
     }
 
+    pub fn discard_kept(key: [u8; 16], whole_group: bool) {
+        if let Some(engine) = engine() {
+            engine.discard_kept(key, whole_group);
+        }
+    }
+
     pub fn unavailable(key: [u8; 16], whole_group: bool, reason: &str) -> bool {
         engine().is_some_and(|engine| engine.unavailable(key, whole_group, reason))
     }
@@ -667,6 +673,20 @@ pub extern "system" fn Java_aa_synk_nativebridge_SynkNative_finishGroup(
     guarded("finishGroup", (), || {
         if let Some(key) = read_string(&mut env, &key).and_then(|hex| parse_key(&hex)) {
             calls::finish_group(key);
+        }
+    });
+}
+
+#[no_mangle]
+pub extern "system" fn Java_aa_synk_nativebridge_SynkNative_discardKept(
+    mut env: JNIEnv<'_>,
+    _class: JClass<'_>,
+    key: JString<'_>,
+    whole_group: jboolean,
+) {
+    guarded("discardKept", (), || {
+        if let Some(key) = read_string(&mut env, &key).and_then(|hex| parse_key(&hex)) {
+            calls::discard_kept(key, whole_group == JNI_TRUE);
         }
     });
 }

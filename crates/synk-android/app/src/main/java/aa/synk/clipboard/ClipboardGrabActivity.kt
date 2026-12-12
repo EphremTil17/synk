@@ -82,7 +82,7 @@ class ClipboardGrabActivity : Activity() {
                 } else {
                     val outcome = outbound.send(Outgoing.Text(text, markedSensitive || OtpExtractor.looksLikeOtp(text)))
                     ShareSummary.text(outcome, "Clipboard sent to PC")
-                }
+                },
             )
         }
     }

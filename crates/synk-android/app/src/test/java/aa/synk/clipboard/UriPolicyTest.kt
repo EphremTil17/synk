@@ -1,5 +1,6 @@
 package aa.synk.clipboard
 
+import aa.synk.BuildConfig
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Test
@@ -23,7 +24,7 @@ class UriPolicyTest {
 
     @Test
     fun otherSchemesAreRejected() {
-        assertFalse(ok("android.resource", "aa.synk"))
+        assertFalse(ok("android.resource", BuildConfig.APPLICATION_ID))
         assertFalse(ok("http", "example.com"))
         assertFalse(ok(null, "media"))
     }

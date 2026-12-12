@@ -10,11 +10,18 @@ import aa.synk.ui.components.RowLine
 import aa.synk.ui.components.SynkTheme
 import android.content.Context
 import android.graphics.Canvas
+import android.graphics.Color
+import android.graphics.ColorFilter
 import android.graphics.Paint
+import android.graphics.Path
+import android.graphics.PixelFormat
+import android.graphics.drawable.Drawable
 import android.text.TextUtils
 import android.view.Gravity
 import android.view.View
 import android.view.ViewGroup
+import android.view.accessibility.AccessibilityNodeInfo
+import android.view.animation.OvershootInterpolator
 import android.widget.ImageView
 import android.widget.LinearLayout
 import android.widget.TextView
@@ -23,7 +30,8 @@ import aa.synk.ui.views.FilesLayout as L
 /**
  * One transfer as one unit: category icon, name (and file count), the actions its state allows,
  * a thin square bar while it runs, and the metadata line. It is built once per transfer and
- * [bind] patches only what changed, so progress never rebuilds the list.
+ * [bind] patches only what changed, so progress never rebuilds the list. While the list selects
+ * ([setSelection]), a finished row shows a checkbox in its icon's place, and no actions.
  */
 class TransferRowView(
     context: Context,
@@ -48,6 +56,9 @@ class TransferRowView(
 
     /** Where a menu for this row opens: under the readout's end, on the content's right edge. */
     val menuAnchor: View get() = trailing
+
+    private val mark = CheckMark(resources.displayMetrics.density)
+    private var checkShown = false
 
     private var shownActions: List<TransferAction>? = null
     private var shownCategory: Category? = null
@@ -93,22 +104,11 @@ class TransferRowView(
         row = next
         if (shownCategory != next.category) {
             shownCategory = next.category
-            icon.setImageResource(categoryIcon(next.category))
+            if (!checkShown) icon.setImageResource(categoryIcon(next.category))
         }
         if (name.text.toString() != next.name) name.text = next.name
         setParts(count, TransferFormat.count(next.files), shownCount).also { shownCount = it }
-
-        val wanted = TransferFormat.actions(next.state)
-        if (wanted != shownActions) {
-            shownActions = wanted
-            actions.removeAllViews()
-            wanted.forEach { actions.addView(actionButton(it)) }
-        }
-        // Descriptions name the file, so they follow a rename too.
-        for (i in 0 until actions.childCount) {
-            val action = wanted[i]
-            actions.getChildAt(i).contentDescription = "${actionLabel(action)} ${next.name}"
-        }
+        bindActions(next)
 
         val showBar = TransferFormat.showsBar(next.state)
         bar.visibility = if (showBar) View.VISIBLE else View.GONE
@@ -127,6 +127,54 @@ class TransferRowView(
         status.setTextColor(if (next.state == TransferState.FAILED) SynkTheme.TEXT_DANGER else SynkTheme.TEXT_SECONDARY)
         setParts(status, TransferFormat.status(next), shownStatus).also { shownStatus = it }
         setParts(trailing, TransferFormat.trailing(next, clock), shownTrailing).also { shownTrailing = it }
+    }
+
+    /**
+     * Shows the checkbox, ticked when [checked], while [selecting] and the row can be selected;
+     * otherwise the category icon. With [animate], a change springs in.
+     */
+    fun setSelection(selecting: Boolean, checked: Boolean, animate: Boolean) {
+        val shown = row ?: return
+        val check = selecting && TransferFormat.selectable(shown.state)
+        val ticked = check && checked
+        if (check == checkShown && ticked == mark.checked) return
+        checkShown = check
+        mark.checked = ticked
+        if (check) icon.setImageDrawable(mark) else icon.setImageResource(categoryIcon(shown.category))
+        setBackgroundColor(if (ticked) SynkTheme.BG_BADGE else Color.TRANSPARENT)
+        stateDescription = if (!check) null else if (ticked) "Selected" else "Not selected"
+        bindActions(shown)
+        if (animate) {
+            icon.scaleX = PULSE_FROM
+            icon.scaleY = PULSE_FROM
+            icon.animate().scaleX(1f).scaleY(1f).setInterpolator(OvershootInterpolator(PULSE_OVERSHOOT)).setDuration(PULSE_MS).start()
+        }
+    }
+
+    // While selecting, a finished row reads as a checkbox and its tap as Select or Deselect;
+    // otherwise its long press says that it selects.
+    override fun onInitializeAccessibilityNodeInfo(info: AccessibilityNodeInfo) {
+        super.onInitializeAccessibilityNodeInfo(info)
+        if (checkShown) {
+            info.isCheckable = true
+            info.isChecked = mark.checked
+            info.addAction(AccessibilityNodeInfo.AccessibilityAction(AccessibilityNodeInfo.ACTION_CLICK, if (mark.checked) "Deselect" else "Select"))
+        } else if (isLongClickable) {
+            info.addAction(AccessibilityNodeInfo.AccessibilityAction(AccessibilityNodeInfo.ACTION_LONG_CLICK, "Select"))
+        }
+    }
+
+    private fun bindActions(next: TransferRow) {
+        val wanted = if (checkShown) emptyList() else TransferFormat.actions(next.state)
+        if (wanted != shownActions) {
+            shownActions = wanted
+            actions.removeAllViews()
+            wanted.forEach { actions.addView(actionButton(it)) }
+        }
+        // Descriptions name the file, so they follow a rename too.
+        for (i in 0 until actions.childCount) {
+            actions.getChildAt(i).contentDescription = "${actionLabel(wanted[i])} ${next.name}"
+        }
     }
 
     // Sets the text only when it changed: a progress tick with the same figures costs nothing.
@@ -196,7 +244,72 @@ class TransferRowView(
         }
     }
 
+    /** The selection checkbox, in the icon's 22 dp slot: an outlined square, or a white one with a dark tick. */
+    private class CheckMark(private val density: Float) : Drawable() {
+        var checked = false
+            set(value) {
+                if (field != value) {
+                    field = value
+                    invalidateSelf()
+                }
+            }
+
+        private val box = Paint(Paint.ANTI_ALIAS_FLAG)
+        private val tick = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            style = Paint.Style.STROKE
+            strokeCap = Paint.Cap.ROUND
+            strokeJoin = Paint.Join.ROUND
+            strokeWidth = 2f * density
+            color = SynkTheme.ACCENT_DARK
+        }
+        private val path = Path()
+
+        override fun draw(canvas: Canvas) {
+            val size = BOX_DP * density
+            val left = bounds.exactCenterX() - size / 2
+            val top = bounds.exactCenterY() - size / 2
+            val radius = RADIUS_DP * density
+            if (checked) {
+                box.style = Paint.Style.FILL
+                box.color = SynkTheme.ACCENT_WHITE
+                canvas.drawRoundRect(left, top, left + size, top + size, radius, radius, box)
+                path.reset()
+                path.moveTo(left + size * 0.27f, top + size * 0.52f)
+                path.lineTo(left + size * 0.44f, top + size * 0.69f)
+                path.lineTo(left + size * 0.75f, top + size * 0.35f)
+                canvas.drawPath(path, tick)
+            } else {
+                val half = STROKE_DP * density / 2
+                box.style = Paint.Style.STROKE
+                box.strokeWidth = STROKE_DP * density
+                box.color = SynkTheme.TEXT_SECONDARY
+                canvas.drawRoundRect(left + half, top + half, left + size - half, top + size - half, radius, radius, box)
+            }
+        }
+
+        override fun getIntrinsicWidth(): Int = (L.ICON_DP * density).toInt()
+
+        override fun getIntrinsicHeight(): Int = (L.ICON_DP * density).toInt()
+
+        override fun setAlpha(alpha: Int) = Unit
+
+        override fun setColorFilter(colorFilter: ColorFilter?) = Unit
+
+        @Deprecated("Deprecated in Java")
+        override fun getOpacity(): Int = PixelFormat.TRANSLUCENT
+
+        private companion object {
+            const val BOX_DP = 18f
+            const val RADIUS_DP = 5f
+            const val STROKE_DP = 1.5f
+        }
+    }
+
     companion object {
+        private const val PULSE_FROM = 0.7f
+        private const val PULSE_OVERSHOOT = 2.5f
+        private const val PULSE_MS = 220L
+
         fun categoryIcon(category: Category): Int = when (category) {
             Category.VIDEOS -> R.drawable.ic_film
             Category.PICTURES -> R.drawable.ic_image
