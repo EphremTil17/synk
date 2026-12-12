@@ -1,20 +1,37 @@
 #!/bin/sh
-# Format and lint gate for Rust changes. Enabled with: git config core.hooksPath .githooks
-# Runs only when the commit stages Rust sources, manifests or toolchain files.
+# Format and lint gate, the same checks CI runs. Enabled with: git config core.hooksPath .githooks
+# - Kotlin (.kt, .kts) staged: ktlint on the staged content of those files (scripts/ktlint.sh).
+# - Rust sources, manifests or toolchain files staged: cargo fmt --check and strict clippy.
 
-if ! git diff --cached --name-only --diff-filter=ACMR \
-    | grep -qE '\.rs$|(^|/)Cargo\.(toml|lock)$|(^|/)rust-toolchain\.toml$'; then
-    exit 0
+repo=$(git rev-parse --show-toplevel)
+
+staged() {
+    git diff --cached --name-only --diff-filter=ACMR "$@"
+}
+
+if staged | grep -qE '\.kts?$'; then
+    echo "pre-commit: ktlint" >&2
+    snapshot=$(mktemp -d)
+    trap 'rm -rf "$snapshot"' EXIT
+    # Check what is staged, not the working tree: copy the staged files and their .editorconfig.
+    { staged -z -- '*.kt' '*.kts'; git ls-files -z -- .editorconfig; } \
+        | xargs -0 git checkout-index --prefix="$snapshot/" --
+    if ! (cd "$snapshot" && sh "$repo/scripts/ktlint.sh" --relative "**/*.kt" "**/*.kts"); then
+        echo "pre-commit: ktlint found style errors; run 'sh scripts/ktlint.sh --format' and stage the result" >&2
+        exit 1
+    fi
 fi
 
-echo "pre-commit: cargo fmt --check" >&2
-if ! cargo fmt --all -- --check; then
-    echo "pre-commit: formatting differs; run 'cargo fmt --all' and stage the result" >&2
-    exit 1
-fi
+if staged | grep -qE '\.rs$|(^|/)Cargo\.(toml|lock)$|(^|/)rust-toolchain\.toml$'; then
+    echo "pre-commit: cargo fmt --check" >&2
+    if ! cargo fmt --all -- --check; then
+        echo "pre-commit: formatting differs; run 'cargo fmt --all' and stage the result" >&2
+        exit 1
+    fi
 
-echo "pre-commit: cargo clippy" >&2
-if ! cargo clippy --workspace --all-targets --quiet -- -D warnings; then
-    echo "pre-commit: clippy reported warnings; fix them before committing" >&2
-    exit 1
+    echo "pre-commit: cargo clippy" >&2
+    if ! cargo clippy --workspace --all-targets --quiet -- -D warnings; then
+        echo "pre-commit: clippy reported warnings; fix them before committing" >&2
+        exit 1
+    fi
 fi

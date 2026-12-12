@@ -1,0 +1,20 @@
+root = true
+
+[*]
+charset = utf-8
+end_of_line = lf
+insert_final_newline = true
+
+# Kotlin: ktlint (scripts/ktlint.sh) checks these on commit and in CI. The intellij_idea style
+# with long lines allowed matches the app's code; the rules turned off below are the ones its
+# code deliberately does otherwise: an expression body wraps after `=`, a block body may stay a
+# block, a one-line `if ... else` needs no braces, and `when` branches need no blank lines.
+[*.{kt,kts}]
+indent_style = space
+indent_size = 4
+max_line_length = off
+ktlint_code_style = intellij_idea
+ktlint_standard_blank-line-between-when-conditions = disabled
+ktlint_standard_function-expression-body = disabled
+ktlint_standard_function-signature = disabled
+ktlint_standard_multiline-if-else = disabled

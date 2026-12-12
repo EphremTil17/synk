@@ -1,0 +1,107 @@
+# The checks every push and pull request must pass, the same ones the pre-commit hook runs plus
+# the tests: Rust on Linux (core and the Android engine) and on Windows (the PC app), Kotlin style,
+# unit tests and lint for the Android app, and the dependency license policy (deny.toml).
+name: CI
+
+on:
+  push:
+  pull_request:
+
+# A newer push to the same branch or pull request cancels the run it supersedes.
+concurrency:
+  group: ci-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: "0"
+  RUST_BACKTRACE: "1"
+
+jobs:
+  rust-linux:
+    name: Rust on Linux (core, Android engine, licenses)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install the pinned Rust toolchain (rust-toolchain.toml)
+        run: rustup toolchain install
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - name: rustfmt
+        run: cargo fmt --all -- --check
+      - name: clippy
+        run: cargo clippy -p synk-core -p synk-ffi --all-targets --locked -- -D warnings
+      - name: Tests
+        run: cargo test -p synk-core -p synk-ffi --locked
+      - name: clippy for the phone (aarch64-linux-android)
+        run: |
+          ndk="${ANDROID_NDK_LATEST_HOME:-$ANDROID_NDK_HOME}"
+          bin="$ndk/toolchains/llvm/prebuilt/linux-x86_64/bin"
+          export CC_aarch64_linux_android="$bin/aarch64-linux-android30-clang"
+          export AR_aarch64_linux_android="$bin/llvm-ar"
+          if [ ! -x "$CC_aarch64_linux_android" ]; then
+            echo "::error::No Android NDK on this runner (ANDROID_NDK_LATEST_HOME, ANDROID_NDK_HOME)"
+            exit 1
+          fi
+          cargo clippy -p synk-ffi --target aarch64-linux-android --locked -- -D warnings
+      - name: Dependency licenses (cargo-deny, deny.toml)
+        run: |
+          curl -fsSL --retry 3 -o "$RUNNER_TEMP/cargo-deny.tar.gz" \
+            https://github.com/EmbarkStudios/cargo-deny/releases/download/0.22.3/cargo-deny-0.22.3-x86_64-unknown-linux-musl.tar.gz
+          echo "f035cdae94653ba549241b4ef9e442b35649e9f7f5c1ee462381571763a9ff8c  $RUNNER_TEMP/cargo-deny.tar.gz" | sha256sum -c -
+          tar -xzf "$RUNNER_TEMP/cargo-deny.tar.gz" -C "$RUNNER_TEMP" --strip-components=1
+          "$RUNNER_TEMP/cargo-deny" check licenses sources
+
+  windows:
+    name: Windows app
+    runs-on: windows-2025
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install the pinned Rust toolchain (rust-toolchain.toml)
+        run: rustup toolchain install
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - name: clippy
+        run: cargo clippy --workspace --all-targets --locked -- -D warnings
+      - name: Tests
+        run: cargo test --workspace --locked
+
+  android:
+    name: Android app
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
+        with:
+          distribution: temurin
+          java-version: "21"
+      - uses: gradle/actions/setup-gradle@e8fca55a592a1b6a1217db26eec54c8faaf5aceb # v6.5.0
+        with:
+          gradle-version: "8.11.1"
+      - name: ktlint (.editorconfig)
+        run: sh scripts/ktlint.sh
+        env:
+          SYNK_TOOLS_DIR: ${{ runner.temp }}/tools
+      - name: Unit tests
+        working-directory: crates/synk-android
+        run: gradle testDebugUnitTest
+      - name: Android lint (findings beyond app/lint-baseline.xml)
+        working-directory: crates/synk-android
+        run: gradle lintDebug
+      - name: Keep the reports of a failed run
+        if: failure()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: android-reports
+          path: crates/synk-android/app/build/reports/
+          if-no-files-found: ignore

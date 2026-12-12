@@ -1,0 +1,178 @@
+# Publishes a GitHub Release for a version tag that scripts/release.ps1 made: the Windows app
+# (zipped), the Android APK signed with the release key from the repository secrets, and the
+# changelog, under the release notes in docs/release-notes/v<version>.md. The app files go up
+# twice: with the version in the name, and as Synk-windows-x64.zip and Synk-android.apk for
+# links to the latest release.
+name: Release
+
+on:
+  push:
+    tags: ["v*"]
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: "0"
+
+jobs:
+  check:
+    name: Tag, versions and notes agree
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - id: version
+        name: Compare the tag with every version and find the notes
+        env:
+          TAG: ${{ github.ref_name }}
+        run: |
+          version="${TAG#v}"
+          cargo=$(sed -n 's/^version = "\(.*\)"$/\1/p' Cargo.toml | head -n 1)
+          tauri=$(sed -n 's/^  "version": "\(.*\)",$/\1/p' crates/synk-windows/tauri.conf.json)
+          android=$(sed -n 's/^ *versionName = "\(.*\)"$/\1/p' crates/synk-android/app/build.gradle.kts)
+          echo "tag $version, Cargo.toml $cargo, tauri.conf.json $tauri, build.gradle.kts $android"
+          failed=0
+          for found in "$cargo" "$tauri" "$android"; do
+            if [ "$found" != "$version" ]; then failed=1; fi
+          done
+          for doc in "docs/release-notes/v$version.md" "docs/changelog/v$version.md"; do
+            if [ ! -s "$doc" ]; then echo "::error::$doc is missing"; failed=1; fi
+          done
+          if [ "$failed" = 1 ]; then
+            echo "::error::Tag $TAG does not match the versions in the tree; cut releases with scripts/release.ps1"
+            exit 1
+          fi
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+
+  windows:
+    name: Windows app
+    needs: check
+    runs-on: windows-2025
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install the pinned Rust toolchain (rust-toolchain.toml)
+        run: rustup toolchain install
+      - name: Build
+        run: cargo build --release --locked -p synk-windows
+      - name: Zip the app with its license
+        shell: pwsh
+        env:
+          VERSION: ${{ needs.check.outputs.version }}
+        run: |
+          New-Item -ItemType Directory -Force dist | Out-Null
+          Compress-Archive -Path target/release/synk-windows.exe, LICENSE -DestinationPath "dist/Synk-$env:VERSION-windows-x64.zip"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: windows
+          path: dist/
+          if-no-files-found: error
+
+  android:
+    name: Android app
+    needs: check
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    env:
+      SYNK_KEYSTORE_BASE64: ${{ secrets.SYNK_KEYSTORE_BASE64 }}
+      SYNK_KEYSTORE_PASSWORD: ${{ secrets.SYNK_KEYSTORE_PASSWORD }}
+      SYNK_KEY_ALIAS: ${{ secrets.SYNK_KEY_ALIAS }}
+      SYNK_KEY_PASSWORD: ${{ secrets.SYNK_KEY_PASSWORD }}
+      # Gradle refuses to fall back to the debug key.
+      SYNK_REQUIRE_RELEASE_KEY: "true"
+      NDK_VERSION: "27.1.12297006"
+    steps:
+      - name: Check the signing secrets
+        run: |
+          missing=""
+          [ -n "$SYNK_KEYSTORE_BASE64" ] || missing="$missing SYNK_KEYSTORE_BASE64"
+          [ -n "$SYNK_KEYSTORE_PASSWORD" ] || missing="$missing SYNK_KEYSTORE_PASSWORD"
+          [ -n "$SYNK_KEY_ALIAS" ] || missing="$missing SYNK_KEY_ALIAS"
+          [ -n "$SYNK_KEY_PASSWORD" ] || missing="$missing SYNK_KEY_PASSWORD"
+          if [ -n "$missing" ]; then
+            echo "::error::Missing repository secrets:$missing. Add them under Settings > Secrets and variables > Actions (see CONTRIBUTING.md, Releases)."
+            exit 1
+          fi
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install the pinned Rust toolchain (rust-toolchain.toml)
+        run: rustup toolchain install
+      - uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
+        with:
+          distribution: temurin
+          java-version: "21"
+      - uses: gradle/actions/setup-gradle@e8fca55a592a1b6a1217db26eec54c8faaf5aceb # v6.5.0
+        with:
+          gradle-version: "8.11.1"
+          cache-disabled: true
+      - name: Install the NDK and cargo-ndk
+        run: |
+          "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --install "ndk;$NDK_VERSION" > /dev/null
+          cargo install cargo-ndk --version 4.1.2 --locked
+      - name: Build the engine (libsynk_ffi.so)
+        run: |
+          export ANDROID_NDK_HOME="$ANDROID_HOME/ndk/$NDK_VERSION"
+          cargo ndk -t arm64-v8a -P 30 -o crates/synk-android/app/src/main/jniLibs build -p synk-ffi --release --locked
+      - name: Build the release APK
+        working-directory: crates/synk-android
+        run: gradle assembleRelease
+      - name: Check the signature
+        env:
+          VERSION: ${{ needs.check.outputs.version }}
+        run: |
+          apk=crates/synk-android/app/build/outputs/apk/release/app-release.apk
+          apksigner="$(find "$ANDROID_HOME/build-tools" -mindepth 1 -maxdepth 1 -type d | sort -V | tail -n 1)/apksigner"
+          "$apksigner" verify --print-certs "$apk" | tee signature.txt
+          if grep -q "CN=Android Debug" signature.txt; then
+            echo "::error::The APK is signed with a debug key"
+            exit 1
+          fi
+          mkdir -p dist
+          cp "$apk" "dist/Synk-$VERSION-android-arm64.apk"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: android
+          path: dist/
+          if-no-files-found: error
+
+  publish:
+    name: Publish the GitHub Release
+    needs: [check, windows, android]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          path: dist
+          merge-multiple: true
+      - name: Create the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          TAG: ${{ github.ref_name }}
+          VERSION: ${{ needs.check.outputs.version }}
+        run: |
+          cp "docs/changelog/v$VERSION.md" "dist/Synk-$VERSION-changelog.md"
+          # Unversioned copies, so releases/latest/download/<name> links never change.
+          cp "dist/Synk-$VERSION-windows-x64.zip" dist/Synk-windows-x64.zip
+          cp "dist/Synk-$VERSION-android-arm64.apk" dist/Synk-android.apk
+          gh release create "$TAG" dist/* --verify-tag \
+            --title "Synk $VERSION" --notes-file "docs/release-notes/v$VERSION.md"

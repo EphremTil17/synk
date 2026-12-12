@@ -1,5 +1,5 @@
-# Builds Rust arm64-v8a `libsynk_ffi.so` + the Android `aa.synk` release APK (minified, not debuggable,
-# signed with the debug key for sideloading) using isolated `.toolchain/`. Pass -Debug for a debug APK.
+# Builds Rust arm64-v8a `libsynk_ffi.so` + the Android release APK (minified, not debuggable, signed with
+# the release key when one is configured, else the debug key) using isolated `.toolchain/`. Pass -Debug for a debug APK.
 param(
     [switch]$Install,
     [switch]$Debug,

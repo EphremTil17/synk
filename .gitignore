@@ -13,6 +13,17 @@ crates/synk-windows/gen/
 *.toml.local
 /logs/
 
+# Android release signing (keys live in GitHub secrets or outside the repo)
+*.jks
+*.keystore
+*.p12
+crates/synk-android/keystore.properties
+
+# Private notes and local tool state, never published
+/.agents/
+/.playwright-mcp/
+/.claude/settings.local.json
+
 # Android / Gradle
 crates/synk-android/.gradle/
 crates/synk-android/local.properties

@@ -1,0 +1,39 @@
+# cargo-deny: every crate Synk ships must be under a license that can be distributed as part of
+# a GPL-3.0-only program, and must come from crates.io. CI runs `cargo deny check licenses sources`.
+
+[graph]
+# The targets Synk ships for: the PC app and the phone's engine.
+targets = ["x86_64-pc-windows-msvc", "aarch64-linux-android"]
+
+[licenses]
+# GPL-3.0 compatible (FSF's list): permissive licenses, Apache-2.0 (GPLv3 only), MPL-2.0 (its
+# secondary-license clause), the LGPL and the GPL itself. Not allowed: anything GPL-incompatible
+# such as the OpenSSL license, SSPL, BUSL, the EUPL-1.1 or the CDDL.
+allow = [
+    "0BSD",
+    "Apache-2.0",
+    "Apache-2.0 WITH LLVM-exception",
+    "BSD-2-Clause",
+    "BSD-3-Clause",
+    "BSL-1.0",
+    "CC0-1.0",
+    "GPL-3.0-only",
+    "GPL-3.0-or-later",
+    "ISC",
+    "LGPL-2.1-or-later",
+    "LGPL-3.0-only",
+    "LGPL-3.0-or-later",
+    "MIT",
+    "MIT-0",
+    "MPL-2.0",
+    "Unicode-3.0",
+    "Unlicense",
+    "Zlib",
+]
+confidence-threshold = 0.93
+# The list is the policy, not an inventory: a license no crate uses yet is fine.
+unused-allowed-license = "allow"
+
+[sources]
+unknown-registry = "deny"
+unknown-git = "deny"
