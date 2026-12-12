@@ -1,10 +1,8 @@
 //! Everything that runs on an established control channel, shared by both platforms:
 //! - `handshake`: Hello exchange, session-bound SAS pairing and UDP key derivation
 //! - `Session`: full-duplex runner with an interactive priority lane, keepalive and dead-peer detection
-//! - `transfer`: streaming file/image sender and the validating receiver state machine
 
 mod handshake;
-pub mod transfer;
 
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
@@ -17,7 +15,7 @@ use tokio::time::{interval, sleep, timeout, Instant, MissedTickBehavior};
 use tracing::warn;
 
 use crate::error::SynkError;
-use crate::protocol::ControlFrame;
+use crate::protocol::{ChunkData, ControlFrame};
 use crate::transport::{FrameReader, FrameWriter};
 
 pub use handshake::{handshake, HandshakeOutcome, LocalInfo, PairingPrompt, Role};
@@ -38,7 +36,7 @@ pub enum BulkItem {
     Chunk {
         transfer_id: u64,
         offset: u64,
-        data: Vec<u8>,
+        data: ChunkData,
     },
 }
 
@@ -95,7 +93,7 @@ impl SessionClosed {
 
 /// The application's side of a running session.
 pub struct SessionHandles {
-    /// Interactive frames (keys, clipboard text, transfer results and cancels); always written
+    /// Interactive frames (keys, clipboard text, transfer answers, results and stops); always written
     /// before bulk data. Bounded; use `try_send` from latency-sensitive callers.
     pub hi: mpsc::Sender<ControlFrame>,
     /// Transfer traffic; senders await capacity, which paces them to the network.

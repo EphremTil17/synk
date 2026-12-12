@@ -67,8 +67,6 @@ pub struct InputConfig {
 pub struct FilesConfig {
     /// Accept files sent by paired peers.
     pub receive_enabled: bool,
-    /// Largest incoming file in megabytes.
-    pub max_file_mb: u32,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]

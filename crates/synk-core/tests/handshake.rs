@@ -506,16 +506,20 @@ async fn hostile_headers_are_rejected_during_the_handshake() {
         h
     };
     // A Hello announcing ~4 GiB: refused from the header alone.
-    let outcome = host_against_raw_bytes(header(2, 1, u32::MAX)).await;
+    let outcome = host_against_raw_bytes(header(3, 1, u32::MAX)).await;
     assert!(
         matches!(outcome, Err(SynkError::Protocol(_))),
         "{outcome:?}"
     );
-    // A v1 peer gets a version error.
-    let outcome = host_against_raw_bytes(header(1, 1, 10)).await;
+    // A10: a v2 peer gets a version error that names both versions.
+    let outcome = host_against_raw_bytes(header(2, 1, 10)).await;
+    let Err(err @ SynkError::ProtocolVersion(2)) = outcome else {
+        panic!("{outcome:?}");
+    };
+    let text = err.to_string();
     assert!(
-        matches!(outcome, Err(SynkError::ProtocolVersion(1))),
-        "{outcome:?}"
+        text.contains("version 2") && text.contains("version 3") && text.contains("other device"),
+        "{text}"
     );
 }
 

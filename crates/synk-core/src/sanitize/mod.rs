@@ -10,5 +10,5 @@ pub use image_guard::{
 };
 #[cfg(feature = "image-sanitize")]
 pub use image_guard::{sanitize_clipboard_image, sanitize_clipboard_image_rgba, SanitizedImage};
-pub use path_guard::sanitize_filename;
+pub use path_guard::{sanitize_name, sanitize_relpath};
 pub use text_guard::{sanitize_clipboard_text, MAX_CLIPBOARD_TEXT_BYTES};

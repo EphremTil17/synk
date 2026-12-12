@@ -30,7 +30,9 @@ pub enum SynkError {
     #[error("peer closed the connection")]
     PeerClosed,
 
-    #[error("protocol version {0} not supported; update Synk")]
+    /// The peer speaks another protocol version (the one it sent). No compatibility layer exists:
+    /// the message names both versions so the UI can say which device to update.
+    #[error("{}", version_mismatch(*.0))]
     ProtocolVersion(u8),
 
     #[error("pairing was rejected")]
@@ -50,4 +52,21 @@ pub enum SynkError {
 
     #[error("i/o error: {0}")]
     Io(#[from] std::io::Error),
+
+    /// A refusal meant for the other device, shown there exactly as written ("Phone storage is
+    /// full").
+    #[error("{0}")]
+    Refused(String),
+}
+
+fn version_mismatch(peer: u8) -> String {
+    let ours = crate::protocol::PROTOCOL_VERSION;
+    let older = if peer < ours {
+        "the other device"
+    } else {
+        "this device"
+    };
+    format!(
+        "the other device speaks Synk protocol version {peer} and this one version {ours}; update Synk on {older}"
+    )
 }

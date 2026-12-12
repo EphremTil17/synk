@@ -1,11 +1,14 @@
-use crate::error::{SynkError, SynkResult};
+//! File and folder names from the other device, made safe for both platforms.
 
-/// Maximum filename length in UTF-16 code units (NTFS allows 255; the rest is headroom for
-/// callers that add a suffix such as `.part`).
+/// Maximum name length in UTF-16 code units (NTFS allows 255; the rest is headroom for callers
+/// that add a suffix such as ` (2)` or `.part`).
 const MAX_FILENAME_UNITS: usize = 200;
+/// Maximum name length in UTF-8 bytes (Android's file systems allow 255).
+const MAX_FILENAME_BYTES: usize = 240;
 
-/// Longest extension (dot included, in UTF-16 units) preserved when a long name is shortened.
+/// Longest extension (dot included) preserved when a long name is shortened.
 const MAX_EXTENSION_UNITS: usize = 32;
+const MAX_EXTENSION_BYTES: usize = 64;
 
 /// Windows reserved device names (case-insensitive, with or without extension).
 const WINDOWS_RESERVED: &[&str] = &[
@@ -55,75 +58,77 @@ const fn is_trailing_junk(ch: char) -> bool {
     ch == '.' || ch.is_whitespace()
 }
 
-/// Convert an untrusted remote filename into a safe single-segment Windows/POSIX filename.
-///
-/// Rejects path separators (`/`, `\`), NTFS alternate data streams (`:`), null bytes, empty names
-/// and Windows reserved device names. Bidi override characters are dropped, other control
-/// characters and `< > " | ? *` become `_`, surrounding whitespace and trailing dots are trimmed,
-/// and names longer than 200 UTF-16 units are shortened keeping the extension.
-pub fn sanitize_filename(raw: &str) -> SynkResult<String> {
-    if raw.contains('\0') {
-        return Err(SynkError::Sanitize(
-            "filename contains null byte".to_string(),
-        ));
-    }
-    if raw.contains(['/', '\\', ':']) {
-        return Err(SynkError::Sanitize(format!(
-            "filename contains forbidden path characters: {raw}"
-        )));
-    }
+/// Characters a file name may not hold on Windows (NTFS) or Android (FAT-style public storage).
+const fn is_invalid(ch: char) -> bool {
+    ch.is_control() || matches!(ch, '<' | '>' | ':' | '"' | '/' | '\\' | '|' | '?' | '*')
+}
 
+/// Turn an untrusted name into one that is valid on both Windows and Android. Never refuses.
+///
+/// Bidi override characters are dropped; control characters and `< > : " / \ | ? *` become `_`;
+/// leading whitespace and trailing dots and spaces go; a Windows reserved device name (`CON`,
+/// `NUL`, `COM1`, ...) gets a `_` prefix; an empty result becomes `file`; and a name longer than
+/// 200 UTF-16 units or 240 UTF-8 bytes is shortened keeping its extension.
+pub fn sanitize_name(raw: &str) -> String {
     let cleaned: String = raw
         .chars()
         .filter(|&ch| !is_bidi_control(ch))
-        .map(|ch| {
-            if ch.is_control() || matches!(ch, '<' | '>' | '"' | '|' | '?' | '*') {
-                '_'
-            } else {
-                ch
-            }
-        })
+        .map(|ch| if is_invalid(ch) { '_' } else { ch })
         .collect();
-
-    let name = shorten(cleaned.trim_start().trim_end_matches(is_trailing_junk));
+    let mut name = shorten(cleaned.trim_start().trim_end_matches(is_trailing_junk));
     if name.is_empty() {
-        return Err(SynkError::Sanitize(
-            "filename is empty after sanitization".to_string(),
-        ));
+        return "file".to_owned();
     }
-
     let stem = name.split('.').next().unwrap_or("").trim_end();
     if WINDOWS_RESERVED
         .iter()
         .any(|r| stem.eq_ignore_ascii_case(r))
     {
-        return Err(SynkError::Sanitize(format!(
-            "filename uses Windows reserved device name: {name}"
-        )));
+        // Shortened again so the prefix never takes the name past the limits.
+        name = shorten(&format!("_{name}"));
     }
-
-    Ok(name)
+    name
 }
 
-/// Cut `name` to `MAX_FILENAME_UNITS` UTF-16 units on a char boundary, keeping a short extension.
+/// Split an untrusted `/`- or `\\`-separated relative path into sanitized components.
+///
+/// Components made only of dots and spaces (`.`, `..`, `...`) are dropped, so the result never
+/// leaves the folder it is placed in; an absolute path or a drive prefix becomes an ordinary
+/// relative one. May be empty.
+pub fn sanitize_relpath(raw: &str) -> Vec<String> {
+    raw.split(['/', '\\'])
+        .filter(|part| !part.chars().all(is_trailing_junk))
+        .map(sanitize_name)
+        .collect()
+}
+
+fn fits(name: &str) -> bool {
+    name.len() <= MAX_FILENAME_BYTES && name.encode_utf16().count() <= MAX_FILENAME_UNITS
+}
+
+/// Cut `name` to the length limits on a char boundary, keeping a short extension.
 fn shorten(name: &str) -> String {
-    if name.encode_utf16().count() <= MAX_FILENAME_UNITS {
+    if fits(name) {
         return name.to_string();
     }
     let (stem, ext) = match name.rfind('.') {
-        Some(dot) if dot > 0 && name[dot..].encode_utf16().count() <= MAX_EXTENSION_UNITS => {
+        Some(dot)
+            if dot > 0
+                && name.len() - dot <= MAX_EXTENSION_BYTES
+                && name[dot..].encode_utf16().count() <= MAX_EXTENSION_UNITS =>
+        {
             name.split_at(dot)
         }
         _ => (name, ""),
     };
-    let budget = MAX_FILENAME_UNITS - ext.encode_utf16().count();
-    let mut units = 0;
-    let mut end = 0;
+    let unit_budget = MAX_FILENAME_UNITS - ext.encode_utf16().count();
+    let byte_budget = MAX_FILENAME_BYTES - ext.len();
+    let (mut units, mut end) = (0, 0);
     for ch in stem.chars() {
-        units += ch.len_utf16();
-        if units > budget {
+        if units + ch.len_utf16() > unit_budget || end + ch.len_utf8() > byte_budget {
             break;
         }
+        units += ch.len_utf16();
         end += ch.len_utf8();
     }
     let stem = if ext.is_empty() {
@@ -137,10 +142,6 @@ fn shorten(name: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    fn ok(name: &str) -> String {
-        sanitize_filename(name).unwrap_or_else(|e| panic!("`{name}` must be accepted: {e}"))
-    }
 
     #[test]
     fn legitimate_names_pass_unchanged() {
@@ -163,145 +164,122 @@ mod tests {
             "icon@2x.png",
             "caf\u{e9}\u{301}.txt",
             "\u{1F600} smile.png",
+            "\u{41f}\u{440}\u{438}\u{432}\u{435}\u{442}.docx",
             "console.log",
             "CONSOLE.txt",
             "COM10.txt",
             "LPT.txt",
             "a\u{200D}b.txt",
         ] {
-            assert_eq!(ok(name), name, "`{name}` must pass unchanged");
+            assert_eq!(sanitize_name(name), name, "`{name}` must pass unchanged");
         }
     }
 
+    /// A8: the table from the spec, plus the cases the old refusing sanitizer covered.
     #[test]
-    fn reserved_device_names_are_rejected_in_every_form() {
-        for name in [
-            "con",
-            "CON",
-            "CON.txt",
-            "con.tar.gz",
-            "Prn",
-            "aux.png",
-            "NUL",
-            "nul.",
-            "com1",
-            "COM9.log",
-            "COM0",
-            "lpt0.txt",
-            "LPT9",
-            "com\u{b9}.log",
-            "COM\u{b2}",
-            "lpt\u{b3}.txt",
-            "CONIN$",
-            "conout$.txt",
-            "CON .txt",
-            " con",
-            "con ",
+    fn the_sanitizer_table() {
+        for (raw, clean) in [
+            ("a:b.txt", "a_b.txt"),
+            ("CON.txt", "_CON.txt"),
+            ("con", "_con"),
+            ("con.tar.gz", "_con.tar.gz"),
+            ("Prn", "_Prn"),
+            ("nul.", "_nul"),
+            ("COM9.log", "_COM9.log"),
+            ("lpt\u{b3}.txt", "_lpt\u{b3}.txt"),
+            ("conout$.txt", "_conout$.txt"),
+            ("CON .txt", "_CON .txt"),
+            (" con", "_con"),
+            ("name. ", "name"),
+            ("name.", "name"),
+            ("name .. ", "name"),
+            ("name \u{a0}.", "name"),
+            ("  lead.txt", "lead.txt"),
+            ("a. b", "a. b"),
+            ("", "file"),
+            ("   ", "file"),
+            ("...", "file"),
+            (". . .", "file"),
+            ("..", "file"),
+            ("a/b", "a_b"),
+            ("a\\b", "a_b"),
+            ("note.txt:hidden_stream", "note.txt_hidden_stream"),
+            ("bad\0name.txt", "bad_name.txt"),
+            ("a\u{7}b.txt", "a_b.txt"),
+            ("what?.txt", "what_.txt"),
+            ("<a>|\"b\"*.txt", "_a___b__.txt"),
+            ("invoice\u{202E}fdp.exe", "invoicefdp.exe"),
+            ("\u{202E}\u{202E}", "file"),
+            ("x\u{2066}y\u{2069}z", "xyz"),
+            ("a\u{7f}b", "a_b"),
         ] {
-            assert!(
-                sanitize_filename(name).is_err(),
-                "`{name}` must be rejected"
-            );
-        }
-        for stem in ["CON", "nul", "Aux"] {
-            let name = format!("{stem}{}x", " ".repeat(300));
-            assert!(
-                sanitize_filename(&name).is_err(),
-                "`{stem}` + 300 spaces + x must be rejected"
-            );
+            assert_eq!(sanitize_name(raw), clean, "{raw:?}");
         }
     }
 
     #[test]
-    fn separators_streams_and_nul_are_rejected() {
-        for name in [
-            "..",
-            ".",
-            "...",
-            "",
-            "   ",
-            "   ...   ",
-            ". . .",
-            "a/b",
-            "a\\b",
-            "/etc/passwd",
-            "..\\..\\Windows\\System32\\cmd.exe",
-            "../evil.exe",
-            "a:b",
-            "note.txt:hidden_stream",
-            "photo.jpg:Zone.Identifier",
-            "bad\0name.txt",
-            "\0",
-        ] {
-            assert!(
-                sanitize_filename(name).is_err(),
-                "`{name:?}` must be rejected"
-            );
-        }
-    }
-
-    #[test]
-    fn names_that_shorten_to_nothing_are_rejected() {
-        let hollow = format!(".{}{}", " ".repeat(250), "x".repeat(40));
-        assert!(sanitize_filename(&hollow).is_err());
-    }
-
-    #[test]
-    fn trailing_dots_and_spaces_are_trimmed_in_any_order() {
-        assert_eq!(ok("name."), "name");
-        assert_eq!(ok("name .."), "name");
-        assert_eq!(ok("name. . "), "name");
-        assert_eq!(ok("name \u{a0}."), "name");
-        assert_eq!(ok("  lead.txt"), "lead.txt");
-        assert_eq!(ok("a. b"), "a. b");
-    }
-
-    #[test]
-    fn control_and_wildcard_characters_become_underscores() {
-        assert_eq!(ok("a\u{7}b.txt"), "a_b.txt");
-        assert_eq!(ok("a\nb"), "a_b");
-        assert_eq!(ok("what?.txt"), "what_.txt");
-        assert_eq!(ok("<a>|\"b\"*.txt"), "_a___b__.txt");
-    }
-
-    #[test]
-    fn bidi_spoofing_characters_are_dropped() {
-        assert_eq!(ok("invoice\u{202E}fdp.exe"), "invoicefdp.exe");
-        assert_eq!(ok("\u{202E}gpj.exe"), "gpj.exe");
-        assert_eq!(ok("a\u{200E}b\u{200F}c\u{061C}d"), "abcd");
-        assert_eq!(ok("x\u{2066}y\u{2069}z"), "xyz");
-        assert!(sanitize_filename("\u{202E}\u{202E}").is_err());
+    fn relative_paths_never_escape_the_folder() {
+        let parts = |raw: &str| sanitize_relpath(raw);
+        assert_eq!(parts("../../x"), ["x"]);
+        assert_eq!(
+            parts("..\\..\\Windows\\System32\\cmd.exe"),
+            ["Windows", "System32", "cmd.exe"]
+        );
+        assert_eq!(parts("/etc/passwd"), ["etc", "passwd"]);
+        assert_eq!(parts("C:\\x\\y.txt"), ["C_", "x", "y.txt"]);
+        assert_eq!(parts("a/./b//c."), ["a", "b", "c"]);
+        assert_eq!(parts("sub/CON/aux.txt"), ["sub", "_CON", "_aux.txt"]);
+        assert_eq!(parts(".."), Vec::<String>::new());
+        assert_eq!(parts(""), Vec::<String>::new());
+        assert_eq!(parts(" .. /x"), ["x"]);
+        assert_eq!(parts("a/.../b/. ./c"), ["a", "b", "c"]);
     }
 
     #[test]
     fn long_names_are_shortened_keeping_the_extension() {
-        let long = format!("{}.pdf", "a".repeat(300));
-        let out = ok(&long);
+        let long = format!("{}.pdf", "a".repeat(296));
+        assert_eq!(long.len(), 300);
+        let out = sanitize_name(&long);
         assert_eq!(out.encode_utf16().count(), MAX_FILENAME_UNITS);
         assert!(out.ends_with("aaa.pdf"));
 
         let wide = format!("{}.jpg", "\u{65e5}".repeat(300));
-        let out = ok(&wide);
-        assert!(out.encode_utf16().count() <= MAX_FILENAME_UNITS);
+        let out = sanitize_name(&wide);
+        assert!(
+            out.len() <= MAX_FILENAME_BYTES && out.encode_utf16().count() <= MAX_FILENAME_UNITS
+        );
         assert!(out.ends_with("\u{65e5}.jpg"));
 
         let astral = "\u{1F600}".repeat(150);
-        let out = ok(&astral);
-        assert_eq!(out.encode_utf16().count(), MAX_FILENAME_UNITS);
+        let out = sanitize_name(&astral);
+        assert_eq!(out.len(), MAX_FILENAME_BYTES);
         assert!(out.chars().all(|c| c == '\u{1F600}'));
 
-        let no_ext = "b".repeat(300);
-        assert_eq!(ok(&no_ext), "b".repeat(MAX_FILENAME_UNITS));
-
-        let long_ext = format!("x.{}", "e".repeat(300));
-        assert_eq!(ok(&long_ext).encode_utf16().count(), MAX_FILENAME_UNITS);
-
+        assert_eq!(
+            sanitize_name(&"b".repeat(300)),
+            "b".repeat(MAX_FILENAME_UNITS)
+        );
+        assert_eq!(
+            sanitize_name(&format!("x.{}", "e".repeat(300)))
+                .encode_utf16()
+                .count(),
+            MAX_FILENAME_UNITS
+        );
         let spaced = format!("{} .txt", "c".repeat(199));
-        assert!(std::path::Path::new(&ok(&spaced))
+        assert!(std::path::Path::new(&sanitize_name(&spaced))
             .extension()
             .is_some_and(|ext| ext == "txt"));
-
         let exact = "d".repeat(MAX_FILENAME_UNITS);
-        assert_eq!(ok(&exact), exact);
+        assert_eq!(sanitize_name(&exact), exact);
+        // A reserved stem padded far past the limit still ends up prefixed, never bare.
+        let padded = sanitize_name(&format!("CON{}x", " ".repeat(300)));
+        assert!(padded.starts_with("_CON"), "{padded}");
+        let reserved_long = sanitize_name(&format!("CON{}.txt", " ".repeat(300)));
+        assert!(reserved_long.starts_with("_CON"), "{reserved_long}");
+        assert!(
+            reserved_long.encode_utf16().count() <= MAX_FILENAME_UNITS,
+            "{} units",
+            reserved_long.encode_utf16().count()
+        );
     }
 }

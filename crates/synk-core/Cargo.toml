@@ -21,6 +21,7 @@ rcgen.workspace = true
 rustls.workspace = true
 tokio-rustls.workspace = true
 hex.workspace = true
+blake3.workspace = true
 image = { workspace = true, optional = true }
 
 [target.'cfg(windows)'.dependencies]

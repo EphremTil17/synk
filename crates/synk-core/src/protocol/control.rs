@@ -1,7 +1,7 @@
 use crate::error::{SynkError, SynkResult};
 use crate::sanitize::MAX_CLIPBOARD_TEXT_BYTES;
 
-use super::{PROTOCOL_MAGIC, PROTOCOL_VERSION, TRANSFER_CHUNK_BYTES};
+use super::{ChunkData, PROTOCOL_MAGIC, PROTOCOL_VERSION, TRANSFER_CHUNK_BYTES};
 
 pub(crate) const HEADER_LEN: usize = 8; // [magic:2][version:1][kind:1][payload_len:4]
 
@@ -19,9 +19,12 @@ const KIND_TRANSFER_OFFER: u8 = 8;
 const KIND_TRANSFER_CHUNK: u8 = 9;
 const KIND_TRANSFER_COMPLETE: u8 = 10;
 const KIND_TRANSFER_RESULT: u8 = 11;
-const KIND_TRANSFER_CANCEL: u8 = 12;
+const KIND_TRANSFER_STOP: u8 = 12;
 const KIND_PING: u8 = 13;
 const KIND_PONG: u8 = 14;
+const KIND_TRANSFER_ACCEPT: u8 = 15;
+const KIND_TRANSFER_ASK: u8 = 16;
+const KIND_TRANSFER_CREDIT: u8 = 17;
 
 const SMALL_FRAME_MAX: usize = 4 * 1024;
 const KEY_EVENT_MAX: usize = 16 * 1024;
@@ -47,10 +50,39 @@ pub struct ClipboardTextFrame {
 }
 
 /// What a transfer carries; decides which size limit and destination the receiver applies.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum TransferKind {
     File = 1,
     ClipboardImage = 2,
+    /// A directory of a folder transfer (size 0, no data), so empty ones survive.
+    Directory = 3,
+}
+
+/// What a receiver asks the sender to do with a stopped or failed transfer, and the sender's
+/// answer when it cannot.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AskAction {
+    /// Offer it again; it continues from what the receiver kept.
+    Resume = 1,
+    /// Offer it again after a failure.
+    Retry = 2,
+    /// End the job; the receiver has already dropped what it kept.
+    Cancel = 3,
+    /// The sender's answer: it no longer holds that job (the reason says why).
+    Unavailable = 4,
+}
+
+/// The folder a member of a folder transfer belongs to; every member offer carries it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TransferGroup {
+    /// Stable for this folder transfer across resumes and restarts; chosen by the sender.
+    pub key: [u8; 16],
+    /// The folder's own name (untrusted: the receiver sanitizes it).
+    pub folder: String,
+    /// Files in the whole folder transfer (directories not counted).
+    pub files: u64,
+    /// Bytes in the whole folder transfer.
+    pub bytes: u64,
 }
 
 /// All reliable messages sent over the mTLS 1.3 TCP control channel.
@@ -80,25 +112,62 @@ pub enum ControlFrame {
     TransferOffer {
         transfer_id: u64,
         kind: TransferKind,
+        /// A single image shared to Synk from another app: the receiver saves it like any file and
+        /// also puts it on its clipboard. Every other file, image or not, is only saved.
+        to_clipboard: bool,
+        /// Stable for this file across resumes and restarts; chosen by the sender.
+        file_key: [u8; 16],
+        /// The file name, or for a folder member its `/`-separated path inside the folder.
         name: String,
-        total_bytes: u64,
+        size: u64,
+        /// Modified time in milliseconds since the Unix epoch; 0 when unknown.
+        mtime_ms: u64,
+        group: Option<TransferGroup>,
+    },
+    /// The receiver takes the offer. It already holds the first `resume_pieces` pieces, whose
+    /// chaining values hash to `prefix_fingerprint` (0 pieces: start fresh).
+    TransferAccept {
+        transfer_id: u64,
+        resume_pieces: u64,
+        prefix_fingerprint: [u8; 32],
     },
     TransferChunk {
         transfer_id: u64,
         offset: u64,
-        data: Vec<u8>,
+        data: ChunkData,
     },
     TransferComplete {
         transfer_id: u64,
-        sha256: [u8; 32],
+        /// BLAKE3 of the whole file.
+        root: [u8; 32],
     },
     TransferResult {
         transfer_id: u64,
         ok: bool,
         reason: String,
     },
-    TransferCancel {
+    /// The receiver asks the sender about a file it is no longer receiving (`key` is a
+    /// `file_key`, or a group key with `whole_group`); the sender answers `Unavailable` with a
+    /// reason when it cannot do it.
+    TransferAsk {
+        key: [u8; 16],
+        whole_group: bool,
+        action: AskAction,
+        /// Empty except in an `Unavailable` answer.
+        reason: String,
+    },
+    /// Either side ends a transfer; the receiver keeps its partial data for a later resume
+    /// (pause) or discards it (cancel). No `TransferResult` follows.
+    TransferStop {
         transfer_id: u64,
+        keep_partial: bool,
+    },
+    /// The receiver has written the file up to `written` (an offset from the start of the file):
+    /// the sender may send up to a window beyond it. `u64::MAX` answers a `TransferStop`: every
+    /// chunk of that transfer sent before the stop has passed the receiver.
+    TransferCredit {
+        transfer_id: u64,
+        written: u64,
     },
     Ping {
         timestamp_us: u64,
@@ -133,10 +202,13 @@ impl ControlFrame {
             Self::KeyEvent(_) => "KeyEvent",
             Self::ClipboardText(_) => "ClipboardText",
             Self::TransferOffer { .. } => "TransferOffer",
+            Self::TransferAccept { .. } => "TransferAccept",
             Self::TransferChunk { .. } => "TransferChunk",
             Self::TransferComplete { .. } => "TransferComplete",
             Self::TransferResult { .. } => "TransferResult",
-            Self::TransferCancel { .. } => "TransferCancel",
+            Self::TransferStop { .. } => "TransferStop",
+            Self::TransferAsk { .. } => "TransferAsk",
+            Self::TransferCredit { .. } => "TransferCredit",
             Self::Ping { .. } => "Ping",
             Self::Pong { .. } => "Pong",
         }
@@ -161,9 +233,12 @@ const fn max_payload(kind: u8) -> Option<usize> {
         | KIND_PAIR_NONCE
         | KIND_PAIR_REVEAL
         | KIND_TRANSFER_OFFER
+        | KIND_TRANSFER_ACCEPT
         | KIND_TRANSFER_COMPLETE
         | KIND_TRANSFER_RESULT
-        | KIND_TRANSFER_CANCEL
+        | KIND_TRANSFER_STOP
+        | KIND_TRANSFER_ASK
+        | KIND_TRANSFER_CREDIT
         | KIND_PING
         | KIND_PONG => Some(SMALL_FRAME_MAX),
         KIND_KEY_EVENT => Some(KEY_EVENT_MAX),
@@ -275,28 +350,53 @@ pub fn encode_into(buf: &mut Vec<u8>, frame: &ControlFrame) -> SynkResult<()> {
         ControlFrame::TransferOffer {
             transfer_id,
             kind,
+            to_clipboard,
+            file_key,
             name,
-            total_bytes,
+            size,
+            mtime_ms,
+            group,
         } => {
             begin_frame(buf, KIND_TRANSFER_OFFER);
             buf.extend_from_slice(&transfer_id.to_be_bytes());
             buf.push(*kind as u8);
+            buf.push(u8::from(*to_clipboard));
+            buf.extend_from_slice(file_key);
             write_str(buf, name)?;
-            buf.extend_from_slice(&total_bytes.to_be_bytes());
+            buf.extend_from_slice(&size.to_be_bytes());
+            buf.extend_from_slice(&mtime_ms.to_be_bytes());
+            match group {
+                None => buf.push(0),
+                Some(group) => {
+                    buf.push(1);
+                    buf.extend_from_slice(&group.key);
+                    write_str(buf, &group.folder)?;
+                    buf.extend_from_slice(&group.files.to_be_bytes());
+                    buf.extend_from_slice(&group.bytes.to_be_bytes());
+                }
+            }
             KIND_TRANSFER_OFFER
+        }
+        ControlFrame::TransferAccept {
+            transfer_id,
+            resume_pieces,
+            prefix_fingerprint,
+        } => {
+            begin_frame(buf, KIND_TRANSFER_ACCEPT);
+            buf.extend_from_slice(&transfer_id.to_be_bytes());
+            buf.extend_from_slice(&resume_pieces.to_be_bytes());
+            buf.extend_from_slice(prefix_fingerprint);
+            KIND_TRANSFER_ACCEPT
         }
         ControlFrame::TransferChunk {
             transfer_id,
             offset,
             data,
         } => return encode_chunk_into(buf, *transfer_id, *offset, data),
-        ControlFrame::TransferComplete {
-            transfer_id,
-            sha256,
-        } => {
+        ControlFrame::TransferComplete { transfer_id, root } => {
             begin_frame(buf, KIND_TRANSFER_COMPLETE);
             buf.extend_from_slice(&transfer_id.to_be_bytes());
-            buf.extend_from_slice(sha256);
+            buf.extend_from_slice(root);
             KIND_TRANSFER_COMPLETE
         }
         ControlFrame::TransferResult {
@@ -315,10 +415,39 @@ pub fn encode_into(buf: &mut Vec<u8>, frame: &ControlFrame) -> SynkResult<()> {
             write_str(buf, reason)?;
             KIND_TRANSFER_RESULT
         }
-        ControlFrame::TransferCancel { transfer_id } => {
-            begin_frame(buf, KIND_TRANSFER_CANCEL);
+        ControlFrame::TransferStop {
+            transfer_id,
+            keep_partial,
+        } => {
+            begin_frame(buf, KIND_TRANSFER_STOP);
             buf.extend_from_slice(&transfer_id.to_be_bytes());
-            KIND_TRANSFER_CANCEL
+            buf.push(u8::from(*keep_partial));
+            KIND_TRANSFER_STOP
+        }
+        ControlFrame::TransferCredit {
+            transfer_id,
+            written,
+        } => {
+            begin_frame(buf, KIND_TRANSFER_CREDIT);
+            buf.extend_from_slice(&transfer_id.to_be_bytes());
+            buf.extend_from_slice(&written.to_be_bytes());
+            KIND_TRANSFER_CREDIT
+        }
+        ControlFrame::TransferAsk {
+            key,
+            whole_group,
+            action,
+            reason,
+        } => {
+            if reason.len() > MAX_RESULT_REASON_BYTES {
+                return Err(SynkError::Protocol("transfer ask reason too long".into()));
+            }
+            begin_frame(buf, KIND_TRANSFER_ASK);
+            buf.extend_from_slice(key);
+            buf.push(u8::from(*whole_group));
+            buf.push(*action as u8);
+            write_str(buf, reason)?;
+            KIND_TRANSFER_ASK
         }
         ControlFrame::Ping { timestamp_us } => {
             begin_frame(buf, KIND_PING);
@@ -423,23 +552,42 @@ pub(crate) fn decode_payload(kind: u8, payload: &[u8]) -> SynkResult<ControlFram
             kind: match cursor.read_u8()? {
                 1 => TransferKind::File,
                 2 => TransferKind::ClipboardImage,
+                3 => TransferKind::Directory,
                 other => {
                     return Err(SynkError::Protocol(format!(
                         "unknown transfer kind {other}"
                     )))
                 }
             },
+            to_clipboard: cursor.read_bool()?,
+            file_key: cursor.read_fixed()?,
             name: cursor.read_str()?,
-            total_bytes: cursor.read_u64()?,
+            size: cursor.read_u64()?,
+            mtime_ms: cursor.read_u64()?,
+            group: if cursor.read_bool()? {
+                Some(TransferGroup {
+                    key: cursor.read_fixed()?,
+                    folder: cursor.read_str()?,
+                    files: cursor.read_u64()?,
+                    bytes: cursor.read_u64()?,
+                })
+            } else {
+                None
+            },
+        },
+        KIND_TRANSFER_ACCEPT => ControlFrame::TransferAccept {
+            transfer_id: cursor.read_u64()?,
+            resume_pieces: cursor.read_u64()?,
+            prefix_fingerprint: cursor.read_fixed()?,
         },
         KIND_TRANSFER_CHUNK => ControlFrame::TransferChunk {
             transfer_id: cursor.read_u64()?,
             offset: cursor.read_u64()?,
-            data: cursor.read_bytes()?.to_vec(),
+            data: ChunkData::copy_from(cursor.read_bytes()?),
         },
         KIND_TRANSFER_COMPLETE => ControlFrame::TransferComplete {
             transfer_id: cursor.read_u64()?,
-            sha256: cursor.read_fixed()?,
+            root: cursor.read_fixed()?,
         },
         KIND_TRANSFER_RESULT => {
             let transfer_id = cursor.read_u64()?;
@@ -456,9 +604,35 @@ pub(crate) fn decode_payload(kind: u8, payload: &[u8]) -> SynkResult<ControlFram
                 reason,
             }
         }
-        KIND_TRANSFER_CANCEL => ControlFrame::TransferCancel {
+        KIND_TRANSFER_STOP => ControlFrame::TransferStop {
             transfer_id: cursor.read_u64()?,
+            keep_partial: cursor.read_bool()?,
         },
+        KIND_TRANSFER_CREDIT => ControlFrame::TransferCredit {
+            transfer_id: cursor.read_u64()?,
+            written: cursor.read_u64()?,
+        },
+        KIND_TRANSFER_ASK => {
+            let key = cursor.read_fixed()?;
+            let whole_group = cursor.read_bool()?;
+            let action = match cursor.read_u8()? {
+                1 => AskAction::Resume,
+                2 => AskAction::Retry,
+                3 => AskAction::Cancel,
+                4 => AskAction::Unavailable,
+                other => return Err(SynkError::Protocol(format!("unknown transfer ask {other}"))),
+            };
+            let reason = cursor.read_str()?;
+            if reason.len() > MAX_RESULT_REASON_BYTES {
+                return Err(SynkError::Protocol("transfer ask reason too long".into()));
+            }
+            ControlFrame::TransferAsk {
+                key,
+                whole_group,
+                action,
+                reason,
+            }
+        }
         KIND_PING => ControlFrame::Ping {
             timestamp_us: cursor.read_u64()?,
         },
@@ -599,24 +773,77 @@ mod tests {
             ControlFrame::TransferOffer {
                 transfer_id: 99,
                 kind: TransferKind::ClipboardImage,
+                to_clipboard: false,
+                file_key: [0x44; 16],
                 name: "photo.jpg".to_string(),
-                total_bytes: 1_048_576,
+                size: 1_048_576,
+                mtime_ms: 1_765_400_000_000,
+                group: None,
+            },
+            ControlFrame::TransferOffer {
+                transfer_id: 101,
+                kind: TransferKind::File,
+                to_clipboard: true,
+                file_key: [0x48; 16],
+                name: "PXL_20261211.jpg".to_string(),
+                size: 4_200_000,
+                mtime_ms: 1_765_400_000_000,
+                group: None,
+            },
+            ControlFrame::TransferOffer {
+                transfer_id: 100,
+                kind: TransferKind::Directory,
+                to_clipboard: false,
+                file_key: [0x45; 16],
+                name: "Holiday/day 1".to_string(),
+                size: 0,
+                mtime_ms: 0,
+                group: Some(TransferGroup {
+                    key: [0x46; 16],
+                    folder: "Holiday".to_string(),
+                    files: 124,
+                    bytes: 3_435_973_836,
+                }),
+            },
+            ControlFrame::TransferAccept {
+                transfer_id: 99,
+                resume_pieces: 4,
+                prefix_fingerprint: [0x47; 32],
             },
             ControlFrame::TransferChunk {
                 transfer_id: 99,
                 offset: 16_320,
-                data: vec![7; 1000],
+                data: vec![7; 1000].into(),
             },
             ControlFrame::TransferComplete {
                 transfer_id: 99,
-                sha256: [0xAB; 32],
+                root: [0xAB; 32],
             },
             ControlFrame::TransferResult {
                 transfer_id: 99,
                 ok: false,
                 reason: "disk full".to_string(),
             },
-            ControlFrame::TransferCancel { transfer_id: 99 },
+            ControlFrame::TransferStop {
+                transfer_id: 99,
+                keep_partial: true,
+            },
+            ControlFrame::TransferCredit {
+                transfer_id: 99,
+                written: 9 << 20,
+            },
+            ControlFrame::TransferAsk {
+                key: [0x48; 16],
+                whole_group: true,
+                action: AskAction::Resume,
+                reason: String::new(),
+            },
+            ControlFrame::TransferAsk {
+                key: [0x49; 16],
+                whole_group: false,
+                action: AskAction::Unavailable,
+                reason: "the PC no longer has this file".into(),
+            },
             ControlFrame::Ping { timestamp_us: 5 },
             ControlFrame::Pong { timestamp_us: 6 },
         ]
@@ -640,7 +867,7 @@ mod tests {
         let via_frame = encode_frame(&ControlFrame::TransferChunk {
             transfer_id: 4,
             offset: 32,
-            data,
+            data: data.into(),
         })
         .unwrap();
         assert_eq!(direct, via_frame);
@@ -665,13 +892,16 @@ mod tests {
     }
 
     #[test]
-    fn v1_header_is_a_clear_version_error() {
+    fn an_older_header_is_a_clear_version_error_naming_both_versions() {
         let mut bytes = encode_frame(&ControlFrame::Ping { timestamp_us: 1 }).unwrap();
-        bytes[2] = 1;
-        assert!(matches!(
-            decode_frame(&bytes),
-            Err(SynkError::ProtocolVersion(1))
-        ));
+        bytes[2] = 2;
+        let err = decode_frame(&bytes).unwrap_err();
+        assert!(matches!(err, SynkError::ProtocolVersion(2)));
+        let text = err.to_string();
+        assert!(
+            text.contains("version 2") && text.contains("version 3"),
+            "{text}"
+        );
     }
 
     #[test]
@@ -693,7 +923,10 @@ mod tests {
         assert!(parse_header(&header(KIND_TRANSFER_CHUNK, TRANSFER_CHUNK_MAX as u32 + 1)).is_err());
         assert!(parse_header(&header(KIND_CLIPBOARD_TEXT, CLIPBOARD_TEXT_MAX as u32)).is_ok());
         assert!(parse_header(&header(0, 1)).is_err());
-        assert!(parse_header(&header(15, 1)).is_err());
+        assert!(parse_header(&header(KIND_TRANSFER_ACCEPT, 4096)).is_ok());
+        assert!(parse_header(&header(KIND_TRANSFER_ASK, 4096)).is_ok());
+        assert!(parse_header(&header(KIND_TRANSFER_CREDIT, 4096)).is_ok());
+        assert!(parse_header(&header(18, 1)).is_err());
     }
 
     #[test]
@@ -759,5 +992,72 @@ mod tests {
                 let _ = decode_frame(&mutated);
             }
         }
+    }
+
+    #[test]
+    #[expect(
+        clippy::cast_possible_truncation,
+        reason = "the payload lengths here are a few hundred bytes"
+    )]
+    fn transfer_payloads_with_lying_lengths_or_junk_are_refused() {
+        let mut rng = 0x9E37_79B9_7F4A_7C15_u64;
+        let mut next = move || {
+            rng ^= rng << 13;
+            rng ^= rng >> 7;
+            rng ^= rng << 17;
+            rng
+        };
+        for kind in [
+            KIND_TRANSFER_OFFER,
+            KIND_TRANSFER_ACCEPT,
+            KIND_TRANSFER_CHUNK,
+            KIND_TRANSFER_COMPLETE,
+            KIND_TRANSFER_RESULT,
+            KIND_TRANSFER_STOP,
+            KIND_TRANSFER_ASK,
+            KIND_TRANSFER_CREDIT,
+        ] {
+            for _ in 0..2000 {
+                let len = (next() % 300) as usize;
+                let payload: Vec<u8> = (0..len).map(|_| next() as u8).collect();
+                // Anything may come of random bytes except a panic, and what decodes re-encodes.
+                if let Ok(frame) = decode_payload(kind, &payload) {
+                    assert_eq!(encode_frame(&frame).unwrap()[HEADER_LEN..], payload[..]);
+                }
+            }
+        }
+        // A chunk whose inner length claims more than the frame holds.
+        let mut chunk = encode_frame(&ControlFrame::TransferChunk {
+            transfer_id: 1,
+            offset: 0,
+            data: vec![1; 10].into(),
+        })
+        .unwrap();
+        chunk[HEADER_LEN + 16..HEADER_LEN + 20].copy_from_slice(&11u32.to_be_bytes());
+        assert!(decode_frame(&chunk).is_err());
+        // An offer with a group flag that is neither 0 nor 1.
+        let mut offer = encode_frame(&ControlFrame::TransferOffer {
+            transfer_id: 1,
+            kind: TransferKind::File,
+            to_clipboard: false,
+            file_key: [0; 16],
+            name: "a".into(),
+            size: 1,
+            mtime_ms: 0,
+            group: None,
+        })
+        .unwrap();
+        *offer.last_mut().unwrap() = 2;
+        assert!(decode_frame(&offer).is_err());
+        // An offer with a clipboard mark that is neither 0 nor 1 (it follows the id and kind).
+        *offer.last_mut().unwrap() = 0;
+        assert!(decode_frame(&offer).is_ok());
+        offer[HEADER_LEN + 9] = 2;
+        assert!(decode_frame(&offer).is_err());
+        let names: Vec<&str> = sample_frames()
+            .iter()
+            .map(ControlFrame::kind_name)
+            .collect();
+        assert!(names.contains(&"TransferAccept") && names.contains(&"TransferStop"));
     }
 }

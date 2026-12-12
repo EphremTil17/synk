@@ -16,13 +16,17 @@ use common::connect_pair;
 use synk_core::crypto::{random_bytes, DeviceIdentity};
 use synk_core::protocol::control::encode_frame;
 use synk_core::protocol::{
-    ClipboardTextFrame, ControlFrame, KeyEventFrame, TransferKind, TRANSFER_CHUNK_BYTES,
+    ClipboardTextFrame, ControlFrame, KeyEventFrame, TransferGroup, TransferKind,
+    TRANSFER_CHUNK_BYTES,
 };
-use synk_core::session::transfer::{send_transfer, Offer, TransferReceiver, TransferSink};
 use synk_core::session::{Session, SessionEnd, SessionHandles};
+use synk_core::transfer::{
+    for_receiver, for_sender, Commit, FileSink, Held, IncomingFile, Limits, OutgoingFile,
+    TransferEvent, TransferReceiver, TransferSender, TransferState,
+};
 use synk_core::transport::{FrameReader, FrameWriter};
 use synk_core::{SynkError, SynkResult};
-use tokio::io::{duplex, split, AsyncReadExt, AsyncWriteExt};
+use tokio::io::{duplex, split, AsyncWriteExt};
 
 #[expect(
     clippy::cast_possible_truncation,
@@ -47,7 +51,7 @@ fn random_text(max: usize) -> String {
     reason = "`below(n)` is less than `n`, which fits the target type"
 )]
 fn random_frame(kind: usize) -> ControlFrame {
-    match kind % 14 {
+    match kind % 15 {
         0 => ControlFrame::Hello {
             device_id: random_text(60),
             device_name: random_text(60),
@@ -77,32 +81,48 @@ fn random_frame(kind: usize) -> ControlFrame {
         }),
         7 => ControlFrame::TransferOffer {
             transfer_id: u64::from_le_bytes(random_bytes()),
-            kind: if below(2) == 1 {
-                TransferKind::File
-            } else {
-                TransferKind::ClipboardImage
-            },
+            kind: [
+                TransferKind::File,
+                TransferKind::ClipboardImage,
+                TransferKind::Directory,
+            ][below(3)],
+            to_clipboard: below(2) == 1,
+            file_key: random_bytes(),
             name: random_text(200),
-            total_bytes: u64::from_le_bytes(random_bytes()),
+            size: u64::from_le_bytes(random_bytes()),
+            mtime_ms: u64::from_le_bytes(random_bytes()),
+            group: (below(2) == 1).then(|| TransferGroup {
+                key: random_bytes(),
+                folder: random_text(100),
+                files: u64::from_le_bytes(random_bytes()),
+                bytes: u64::from_le_bytes(random_bytes()),
+            }),
         },
         8 => ControlFrame::TransferChunk {
             transfer_id: u64::from_le_bytes(random_bytes()),
             offset: u64::from_le_bytes(random_bytes()),
             data: (0..below(TRANSFER_CHUNK_BYTES + 1))
                 .map(|_| below(256) as u8)
-                .collect(),
+                .collect::<Vec<u8>>()
+                .into(),
         },
         9 => ControlFrame::TransferComplete {
             transfer_id: u64::from_le_bytes(random_bytes()),
-            sha256: random_bytes(),
+            root: random_bytes(),
         },
         10 => ControlFrame::TransferResult {
             transfer_id: u64::from_le_bytes(random_bytes()),
             ok: below(2) == 1,
             reason: random_text(200),
         },
-        11 => ControlFrame::TransferCancel {
+        11 => ControlFrame::TransferStop {
             transfer_id: u64::from_le_bytes(random_bytes()),
+            keep_partial: below(2) == 1,
+        },
+        14 => ControlFrame::TransferAccept {
+            transfer_id: u64::from_le_bytes(random_bytes()),
+            resume_pieces: u64::from_le_bytes(random_bytes()),
+            prefix_fingerprint: random_bytes(),
         },
         12 => ControlFrame::Ping {
             timestamp_us: u64::from_le_bytes(random_bytes()),
@@ -171,75 +191,101 @@ struct CountingSink {
     bytes: Arc<AtomicU64>,
 }
 
-impl TransferSink for CountingSink {
-    fn begin(&mut self, _offer: &Offer<'_>) -> SynkResult<()> {
+impl FileSink for CountingSink {
+    type Partial = ();
+
+    fn begin(&mut self, _file: &IncomingFile<'_>) -> SynkResult<((), Option<Held>)> {
+        Ok(((), None))
+    }
+    fn make_dir(&mut self, _dir: &IncomingFile<'_>) -> SynkResult<()> {
         Ok(())
     }
-    fn write(&mut self, data: &[u8]) -> SynkResult<()> {
+    fn group_folder(&mut self, _key: &[u8; 16], folder: &str) -> SynkResult<String> {
+        Ok(folder.to_owned())
+    }
+    fn truncate(&mut self, (): &mut (), _len: u64) -> SynkResult<()> {
+        Ok(())
+    }
+    fn write_at(&mut self, (): &mut (), _offset: u64, data: &[u8]) -> SynkResult<()> {
         self.bytes.fetch_add(data.len() as u64, Ordering::Relaxed);
         Ok(())
     }
-    fn finish(&mut self, _ok: bool) -> SynkResult<()> {
-        Ok(())
+    fn commit(&mut self, (): (), _mtime_ms: u64, done: Commit) {
+        done.finish(Ok(()));
     }
+    fn abort(&mut self, (): (), _keep: bool) {}
+    fn discard(&mut self, _key: &[u8; 16], _whole_group: bool) {}
 }
 
-/// Run one side of a bidirectional bulk test: send `total` bytes and receive the peer's, until the
-/// peer's result for our transfer and our own receive both succeed.
-async fn bulk_side(mut handles: SessionHandles, transfer_id: u64, total: u64) -> (u64, bool) {
-    let bulk = handles.bulk.clone();
-    let sender = tokio::spawn(async move {
-        send_transfer(
-            &bulk,
-            transfer_id,
-            TransferKind::File,
-            "bulk.bin",
-            tokio::io::repeat(0x5a).take(total),
-            total,
-            |_| {},
-        )
-        .await
-        .unwrap();
+/// Run one side of a bidirectional bulk test: send `total` bytes and receive the peer's, until
+/// both our transfer and the peer's have ended. Returns the bytes received and whether both
+/// succeeded. The caller keeps the session open until both sides are done, so the last result
+/// is not cut off.
+async fn bulk_side(handles: &mut SessionHandles, transfer_id: u64, total: u64) -> (u64, bool) {
+    let (event_tx, mut events) = tokio::sync::mpsc::unbounded_channel();
+    let on_event = Arc::new(move |event| {
+        let _ = event_tx.send(event);
     });
+    let sender = TransferSender::start(handles.bulk.clone(), on_event.clone());
+    let payload = vec![0x5a; usize::try_from(total).unwrap()];
+    sender.send(OutgoingFile::file(
+        transfer_id,
+        TransferKind::File,
+        random_bytes(),
+        "bulk.bin",
+        Arc::new(payload),
+    ));
 
     let received = Arc::new(AtomicU64::new(0));
+    let hi = handles.hi.clone();
     let mut receiver = TransferReceiver::new(
         CountingSink {
             bytes: Arc::clone(&received),
         },
-        u64::MAX,
-        u64::MAX,
+        Limits {
+            max_image_bytes: u64::MAX,
+        },
+        Arc::new(move |frame| hi.try_send(frame).unwrap()),
+        on_event,
     );
-    let (mut got_result, mut sent_ok) = (false, false);
-    let mut receive_ok = false;
-    while !(got_result && receive_ok) {
-        let Some(frame) = handles.incoming.recv().await else {
-            break;
-        };
-        match &frame {
-            ControlFrame::TransferResult { ok, .. } => {
-                got_result = true;
-                sent_ok = *ok;
+    let (mut sent, mut got) = (None, None);
+    while sent.is_none() || got.is_none() {
+        tokio::select! {
+            frame = handles.incoming.recv() => {
+                let Some(frame) = frame else { break };
+                if for_sender(&frame) {
+                    sender.handle(frame.clone());
+                }
+                if for_receiver(&frame) {
+                    receiver.handle(&frame);
+                }
             }
-            _ => {
-                if let Some(reply) = receiver.handle(&frame) {
-                    if matches!(&reply, ControlFrame::TransferResult { ok: true, .. }) {
-                        receive_ok = true;
+            Some(event) = events.recv() => {
+                if let TransferEvent::State { transfer_id: id, state, .. } = event {
+                    if state.is_final() {
+                        let ok = Some(state == TransferState::Done);
+                        if id == transfer_id { sent = ok } else { got = ok }
                     }
-                    handles.hi.send(reply).await.unwrap();
                 }
             }
         }
     }
-    sender.await.unwrap();
-    (received.load(Ordering::Relaxed), sent_ok && receive_ok)
+    (
+        received.load(Ordering::Relaxed),
+        sent == Some(true) && got == Some(true),
+    )
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn simultaneous_20_mib_transfers_in_both_directions_complete() {
     const TOTAL: u64 = 20 * 1024 * 1024;
-    let (phone, host) = start_over_tls(pinned_pair().await);
-    let both = async { tokio::join!(bulk_side(phone, 1, TOTAL), bulk_side(host, 2, TOTAL)) };
+    let (mut phone, mut host) = start_over_tls(pinned_pair().await);
+    let both = async {
+        tokio::join!(
+            bulk_side(&mut phone, 1, TOTAL),
+            bulk_side(&mut host, 2, TOTAL)
+        )
+    };
     let ((phone_got, phone_ok), (host_got, host_ok)) =
         tokio::time::timeout(Duration::from_secs(30), both)
             .await
@@ -250,40 +296,63 @@ async fn simultaneous_20_mib_transfers_in_both_directions_complete() {
 
 #[tokio::test]
 async fn a_key_event_overtakes_a_running_transfer() {
-    const TOTAL: u64 = 16 * 1024 * 1024;
+    const TOTAL: usize = 16 * 1024 * 1024;
     // A pipe smaller than one frame keeps little data in flight between the two writers' queues,
     // so what is measured is the session's priority lane rather than transport buffering.
     let (a, b) = duplex(4096);
     let (ar, aw) = split(a);
     let (br, bw) = split(b);
-    let sender_side = Session::start(FrameReader::new(ar), FrameWriter::new(aw));
+    let mut sender_side = Session::start(FrameReader::new(ar), FrameWriter::new(aw));
     let mut receiver_side = Session::start(FrameReader::new(br), FrameWriter::new(bw));
 
-    let bulk = sender_side.bulk.clone();
-    let transfer = tokio::spawn(async move {
-        send_transfer(
-            &bulk,
-            9,
-            TransferKind::File,
-            "big",
-            tokio::io::repeat(1).take(TOTAL),
-            TOTAL,
-            |_| {},
-        )
-        .await
-        .unwrap();
+    let sender = TransferSender::start(sender_side.bulk.clone(), Arc::new(|_| {}));
+    sender.send(OutgoingFile::file(
+        9,
+        TransferKind::File,
+        [9; 16],
+        "big",
+        Arc::new(vec![1u8; TOTAL]),
+    ));
+    // The sender waits for the receiver's answer before it streams.
+    let answers = tokio::spawn(async move {
+        while let Some(frame) = sender_side.incoming.recv().await {
+            sender.handle(frame);
+        }
     });
 
     let chunks_seen = Arc::new(AtomicU64::new(0));
     let seen = Arc::clone(&chunks_seen);
     let (key_tx, key_rx) = tokio::sync::oneshot::channel();
+    let accept = receiver_side.hi.clone();
     let consumer = tokio::spawn(async move {
         let mut key_tx = Some(key_tx);
         let mut saw_complete_before_key = false;
         while let Some(frame) = receiver_side.incoming.recv().await {
             match frame {
-                ControlFrame::TransferChunk { .. } => {
+                ControlFrame::TransferOffer { transfer_id, .. } => {
+                    accept
+                        .send(ControlFrame::TransferAccept {
+                            transfer_id,
+                            resume_pieces: 0,
+                            prefix_fingerprint: [0; 32],
+                        })
+                        .await
+                        .unwrap();
+                }
+                ControlFrame::TransferChunk {
+                    transfer_id,
+                    offset,
+                    data,
+                } => {
                     seen.fetch_add(1, Ordering::SeqCst);
+                    // A receiver reports what it wrote, or the sender stops at a window.
+                    accept
+                        .send(ControlFrame::TransferCredit {
+                            transfer_id,
+                            written: offset + data.len() as u64,
+                        })
+                        .await
+                        .unwrap();
                 }
                 ControlFrame::TransferComplete { .. } => {
                     saw_complete_before_key |= key_tx.is_some();
@@ -318,12 +387,12 @@ async fn a_key_event_overtakes_a_running_transfer() {
         "{overtaken} bulk frames arrived between the send and its arrival"
     );
 
-    transfer.await.unwrap();
     let (got_key, complete_before_key) = consumer.await.unwrap();
     assert!(
         got_key && !complete_before_key,
         "the key event must arrive while the transfer is still running"
     );
+    answers.abort();
 }
 
 #[tokio::test]
@@ -455,12 +524,18 @@ async fn an_orderly_close_ends_the_peer_with_peer_ended_and_the_closer_with_clos
     let (phone, mut host) = start_over_tls(pinned_pair().await);
     phone
         .hi
-        .send(ControlFrame::TransferCancel { transfer_id: 9 })
+        .send(ControlFrame::TransferStop {
+            transfer_id: 9,
+            keep_partial: true,
+        })
         .await
         .unwrap();
     assert_eq!(
         host.incoming.recv().await,
-        Some(ControlFrame::TransferCancel { transfer_id: 9 })
+        Some(ControlFrame::TransferStop {
+            transfer_id: 9,
+            keep_partial: true
+        })
     );
     phone.closed.close_orderly();
     let host_end = tokio::time::timeout(Duration::from_secs(3), host.closed.wait())
@@ -482,7 +557,10 @@ async fn orderly_closes_under_traffic_always_end_the_peer_with_peer_ended() {
             // The host keeps talking to the phone right up to the close.
             let talker = tokio::spawn(async move {
                 for n in 0.. {
-                    let frame = ControlFrame::TransferCancel { transfer_id: n };
+                    let frame = ControlFrame::TransferStop {
+                        transfer_id: n,
+                        keep_partial: false,
+                    };
                     if hi.send(frame).await.is_err() {
                         break;
                     }
@@ -572,7 +650,7 @@ async fn invalid_bytes_from_the_peer_end_the_session_with_a_protocol_error() {
     let (sr, sw) = split(server);
     let mut session = Session::start(FrameReader::new(sr), FrameWriter::new(sw));
     let (_cr, mut cw) = split(client);
-    cw.write_all(&[0x53, 0x59, 2, 99, 0, 0, 0, 1, 0])
+    cw.write_all(&[0x53, 0x59, 3, 99, 0, 0, 0, 1, 0])
         .await
         .unwrap();
     let end = tokio::time::timeout(Duration::from_secs(2), session.closed.wait())

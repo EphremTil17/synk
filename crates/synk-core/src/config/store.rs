@@ -201,11 +201,6 @@ pub fn validate(config: &SynkConfig) -> SynkResult<()> {
             "clipboard.max_image_mb must be between 1 and {MAX_IMAGE_MB_LIMIT}"
         )));
     }
-    if config.files.max_file_mb == 0 {
-        return Err(SynkError::Config(
-            "files.max_file_mb must be at least 1".to_string(),
-        ));
-    }
     if !(0.1..=5.0).contains(&config.input.pointer_sensitivity) {
         return Err(SynkError::Config(
             "input.pointer_sensitivity must be between 0.1 and 5.0".to_string(),
@@ -401,7 +396,21 @@ show_targets = false
         assert_eq!(cfg.input.pointer_sensitivity, 1.5);
         assert_eq!(cfg.files, FilesConfig::default());
         assert!(cfg.files.receive_enabled);
-        assert_eq!(cfg.files.max_file_mb, 4096);
+    }
+
+    /// A34 (Decision 25): a file from a version with a size cap on received files still loads,
+    /// keeping its other settings.
+    #[test]
+    fn a_config_with_the_old_file_size_cap_still_loads() {
+        let dir = TempDir::new("max-file");
+        fs::write(
+            dir.config(),
+            "[files]\nreceive_enabled = false\nmax_file_mb = 4096\n",
+        )
+        .unwrap();
+        let cfg = load_or_create(&dir.config()).unwrap();
+        assert!(!dir.corrupt().exists());
+        assert!(!cfg.files.receive_enabled);
     }
 
     #[test]
@@ -430,8 +439,6 @@ show_targets = false
             cfg.clipboard.max_image_mb = good;
             assert!(validate(&cfg).is_ok(), "{good} must pass");
         }
-        cfg.files.max_file_mb = 0;
-        assert!(validate(&cfg).is_err());
     }
 
     #[test]

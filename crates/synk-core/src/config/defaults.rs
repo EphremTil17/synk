@@ -6,7 +6,6 @@ pub const DEFAULT_CONTROL_PORT: u16 = 41721;
 pub const DEFAULT_INPUT_UDP_PORT: u16 = 41722;
 pub const DEFAULT_MAX_IMAGE_MB: u32 = 25;
 pub const DEFAULT_OTP_CLEAR_SECS: u32 = 60;
-pub const DEFAULT_MAX_FILE_MB: u32 = 4096;
 
 /// Build a safe, lean default configuration for first launch.
 pub fn default_config() -> SynkConfig {
@@ -63,7 +62,6 @@ impl Default for FilesConfig {
     fn default() -> Self {
         Self {
             receive_enabled: true,
-            max_file_mb: DEFAULT_MAX_FILE_MB,
         }
     }
 }

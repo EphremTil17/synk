@@ -7,7 +7,7 @@ pub mod sas;
 pub mod tls;
 pub mod udp_cipher;
 
-use ring::digest::{self, Context, SHA256};
+use ring::digest::{self, SHA256};
 use ring::rand::{SecureRandom, SystemRandom};
 
 pub use identity::DeviceIdentity;
@@ -20,31 +20,6 @@ pub fn sha256(data: &[u8]) -> [u8; 32] {
     let mut out = [0u8; 32];
     out.copy_from_slice(digest::digest(&SHA256, data).as_ref());
     out
-}
-
-/// Incremental SHA-256 for streams that are never held in memory whole.
-pub struct Sha256Stream(Context);
-
-impl Sha256Stream {
-    pub fn new() -> Self {
-        Self(Context::new(&SHA256))
-    }
-
-    pub fn update(&mut self, data: &[u8]) {
-        self.0.update(data);
-    }
-
-    pub fn finish(self) -> [u8; 32] {
-        let mut out = [0u8; 32];
-        out.copy_from_slice(self.0.finish().as_ref());
-        out
-    }
-}
-
-impl Default for Sha256Stream {
-    fn default() -> Self {
-        Self::new()
-    }
 }
 
 /// `N` bytes from the operating system's CSPRNG.
@@ -68,15 +43,9 @@ mod tests {
     use super::*;
 
     #[test]
-    fn sha256_known_vector_and_stream_agree() {
+    fn sha256_known_vector() {
         let expected = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad";
         assert_eq!(hex::encode(sha256(b"abc")), expected);
-
-        let mut stream = Sha256Stream::new();
-        stream.update(b"a");
-        stream.update(b"");
-        stream.update(b"bc");
-        assert_eq!(hex::encode(stream.finish()), expected);
     }
 
     #[test]

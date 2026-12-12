@@ -19,39 +19,53 @@ use image::{ImageFormat, Rgba, RgbaImage};
 use synk_core::crypto::{build_client_config, build_server_config, DeviceIdentity, PeerTrustMode};
 use synk_core::protocol::{ClipboardTextFrame, ControlFrame, InputState, TransferKind};
 use synk_core::sanitize::{
-    detect_image_magic, sanitize_clipboard_image, sanitize_filename, DetectedImageFormat,
+    detect_image_magic, sanitize_clipboard_image, sanitize_relpath, DetectedImageFormat,
     MAX_CLIPBOARD_IMAGE_BYTES,
 };
-use synk_core::session::transfer::{send_transfer, Offer, TransferReceiver, TransferSink};
 use synk_core::session::{handshake, LocalInfo, Role, Session};
+use synk_core::transfer::{
+    for_receiver, Commit, FileSink, Held, IncomingFile, Limits, OutgoingFile, TransferReceiver,
+    TransferSender,
+};
 use synk_core::transport::{
     accept_mtls, connect_mtls, UdpInputReceiver, UdpInputSender, UdpOpener, UdpReject,
 };
 use synk_core::{SynkError, SynkResult};
 use tokio::net::TcpListener;
 
-/// Collects a transfer in memory and publishes it only when `finish(true)` commits it.
+/// Collects a transfer in memory and publishes it only when it is committed.
 #[derive(Clone, Default)]
 struct ImageSink {
-    partial: Arc<Mutex<Vec<u8>>>,
     committed: Arc<Mutex<Option<Vec<u8>>>>,
 }
 
-impl TransferSink for ImageSink {
-    fn begin(&mut self, offer: &Offer<'_>) -> SynkResult<()> {
-        assert_eq!(offer.kind, TransferKind::ClipboardImage);
-        self.partial.lock().unwrap().clear();
+impl FileSink for ImageSink {
+    type Partial = Vec<u8>;
+
+    fn begin(&mut self, file: &IncomingFile<'_>) -> SynkResult<(Vec<u8>, Option<Held>)> {
+        assert_eq!(file.kind, TransferKind::ClipboardImage);
+        Ok((Vec::new(), None))
+    }
+    fn make_dir(&mut self, _dir: &IncomingFile<'_>) -> SynkResult<()> {
+        unreachable!()
+    }
+    fn group_folder(&mut self, _key: &[u8; 16], folder: &str) -> SynkResult<String> {
+        Ok(folder.to_owned())
+    }
+    fn truncate(&mut self, partial: &mut Vec<u8>, _len: u64) -> SynkResult<()> {
+        partial.clear();
         Ok(())
     }
-    fn write(&mut self, data: &[u8]) -> SynkResult<()> {
-        self.partial.lock().unwrap().extend_from_slice(data);
+    fn write_at(&mut self, partial: &mut Vec<u8>, _offset: u64, data: &[u8]) -> SynkResult<()> {
+        partial.extend_from_slice(data);
         Ok(())
     }
-    fn finish(&mut self, ok: bool) -> SynkResult<()> {
-        let bytes = std::mem::take(&mut *self.partial.lock().unwrap());
-        *self.committed.lock().unwrap() = ok.then_some(bytes);
-        Ok(())
+    fn commit(&mut self, partial: Vec<u8>, _mtime_ms: u64, done: Commit) {
+        *self.committed.lock().unwrap() = Some(partial);
+        done.finish(Ok(()));
     }
+    fn abort(&mut self, _partial: Vec<u8>, _keep: bool) {}
+    fn discard(&mut self, _key: &[u8; 16], _whole_group: bool) {}
 }
 
 fn local(id: &str, name: &str, udp_port: u16) -> LocalInfo {
@@ -224,21 +238,35 @@ async fn e2e_pairing_pinned_reconnect_input_stream_and_image_transfer() {
     let mut raw_png = Vec::new();
     img.write_to(&mut Cursor::new(&mut raw_png), ImageFormat::Png)
         .unwrap();
-    let total = raw_png.len() as u64;
-    send_transfer(
-        &phone.bulk,
+    let phone_sender = TransferSender::start(phone.bulk.clone(), Arc::new(|_| {}));
+    assert!(phone_sender.send(OutgoingFile::file(
         1,
         TransferKind::ClipboardImage,
+        [1; 16],
         "clip.png",
-        Cursor::new(raw_png),
-        total,
-        |_| {},
-    )
-    .await
-    .unwrap();
+        Arc::new(raw_png),
+    )));
+    // The phone's sender streams once the host's answer reaches it.
+    let answers = tokio::spawn(async move {
+        let mut seen = Vec::new();
+        while let Some(frame) = phone_incoming.recv().await {
+            let done = matches!(frame, ControlFrame::TransferResult { .. });
+            seen.push(frame.clone());
+            phone_sender.handle(frame);
+            if done {
+                break;
+            }
+        }
+        seen
+    });
 
     let sink = ImageSink::default();
-    let mut receiver = TransferReceiver::new(sink.clone(), 0, MAX_CLIPBOARD_IMAGE_BYTES as u64);
+    let limits = Limits {
+        max_image_bytes: MAX_CLIPBOARD_IMAGE_BYTES as u64,
+    };
+    let win_hi = win.hi.clone();
+    let replies = Arc::new(move |frame| win_hi.try_send(frame).unwrap());
+    let mut receiver = TransferReceiver::new(sink.clone(), limits, replies, Arc::new(|_| {}));
     let mut got_text = false;
     while sink.committed.lock().unwrap().is_none() {
         match win.incoming.recv().await.expect("session ended early") {
@@ -247,11 +275,8 @@ async fn e2e_pairing_pinned_reconnect_input_stream_and_image_transfer() {
                 assert!(clip.sensitive);
                 got_text = true;
             }
-            other => {
-                if let Some(reply) = receiver.handle(&other) {
-                    win.hi.send(reply).await.unwrap();
-                }
-            }
+            other if for_receiver(&other) => receiver.handle(&other),
+            other => panic!("unexpected {}", other.kind_name()),
         }
     }
     assert!(
@@ -265,14 +290,22 @@ async fn e2e_pairing_pinned_reconnect_input_stream_and_image_transfer() {
         detect_image_magic(&sanitized.png_bytes),
         Some(DetectedImageFormat::Png)
     );
-    match phone_incoming.recv().await.unwrap() {
-        ControlFrame::TransferResult {
-            transfer_id: 1,
-            ok: true,
-            ..
-        } => {}
-        other => panic!("expected an ok TransferResult, got {}", other.kind_name()),
-    }
+    let answers = answers.await.unwrap();
+    assert!(matches!(
+        answers[..],
+        [
+            ControlFrame::TransferAccept {
+                transfer_id: 1,
+                resume_pieces: 0,
+                ..
+            },
+            ControlFrame::TransferResult {
+                transfer_id: 1,
+                ok: true,
+                ..
+            }
+        ]
+    ));
     host_udp.await.unwrap();
 
     // --- Stage 3: an unpinned attacker must never complete mTLS against a pinned host ---
@@ -317,20 +350,22 @@ fn sanitizer_blocks_adversarial_mutations() {
     assert!(sanitize_clipboard_image(&raw, raw.len() - 1).is_err());
     assert!(sanitize_clipboard_image(&raw, raw.len()).is_ok());
 
-    // 3) NTFS traversal, ADS, null bytes, and reserved names must all be rejected.
-    let hostile_names = [
-        "..\\..\\Windows\\System32\\cmd.exe",
-        "subdir/payload.png",
-        "photo.jpg:Zone.Identifier",
-        "AUX.png",
-        "LPT1",
-        "bad\0name.txt",
-        "   ...   ",
-    ];
-    for name in hostile_names {
-        assert!(
-            sanitize_filename(name).is_err(),
-            "hostile filename `{name}` must be rejected"
-        );
+    // 3) NTFS traversal, ADS, null bytes and reserved names are made harmless, never kept.
+    for (name, clean) in [
+        (
+            "..\\..\\Windows\\System32\\cmd.exe",
+            vec!["Windows", "System32", "cmd.exe"],
+        ),
+        ("subdir/payload.png", vec!["subdir", "payload.png"]),
+        (
+            "photo.jpg:Zone.Identifier",
+            vec!["photo.jpg_Zone.Identifier"],
+        ),
+        ("AUX.png", vec!["_AUX.png"]),
+        ("LPT1", vec!["_LPT1"]),
+        ("bad\0name.txt", vec!["bad_name.txt"]),
+        ("   ...   ", vec![]),
+    ] {
+        assert_eq!(sanitize_relpath(name), clean, "{name:?}");
     }
 }

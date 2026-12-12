@@ -9,7 +9,8 @@
 //! - `discovery`: LAN UDP device discovery beacons
 //! - `transport`: hybrid TCP (reliable control/clipboard/files) + UDP (low-latency mouse)
 //! - `host_input`: (Windows only) the `SendInput` injector and the input state machine shared by the daemon and the benchmark
-//! - `session`: handshake and pairing, the cancel-safe session runner, and streaming transfers
+//! - `session`: handshake and pairing, and the cancel-safe session runner
+//! - `transfer`: the resumable, verified file-transfer engine (wire protocol v3), names and categories
 
 pub mod config;
 pub mod crypto;
@@ -22,6 +23,7 @@ pub mod logging;
 pub mod protocol;
 pub mod sanitize;
 pub mod session;
+pub mod transfer;
 pub mod transport;
 
 pub use error::{SynkError, SynkResult};
