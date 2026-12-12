@@ -1,4 +1,4 @@
-import { formatCountdown, html, setText } from "../dom.js";
+import { formatCountdown, html, setParts } from "../dom.js";
 
 // Owns the contents of `root`. The modal is built once per pairing request (keyed by request_id) and then
 // only its countdown changes, so state pushes never re-trigger its entrance animation or steal clicks.
@@ -11,7 +11,7 @@ export function createPairingModal(root, onRespond, countdowns) {
     if (!nodes) return;
     const left = countdowns.pending();
     nodes.timer.hidden = left === null;
-    if (left !== null) setText(nodes.timer, `Expires in ${formatCountdown(left)}`);
+    if (left !== null) setParts(nodes.timer, ["Expires in ", [formatCountdown(left)]]);
   }
 
   async function respond(approve) {
@@ -54,11 +54,25 @@ export function createPairingModal(root, onRespond, countdowns) {
     };
     nodes.rejectButton.addEventListener("click", () => respond(false));
     nodes.approveButton.addEventListener("click", () => respond(true));
+    // Tab stays on the two buttons while the dialog is open.
+    card.addEventListener("keydown", (event) => {
+      if (event.key !== "Tab") return;
+      event.preventDefault();
+      const next = document.activeElement === nodes.rejectButton ? nodes.approveButton : nodes.rejectButton;
+      next.focus();
+    });
     root.replaceChildren(card);
     nodes.rejectButton.focus();
   }
 
   return {
+    open: () => nodes !== null,
+
+    // Escape: the safe answer, Reject.
+    dismiss() {
+      if (nodes && !nodes.rejectButton.disabled) respond(false);
+    },
+
     update(pending) {
       if (!pending) {
         if (nodes) root.replaceChildren();

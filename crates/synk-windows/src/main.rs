@@ -8,23 +8,26 @@ mod commands;
 mod daemon;
 mod files;
 mod notify;
+mod shell;
 mod single_instance;
 mod tray;
 
+use std::ffi::OsString;
 use std::fmt::Write;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
 
 use synk_core::config::LogConfig;
 use synk_core::logging::{init_logging_with_file, set_runtime_level};
 use tauri::RunEvent;
-use tracing::{error, info};
+use tracing::{error, info, warn};
 use windows_sys::Win32::UI::WindowsAndMessaging::{MessageBoxW, MB_ICONERROR, MB_OK};
 
 use daemon::server::spawn_daemon_loops;
 use daemon::{DaemonState, Dirs};
-use single_instance::SingleInstanceGuard;
+use notify::NativeNotifier;
+use single_instance::{long_path, Request, SingleInstanceGuard};
 
 /// What the error box says when Synk cannot start.
 fn startup_failure_text(problem: &str, log_dir: Option<&Path>) -> String {
@@ -53,12 +56,53 @@ fn startup_failed(problem: &str, log_dir: Option<&Path>) -> ! {
     std::process::exit(1)
 }
 
-fn main() {
-    let start_minimized = std::env::args().any(|arg| arg == "--minimized");
+/// What Synk was started with: `--minimized` (the login start), `--send <paths...>` (Explorer's
+/// Send to, which appends the selected paths). Relative paths are made absolute here, against this
+/// launch's working directory, before they go to a Synk that may run elsewhere.
+#[derive(Debug, Default, PartialEq, Eq)]
+struct Args {
+    minimized: bool,
+    send: Option<Vec<PathBuf>>,
+}
 
-    // Enforce single running daemon BEFORE binding ports or creating tray/UI. A second launch asks the
-    // first one to show its window and exits quietly.
-    let Some(instance_guard) = SingleInstanceGuard::acquire_or_notify(start_minimized) else {
+impl Args {
+    fn parse(args: impl IntoIterator<Item = OsString>) -> Self {
+        let mut parsed = Self::default();
+        let mut args = args.into_iter();
+        while let Some(arg) = args.next() {
+            if arg == "--minimized" {
+                parsed.minimized = true;
+            } else if arg == shell::SEND_ARG {
+                parsed.send = Some(
+                    args.by_ref()
+                        .map(|p| long_path(&std::path::absolute(&p).unwrap_or_else(|_| p.into())))
+                        .collect(),
+                );
+            }
+        }
+        parsed
+    }
+
+    /// What a running Synk is asked to do: send the paths, show the window, or (the silent login
+    /// start) nothing.
+    fn request(&self) -> Option<Request> {
+        match &self.send {
+            Some(paths) => Some(Request::Send(paths.clone())),
+            None if self.minimized => None,
+            None => Some(Request::Show),
+        }
+    }
+}
+
+fn main() {
+    let args = Args::parse(std::env::args_os().skip(1));
+    // A Send to launch that becomes Synk itself starts in the tray; notifications tell the rest.
+    let start_minimized = args.minimized || args.send.is_some();
+
+    // Enforce single running daemon BEFORE binding ports or creating tray/UI. A later launch hands
+    // its request to the running one and exits quietly.
+    let Some(instance_guard) = SingleInstanceGuard::acquire_or_forward(args.request().as_ref())
+    else {
         return;
     };
 
@@ -71,7 +115,8 @@ fn main() {
     let legacy_move = dirs.migrate_legacy();
     init_logging_with_file(&LogConfig::default(), Some(dirs.log_file()));
     legacy_move.log();
-    let state = DaemonState::with_dirs(dirs.data, dirs.downloads).unwrap_or_else(|err| {
+    let send_to = dirs.send_to.clone();
+    let state = DaemonState::with_dirs(dirs.data, dirs.save_root).unwrap_or_else(|err| {
         error!(error = %err, "could not load the Synk data");
         startup_failed(
             &format!("Its data could not be loaded: {err}"),
@@ -86,6 +131,17 @@ fn main() {
     state
         .autostart_enabled
         .store(autostart::is_enabled(), Ordering::Relaxed);
+    if let Some(dir) = send_to {
+        state.set_send_to_dir(dir);
+        let shell_state = Arc::clone(&state);
+        let _ = std::thread::Builder::new()
+            .name("synk-send-to".into())
+            .spawn(move || {
+                if let Err(err) = shell_state.sync_send_to_menu() {
+                    warn!(error = %err, "could not update the Send to entry");
+                }
+            });
+    }
 
     info!(
         start_minimized,
@@ -96,25 +152,41 @@ fn main() {
     let daemon_state = Arc::clone(&state);
     let tray_state = Arc::clone(&state);
     let exit_state = Arc::clone(&state);
-    let wake_event = instance_guard.wake_event();
+    let initial_send = args.send.unwrap_or_default();
+    let pipe = instance_guard.pipe().to_owned();
 
     let app = tauri::Builder::default()
         .manage(state)
         .setup(move |app| {
             daemon_state.attach_app_handle(app.handle().clone());
+            // Before anything can send: a hand-off's "Will send ..." must be shown too.
+            daemon_state.set_notifier(Arc::new(NativeNotifier::start(app.handle().clone())));
 
             // Spawn pure-Rust LAN discovery, mTLS control, UDP input, and clipboard loops.
             let runtime_state = Arc::clone(&daemon_state);
             tauri::async_runtime::spawn(async move {
-                spawn_daemon_loops(runtime_state);
+                spawn_daemon_loops(runtime_state, initial_send);
             });
 
             tray::init_tray(app.handle(), Arc::clone(&tray_state))?;
 
             let handle = app.handle().clone();
-            single_instance::spawn_wake_listener(wake_event, move || {
-                tray::show_main_window(&handle);
+            let hand_off_state = Arc::clone(&daemon_state);
+            let served = single_instance::serve(&pipe, move |request| match request
+            {
+                Request::Show => {
+                    let window = handle.clone();
+                    let _ = handle.run_on_main_thread(move || tray::show_main_window(&window));
+                }
+                Request::Send(paths) => {
+                    if let Err(err) = hand_off_state.send_paths(&paths, true) {
+                        warn!(error = %err, "could not send what Explorer passed");
+                    }
+                }
             });
+            if let Err(err) = served {
+                warn!(error = %err, "could not open the hand-off pipe; later launches cannot reach Synk");
+            }
 
             // The main window is declared with `"create": false`: a `--minimized` login start never
             // boots WebView2, and everyone else gets it from the same code path as the tray.
@@ -132,6 +204,12 @@ fn main() {
             commands::set_autostart,
             commands::open_downloads_folder,
             commands::export_bug_report,
+            commands::send_paths,
+            commands::pick_and_send,
+            commands::transfer_action,
+            commands::clear_transfers,
+            commands::pick_save_dir,
+            commands::reset_save_dir,
         ])
         .build(tauri::generate_context!())
         .unwrap_or_else(|err| {
@@ -156,6 +234,28 @@ fn main() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn send_to_arguments_become_a_send_request() {
+        let parse = |args: &[&str]| Args::parse(args.iter().map(OsString::from));
+        assert_eq!(parse(&[]).request(), Some(Request::Show));
+        assert_eq!(parse(&["--minimized"]).request(), None);
+        let missing = r"C:\not here\a b.txt";
+        let args = parse(&["--send", missing, r"D:\x", r"not here\rel.txt"]);
+        let here = std::env::current_dir().unwrap();
+        assert_eq!(
+            args.request(),
+            Some(Request::Send(vec![
+                missing.into(),
+                r"D:\x".into(),
+                here.join(r"not here\rel.txt")
+            ]))
+        );
+        assert_eq!(
+            parse(&["--send"]).request(),
+            Some(Request::Send(Vec::new()))
+        );
+    }
 
     #[test]
     fn the_startup_error_names_the_problem_and_the_log_folder() {

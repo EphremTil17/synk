@@ -1,16 +1,26 @@
 import { api } from "./api.js";
+import { createActivityView } from "./views/activity.js";
 import { createHomeView } from "./views/home.js";
 import { createPairingModal } from "./views/pairing_modal.js";
 import { createSettingsView } from "./views/settings.js";
+import { IN_PROGRESS } from "./views/transfer_row.js";
+
+const MAX_TRANSFERS = 200;
 
 const viewRoot = document.getElementById("view-root");
 const statusDot = document.getElementById("status-dot");
 const titlebar = document.querySelector(".titlebar");
 const toast = document.getElementById("toast");
 
-viewRoot?.addEventListener("scroll", () => {
-  titlebar?.classList.toggle("scrolled", viewRoot.scrollTop > 4);
-});
+// A view scrolls inside its own .view-scroll; the hairline goes under whatever stays fixed above it.
+viewRoot.addEventListener(
+  "scroll",
+  (event) => {
+    const head = event.target.closest?.(".view")?.querySelector(".view-head");
+    (head || titlebar).classList.toggle("scrolled", event.target.scrollTop > 4);
+  },
+  true
+);
 
 document.getElementById("btn-minimize")?.addEventListener("click", () => api.minimizeWindow());
 document.getElementById("btn-close")?.addEventListener("click", () => api.closeToTray());
@@ -58,7 +68,8 @@ function showError(error, context) {
   }, 6000);
 }
 
-// Run an IPC call; surface a failure to the user instead of swallowing it.
+// Run an IPC call; surface a failure to the user instead of swallowing it. Resolves to the call's result,
+// or to undefined when it failed (commands that succeed with nothing resolve to null).
 async function guarded(promise, context) {
   try {
     return await promise;
@@ -80,15 +91,58 @@ async function applyResult(promise, context) {
   refresh();
 }
 
+const ACTION_ERRORS = {
+  pause: "Could not pause",
+  resume: "Could not resume",
+  cancel: "Could not cancel",
+  retry: "Could not retry",
+  remove: "Could not remove",
+  open: "Could not open the file",
+  reveal: "Could not show the file",
+};
+
+// Removes rows from the local list after the daemon confirmed, so the view does not wait for a push.
+function dropTransfers(keep) {
+  if (!snapshot) return;
+  snapshot.transfers = snapshot.transfers.filter(keep);
+  view.update(snapshot);
+}
+
+async function sendDropped(paths) {
+  if (!paths?.length || !snapshot) return;
+  if (snapshot.trusted_peers.length === 0) {
+    showError("Pair a phone before sending files");
+    return;
+  }
+  const sent = await guarded(api.sendPaths(paths), "Could not send");
+  if (sent !== undefined) view.dropped?.(paths.length);
+}
+
 const handlers = {
-  openSettings: () => showView("settings"),
-  goHome: () => showView("home"),
+  openSettings: () => showView("settings", "forward"),
+  openActivity: () => showView("activity", "forward"),
+  goHome: () => showView("home", "back"),
   updateSettings: (patch) => applyResult(api.updateSettings(patch), "Could not save the setting"),
   setPairingMode: (enabled) => applyResult(api.setPairingMode(enabled)),
   removePeer: (deviceId) => applyResult(api.removePeer(deviceId)),
   setAutostart: (enabled) => applyResult(api.setAutostart(enabled)),
-  openDownloads: () => guarded(api.openDownloads()),
+  openDownloads: () => guarded(api.openDownloads(), "Could not open the folder"),
   exportBugReport: () => guarded(api.exportBugReport()),
+  pickAndSend: (folder) => guarded(api.pickAndSend(folder), "Could not send"),
+  transferAction: async (id, action) => {
+    const done = await guarded(api.transferAction(id, action), ACTION_ERRORS[action]);
+    if (done !== undefined && action === "remove") dropTransfers((t) => t.id !== id);
+  },
+  clearTransfers: async () => {
+    const done = await guarded(api.clearTransfers(), "Could not clear the list");
+    if (done !== undefined) dropTransfers((t) => IN_PROGRESS.has(t.state));
+  },
+  pickSaveDir: async () => {
+    if (await guarded(api.pickSaveDir(), "Could not change the folder")) refresh();
+  },
+  resetSaveDir: async () => {
+    if (await guarded(api.resetSaveDir(), "Could not change the folder")) refresh();
+  },
 };
 
 const modal = createPairingModal(
@@ -97,20 +151,28 @@ const modal = createPairingModal(
   countdowns
 );
 
+const VIEWS = { home: createHomeView, activity: createActivityView, settings: createSettingsView };
+
 let snapshot = null;
 let view = { tick() {}, update() {} };
+let current = null;
 
-function showView(name) {
-  view = name === "settings" ? createSettingsView(handlers, countdowns) : createHomeView(handlers, countdowns);
+// `direction` picks the entrance: forward slides in from the right, back from the left. Going back puts
+// focus on the control that opened the view; opening a view puts it on the back button.
+function showView(name, direction) {
+  const from = current;
+  current = name;
+  view = VIEWS[name](handlers, countdowns);
+  view.el.classList.add(`enter-${direction || "fade"}`);
   viewRoot.replaceChildren(view.el);
-  viewRoot.scrollTop = 0;
-  viewRoot.style.animation = "none";
-  void viewRoot.offsetWidth;
-  viewRoot.style.animation = "";
+  titlebar.classList.remove("scrolled");
   if (snapshot) view.update(snapshot);
+  const focusTarget = name === "home" ? view.el.querySelector(`[data-opens="${from}"]`) : view.el.querySelector(".back-btn");
+  if (direction) focusTarget?.focus();
 }
 
 function apply(next) {
+  next.transfers = (next.transfers || []).slice(0, MAX_TRANSFERS);
   snapshot = next;
   deadlines.pairingMode = next.pairing_mode ? toDeadline(next.pairing_mode_expires_in_secs) : null;
   deadlines.pending = next.pending_pairing ? toDeadline(next.pending_pairing.expires_in_secs) : null;
@@ -131,12 +193,49 @@ function apply(next) {
   syncTicker();
 }
 
+// One TransferRow from synk://transfer: replace it by id (or add it on top) and let the view patch it.
+function patchTransfer(row) {
+  if (!snapshot || !row?.id) return;
+  const list = snapshot.transfers;
+  const index = list.findIndex((t) => t.id === row.id);
+  if (index === -1) {
+    list.unshift(row);
+    if (list.length > MAX_TRANSFERS) list.length = MAX_TRANSFERS;
+  } else {
+    list[index] = row;
+  }
+  view.transfer?.(row, snapshot, index === -1);
+}
+
 async function refresh() {
   const fresh = await guarded(api.getSnapshot());
   if (fresh) apply(fresh);
 }
 
+// Escape answers the pairing dialog with Reject when it is open, otherwise leaves a sub-view. On a focused
+// select it only closes the dropdown.
+document.addEventListener("keydown", (event) => {
+  if (event.key !== "Escape" || event.defaultPrevented || event.target.tagName === "SELECT") return;
+  if (modal.open()) modal.dismiss();
+  else if (current !== "home") handlers.goHome();
+});
+
+// Files dragged over the window: Tauri reports them as window events (the webview sees no DOM drag
+// events). Only Home takes a drop.
+const onHome = () => current === "home";
+guarded(api.listen("tauri://drag-enter", (payload) => onHome() && view.dragState(payload?.paths || [])));
+guarded(api.listen("tauri://drag-leave", () => onHome() && view.dragState(null)));
+guarded(
+  api.listen("tauri://drag-drop", (payload) => {
+    if (!onHome()) return;
+    view.dragState(null);
+    sendDropped(payload?.paths);
+  })
+);
+
 // Event-driven updates; the only timer is the countdown ticker above.
-showView(new URLSearchParams(location.search).get("view") === "settings" ? "settings" : "home");
+const start = new URLSearchParams(location.search).get("view");
+showView(VIEWS[start] ? start : "home");
 refresh();
-guarded(api.onStatePush(apply));
+guarded(api.listen("synk://state", apply));
+guarded(api.listen("synk://transfer", patchTransfer));

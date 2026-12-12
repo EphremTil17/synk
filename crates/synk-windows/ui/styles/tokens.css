@@ -6,6 +6,15 @@
   font-display: swap;
 }
 
+/* Numbers in readouts only: Medium, Latin subset (Google Fonts build of JetBrains Mono 2.304). */
+@font-face {
+  font-family: "JetBrains Mono";
+  src: url("../fonts/JetBrainsMono-Medium-latin.woff2") format("woff2");
+  font-weight: 500;
+  font-style: normal;
+  font-display: swap;
+}
+
 :root {
   --bg-canvas: #0a0a0a;
   --bg-surface: #111111;
@@ -37,6 +46,7 @@
 
   --ease-smooth: cubic-bezier(0.22, 1, 0.36, 1);
   --font-sans: "Outfit", sans-serif;
+  --font-mono: "JetBrains Mono", ui-monospace, monospace;
 }
 
 *, *::before, *::after {

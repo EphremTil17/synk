@@ -1,6 +1,7 @@
 //! Background daemon state, filesystem layout, pairing coordination, and telemetry.
 
 mod foreground;
+pub(crate) mod hub;
 pub(crate) mod input;
 mod net;
 pub(crate) mod pairing;
@@ -17,22 +18,32 @@ use std::io;
 use std::os::windows::ffi::OsStringExt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError, RwLock, RwLockReadGuard, RwLockWriteGuard};
+use std::sync::{
+    mpsc, Arc, Mutex, MutexGuard, OnceLock, PoisonError, RwLock, RwLockReadGuard, RwLockWriteGuard,
+};
 use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
-use synk_core::config::{store, ClipboardConfig, SynkConfig};
+use synk_core::config::{
+    store, ClipboardConfig, DeviceConfig, InputConfig, LogConfig, NetworkConfig, SynkConfig,
+};
 use synk_core::crypto::{build_server_config, random_bytes, DeviceIdentity, PeerTrustMode};
 use synk_core::error::{SynkError, SynkResult};
+use synk_core::fsutil::write_atomic;
 use tauri::{AppHandle, Emitter, Manager};
 use tracing::{info, warn};
 use windows_sys::core::GUID;
 use windows_sys::Win32::System::Com::CoTaskMemFree;
 use windows_sys::Win32::UI::Shell::{
-    FOLDERID_Downloads, FOLDERID_LocalAppData, FOLDERID_RoamingAppData, SHGetKnownFolderPath,
+    FOLDERID_Downloads, FOLDERID_LocalAppData, FOLDERID_RoamingAppData, FOLDERID_SendTo,
+    SHGetKnownFolderPath,
 };
 
 use crate::clipboard::WindowsClipboard;
+use crate::files::{current_root, sweep_partials, SaveRoot, PARTIAL_MAX_AGE};
+use crate::notify::{Notifier, Silent};
+use crate::shell;
+use hub::{Book, Launch, TransferRow, TRANSFERS_FILE};
 use input::InputHub;
 use pairing::{Pairing, PendingPairingView, PAIRING_MODE_WINDOW, PROMPT_WINDOW};
 use sessions::SessionRegistry;
@@ -86,6 +97,38 @@ pub(crate) struct ConnectedPeerView {
     pub last_rtt_us: u64,
 }
 
+/// A paired device, and whether its session is the live one.
+#[derive(Debug, Clone, Serialize)]
+pub(crate) struct PeerView {
+    #[serde(flatten)]
+    pub peer: TrustedPeer,
+    pub active: bool,
+}
+
+/// The files settings as the UI sees them (files contract `snapshot.config.files`).
+#[derive(Debug, Clone, Serialize)]
+pub(crate) struct FilesView {
+    pub receive_enabled: bool,
+    /// Where received files go during this run.
+    pub save_dir: String,
+    /// True while `save_dir` is the default `Downloads\Synk`.
+    pub save_dir_default: bool,
+    /// Explorer's Send to menu lists Synk.
+    pub send_to_menu: bool,
+}
+
+/// The settings as the UI sees them: the stored config, with the files section widened by what
+/// only this PC knows.
+#[derive(Debug, Clone, Serialize)]
+pub(crate) struct ConfigView {
+    pub device: DeviceConfig,
+    pub network: NetworkConfig,
+    pub clipboard: ClipboardConfig,
+    pub input: InputConfig,
+    pub files: FilesView,
+    pub logging: LogConfig,
+}
+
 /// Complete read-only UI state snapshot returned to the minimal frontend via Tauri IPC.
 #[derive(Debug, Clone, Serialize)]
 pub(crate) struct DaemonSnapshot {
@@ -96,10 +139,27 @@ pub(crate) struct DaemonSnapshot {
     pub autostart_enabled: bool,
     pub connected_peer: Option<ConnectedPeerView>,
     pub pending_pairing: Option<PendingPairingView>,
-    pub trusted_peers: Vec<TrustedPeer>,
+    pub trusted_peers: Vec<PeerView>,
     pub recent_activity: Vec<ActivityItem>,
-    pub config: SynkConfig,
+    pub config: ConfigView,
+    /// Newest first, at most `hub::MAX_ROWS`.
+    pub transfers: Vec<TransferRow>,
 }
+
+/// Settings only this PC has, kept next to the shared config.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub(crate) struct Prefs {
+    pub send_to_menu: bool,
+}
+
+impl Default for Prefs {
+    fn default() -> Self {
+        Self { send_to_menu: true }
+    }
+}
+
+const PREFS_FILE: &str = "windows.toml";
 
 /// Subset of user-editable settings pushed from the Settings UI.
 #[derive(Debug, Clone, Default, Deserialize)]
@@ -111,6 +171,7 @@ pub(crate) struct SettingsPatch {
     pub remote_input_enabled: Option<bool>,
     pub pointer_sensitivity: Option<f32>,
     pub files_receive_enabled: Option<bool>,
+    pub send_to_menu: Option<bool>,
     pub log_level: Option<String>,
 }
 
@@ -126,7 +187,10 @@ struct CachedServerConfig {
 pub(crate) struct DaemonState {
     pub data_dir: PathBuf,
     pub config_path: PathBuf,
-    pub downloads_dir: PathBuf,
+    /// Where received files go when nothing else was chosen: `Downloads\Synk`.
+    pub default_save_root: PathBuf,
+    /// Where received files go during this run.
+    pub save_root: SaveRoot,
     pub identity: DeviceIdentity,
     pub clipboard: WindowsClipboard,
     pub config: RwLock<SynkConfig>,
@@ -145,9 +209,25 @@ pub(crate) struct DaemonState {
     listen_error: Mutex<Option<String>>,
     /// When each kind of rate-limited report was last shown.
     notices: Mutex<[Option<Instant>; NOTICE_KINDS]>,
+    /// The transfer list and its send jobs.
+    transfers: Mutex<Book>,
+    /// Held while the list is written.
+    saving: Mutex<()>,
+    /// Where sends go to start, in order (`hub::Launch`); started with the first one.
+    launcher: OnceLock<mpsc::Sender<Launch>>,
+    /// The device of the last session, which queued sends wait for.
+    last_peer: Mutex<Option<String>>,
+    /// Where notifications go; set when the daemon's loops start.
+    notifier: RwLock<Arc<dyn Notifier>>,
+    prefs: Mutex<Prefs>,
+    /// Explorer's per-user Send to folder, once `main` has looked it up (tests: a temp folder).
+    send_to_dir: OnceLock<PathBuf>,
     /// How many times the UI was asked to refresh, window or not.
     #[cfg(test)]
     ui_refreshes: AtomicU64,
+    /// Every row event and when it went out, window or not.
+    #[cfg(test)]
+    pub emitted: Mutex<Vec<(Instant, TransferRow)>>,
 }
 
 /// Where the daemon keeps its files.
@@ -156,8 +236,10 @@ pub(crate) struct Dirs {
     pub data: PathBuf,
     /// Where versions before 0.2.0 kept their data.
     pub legacy_data: Option<PathBuf>,
-    /// Where received files go.
-    pub downloads: PathBuf,
+    /// Where received files go by default: `Downloads\\Synk`.
+    pub save_root: PathBuf,
+    /// Explorer's per-user Send to folder, when Windows names it.
+    pub send_to: Option<PathBuf>,
 }
 
 impl Dirs {
@@ -175,14 +257,15 @@ impl Dirs {
             .map(PathBuf::from)
             .or_else(|| known_folder(&FOLDERID_RoamingAppData))
             .map(|dir| dir.join("Synk"));
-        let downloads = downloads_dir(
+        let save_root = downloads_dir(
             known_folder(&FOLDERID_Downloads),
             std::env::var_os("USERPROFILE"),
         )?;
         Ok(Self {
             data,
             legacy_data,
-            downloads,
+            save_root,
+            send_to: known_folder(&FOLDERID_SendTo),
         })
     }
 
@@ -208,7 +291,7 @@ impl Dirs {
 impl DaemonState {
     /// State rooted in the given folders. The autostart flag starts false and the registry is not
     /// read (`main` fills the flag in), so tests that call this never touch real system state.
-    pub(crate) fn with_dirs(data_dir: PathBuf, downloads_dir: PathBuf) -> SynkResult<Arc<Self>> {
+    pub(crate) fn with_dirs(data_dir: PathBuf, save_root: PathBuf) -> SynkResult<Arc<Self>> {
         let config_path = data_dir.join("config.toml");
         let trust_path = data_dir.join("trusted_peers.toml");
 
@@ -221,11 +304,17 @@ impl DaemonState {
             config.input.pointer_sensitivity,
         ));
         let files_receive_enabled = Arc::new(AtomicBool::new(config.files.receive_enabled));
+        let transfers = Book::load(&data_dir.join(TRANSFERS_FILE));
+        let prefs = fs::read_to_string(data_dir.join(PREFS_FILE))
+            .ok()
+            .and_then(|text| toml::from_str(&text).ok())
+            .unwrap_or_default();
 
         Ok(Arc::new(Self {
             data_dir,
             config_path,
-            downloads_dir,
+            save_root: Arc::new(RwLock::new(save_root.clone())),
+            default_save_root: save_root,
             identity,
             clipboard: WindowsClipboard::new(),
             config: RwLock::new(config),
@@ -242,8 +331,17 @@ impl DaemonState {
             next_transfer_id: AtomicU64::new(first_transfer_id()),
             listen_error: Mutex::new(None),
             notices: Mutex::new([None; NOTICE_KINDS]),
+            transfers: Mutex::new(transfers),
+            saving: Mutex::new(()),
+            launcher: OnceLock::new(),
+            last_peer: Mutex::new(None),
+            notifier: RwLock::new(Arc::new(Silent)),
+            prefs: Mutex::new(prefs),
+            send_to_dir: OnceLock::new(),
             #[cfg(test)]
             ui_refreshes: AtomicU64::new(0),
+            #[cfg(test)]
+            emitted: Mutex::new(Vec::new()),
         }))
     }
 
@@ -265,8 +363,63 @@ impl DaemonState {
         }
     }
 
-    fn app_handle(&self) -> Option<AppHandle> {
-        read_lock(&self.ui_handle).clone()
+    /// Show one transfer row that changed (`synk://transfer`), while the window is open.
+    pub(crate) fn emit_transfer(&self, row: &TransferRow) {
+        #[cfg(test)]
+        lock(&self.emitted).push((Instant::now(), row.clone()));
+        let Some(app) = read_lock(&self.ui_handle).clone() else {
+            return;
+        };
+        if app.get_webview_window("main").is_some() {
+            let _ = app.emit("synk://transfer", row);
+        }
+    }
+
+    pub(crate) fn notifier(&self) -> Arc<dyn Notifier> {
+        Arc::clone(&read_lock(&self.notifier))
+    }
+
+    pub(crate) fn set_notifier(&self, notifier: Arc<dyn Notifier>) {
+        *write_lock(&self.notifier) = notifier;
+    }
+
+    /// Where received files go now.
+    pub(crate) fn current_save_root(&self) -> PathBuf {
+        current_root(&self.save_root)
+    }
+
+    /// Receive into `dir` until Synk restarts (or the default comes back), and clear stale
+    /// partials there.
+    pub(crate) fn set_save_root(&self, dir: PathBuf) {
+        sweep_partials(&dir, PARTIAL_MAX_AGE);
+        *write_lock(&self.save_root) = dir;
+        self.notify_ui();
+    }
+
+    /// Remember Explorer's Send to folder (once), so the Send to switch can add and remove the
+    /// entry there.
+    pub(crate) fn set_send_to_dir(&self, dir: PathBuf) {
+        let _ = self.send_to_dir.set(dir);
+    }
+
+    /// Make Explorer's Send to entry match the switch: present and pointing at this exe, or gone.
+    /// Does nothing until the folder is known.
+    pub(crate) fn sync_send_to_menu(&self) -> io::Result<()> {
+        let on = lock(&self.prefs).send_to_menu;
+        self.set_send_to_entry(on)
+    }
+
+    /// Add Explorer's Send to entry (`on`) or remove it; nothing until the folder is known.
+    fn set_send_to_entry(&self, on: bool) -> io::Result<()> {
+        let Some(dir) = self.send_to_dir.get() else {
+            return Ok(());
+        };
+        if on {
+            shell::ensure(dir, &std::env::current_exe()?)?;
+        } else {
+            shell::remove(dir)?;
+        }
+        Ok(())
     }
 
     /// Create or focus the main window (a pairing request needs the user's eyes).
@@ -295,9 +448,33 @@ impl DaemonState {
 
     pub(crate) fn snapshot(&self) -> DaemonSnapshot {
         let cfg = self.config_snapshot();
-        let trusted = read_lock(&self.trust_store).list();
+        let session = self.sessions.current();
+        let trusted = read_lock(&self.trust_store)
+            .list()
+            .into_iter()
+            .map(|peer| PeerView {
+                active: session
+                    .as_ref()
+                    .is_some_and(|s| peer.fingerprint() == Some(s.peer_fp)),
+                peer,
+            })
+            .collect();
         let recent: Vec<ActivityItem> = lock(&self.recent_activity).iter().cloned().collect();
-        let connected_peer = self.sessions.current().map(|s| ConnectedPeerView {
+        let save_dir = self.current_save_root();
+        let config = ConfigView {
+            files: FilesView {
+                receive_enabled: cfg.files.receive_enabled,
+                save_dir_default: save_dir == self.default_save_root,
+                save_dir: save_dir.to_string_lossy().into_owned(),
+                send_to_menu: lock(&self.prefs).send_to_menu,
+            },
+            device: cfg.device,
+            network: cfg.network,
+            clipboard: cfg.clipboard,
+            input: cfg.input,
+            logging: cfg.logging,
+        };
+        let connected_peer = session.map(|s| ConnectedPeerView {
             device_id: s.device_id.clone(),
             device_name: s.device_name.clone(),
             ip: s.ip.to_string(),
@@ -315,7 +492,8 @@ impl DaemonState {
             pending_pairing: self.pairing.pending_view(),
             trusted_peers: trusted,
             recent_activity: recent,
-            config: cfg,
+            config,
+            transfers: self.transfer_rows(),
         }
     }
 
@@ -410,6 +588,9 @@ impl DaemonState {
     /// Called as the app exits: end the live session, let go of any input it holds down and stop
     /// the input thread.
     pub(crate) fn shutdown(&self) {
+        if let Err(err) = self.save_transfers() {
+            warn!(error = %err, "could not save the transfer list");
+        }
         self.input.stop();
         if let Some(session) = self.sessions.current() {
             lock(&session.processor).release_all();
@@ -444,6 +625,14 @@ impl DaemonState {
             }
         }
         let _one_at_a_time = lock(&self.settings_gate);
+        if let Some(on) = patch.send_to_menu {
+            // The entry first: a switch that could not be turned on is not saved as on.
+            self.set_send_to_entry(on)?;
+            let prefs = Prefs { send_to_menu: on };
+            let text = toml::to_string(&prefs).map_err(|err| SynkError::Config(err.to_string()))?;
+            write_atomic(&self.data_dir.join(PREFS_FILE), text.as_bytes())?;
+            *lock(&self.prefs) = prefs;
+        }
         let current = self.config_snapshot();
         let next = store::update(&self.config_path, &current, |cfg| {
             if let Some(v) = patch.receive_enabled {

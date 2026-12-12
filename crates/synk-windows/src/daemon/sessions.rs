@@ -6,9 +6,11 @@ use std::sync::{Arc, Mutex};
 
 use synk_core::host_input::HostInputProcessor;
 use synk_core::session::{BulkItem, SessionClosed};
+use synk_core::transfer::TransferSender;
 use tokio::sync::{mpsc, watch, Notify};
 
 use super::lock;
+use super::transfers::{LaneControl, WorkItem};
 
 /// A session that has completed its handshake and is registered with the daemon.
 pub(crate) struct ActiveSession {
@@ -20,9 +22,15 @@ pub(crate) struct ActiveSession {
     pub peer_fp: [u8; 32],
     pub closed: SessionClosed,
     pub bulk: mpsc::Sender<BulkItem>,
+    /// Sends this PC's transfers (files, folders and clipboard images) over `bulk`.
+    pub transfers: TransferSender,
+    /// The lane that receives the phone's files.
+    pub files_lane: mpsc::Sender<WorkItem>,
+    /// Stops and requests from this side for that lane.
+    pub files_control: LaneControl,
     pub rtt_us: Arc<AtomicU64>,
     pub processor: Arc<Mutex<HostInputProcessor>>,
-    pub images: ImageOutbox,
+    pub images: Arc<ImageOutbox>,
 }
 
 #[derive(Default)]
@@ -221,10 +229,13 @@ mod tests {
             ip: LOCALHOST,
             peer_fp: [0; 32],
             closed,
+            transfers: TransferSender::start(bulk.clone(), Arc::new(|_| {})),
+            files_lane: mpsc::channel(1).0,
+            files_control: LaneControl::new(mpsc::channel(1).0).0,
             bulk,
             rtt_us,
             processor,
-            images: ImageOutbox::default(),
+            images: Arc::default(),
         });
         (session, theirs)
     }

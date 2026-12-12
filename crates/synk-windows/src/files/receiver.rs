@@ -1,31 +1,62 @@
-//! Incoming files: a `TransferSink` that writes to a private temp file and only commits it, under a
-//! name that never replaces an existing file, once the transfer has been verified.
+//! Incoming files on disk. A file of any size is taken unless it would leave less than
+//! `FREE_MARGIN` free on the save volume, counting what the files already being received on that
+//! volume still need. Each one is written to a partial file in the save root's hidden partial area, next to its
+//! resume record (files of more than one piece, the only ones that can resume, so only theirs are
+//! kept), so an interrupted transfer can continue later. A folder transfer's folder name is held
+//! there too: reserved until the folder has arrived, then kept 7 days without reserving the name,
+//! for directories that come late; and each committed file's key and size for 7 days, so a file
+//! whose verdict was lost is not received twice. Once verified it is committed on a small worker
+//! pool (flush, modified time, Mark of the Web, then a rename into its category folder under a
+//! name that never replaces an existing file).
 
+use std::collections::HashMap;
+use std::ffi::OsString;
 use std::fs::{self, File, OpenOptions};
-use std::io::{self, ErrorKind, Write};
-use std::os::windows::ffi::OsStrExt;
-use std::os::windows::fs::OpenOptionsExt;
+use std::io::{self, ErrorKind};
+use std::os::windows::ffi::{OsStrExt, OsStringExt};
+use std::os::windows::fs::{FileExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
+use std::sync::mpsc;
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError, RwLock};
+use std::thread;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use synk_core::crypto::random_bytes;
 use synk_core::error::{SynkError, SynkResult};
-use synk_core::protocol::TransferKind;
-use synk_core::sanitize::{detect_image_magic, sanitize_filename, DetectedImageFormat};
-use synk_core::session::transfer::{Offer, TransferSink};
+use synk_core::sanitize::{detect_image_magic, sanitize_name, DetectedImageFormat};
+use synk_core::transfer::{
+    free_folder_name, Commit, FileSink, FileSource, Held, IncomingFile, Placement, PlacementPolicy,
+    ResumeRecord, Source, FOLDERS_DIR, FREE_MARGIN, PIECE_BYTES,
+};
 use tracing::{debug, info};
 use windows_sys::Win32::Storage::FileSystem::{
-    GetDiskFreeSpaceExW, GetFileAttributesW, MoveFileExW, SetFileAttributesW,
-    FILE_ATTRIBUTE_HIDDEN, INVALID_FILE_ATTRIBUTES,
+    GetDiskFreeSpaceExW, GetFileAttributesW, GetVolumePathNameW, MoveFileExW, SetFileAttributesW,
+    FILE_ATTRIBUTE_HIDDEN, FILE_FLAG_BACKUP_SEMANTICS, FILE_WRITE_ATTRIBUTES,
+    INVALID_FILE_ATTRIBUTES,
 };
+
+/// The hidden folder in the save root that holds partial files, their resume records and the
+/// folder each folder transfer was given.
+pub(crate) const PARTIAL_DIR: &str = ".synk-partial";
+
+/// Partials, records, folder names and received-file marks untouched for this long are deleted.
+pub(crate) const PARTIAL_MAX_AGE: Duration = Duration::from_hours(7 * 24);
+
+/// The extension of the mark a committed file leaves in the partial area (its size inside).
+const RECEIVED_EXT: &str = "got";
+
+/// The folder name of a folder transfer on its way (it reserves the name) and of one that has
+/// arrived (it does not), in the partial area.
+const GROUP_EXT: &str = "grp";
+const ARRIVED_EXT: &str = "gone";
 
 /// How many `name (n).ext` candidates are tried before giving up.
 const MAX_NAME_ATTEMPTS: u32 = 10_000;
 
-/// Temp files are named `PREFIX<random>SUFFIX`.
-const PARTIAL_PREFIX: &str = ".synk-";
-const PARTIAL_SUFFIX: &str = ".part";
+/// Temp files of versions before 0.3.0 were `PREFIX<random>SUFFIX` in the save root.
+const LEGACY_PREFIX: &str = ".synk-";
+const LEGACY_SUFFIX: &str = ".part";
 
 /// Marks the file as downloaded from the Internet zone, so Explorer and `SmartScreen` warn before
 /// running it (Mark of the Web).
@@ -34,183 +65,488 @@ const ZONE_IDENTIFIER: &[u8] = b"[ZoneTransfer]\r\nZoneId=3\r\n";
 /// `ERROR_FILE_EXISTS` and `ERROR_ALREADY_EXISTS`: the target name is taken.
 const NAME_TAKEN: [i32; 2] = [80, 183];
 
-/// A file that was saved, as reported by `FileSink::take_saved`.
-#[derive(Debug, PartialEq, Eq)]
-pub(crate) struct SavedFile {
-    pub name: String,
-    pub bytes: u64,
+/// Why a file that does not fit is refused; the phone shows it on its row.
+pub(crate) const NO_SPACE: &str = "Not enough free space on the PC";
+
+/// The save root in use; it can change while Synk runs.
+pub(crate) type SaveRoot = Arc<RwLock<PathBuf>>;
+
+/// The volume holding a directory and the room on it.
+pub(crate) struct Volume {
+    /// Where the volume is mounted (`C:\`): promises of space are counted per volume.
+    pub root: PathBuf,
+    /// Bytes available to this user.
+    pub free: u64,
 }
 
-struct Partial {
-    /// `None` once the temp file has been closed for commit.
-    file: Option<File>,
-    temp: PathBuf,
-    name: String,
-    bytes: u64,
+/// Finds the volume holding a directory; `None` when it cannot be determined.
+pub(crate) type FreeSpace = Arc<dyn Fn(&Path) -> Option<Volume> + Send + Sync>;
+
+/// UTF-16 units of the longest volume mount point read back.
+const VOLUME_PATH_UNITS: u32 = 1024;
+
+/// Told where each committed file ended up (by transfer id), before the peer hears the verdict.
+pub(crate) type OnSaved = Arc<dyn Fn(u64, &Path) + Send + Sync>;
+
+pub(crate) fn current_root(root: &SaveRoot) -> PathBuf {
+    root.read().unwrap_or_else(PoisonError::into_inner).clone()
 }
 
-/// Receives one file at a time into `dir`.
-pub(crate) struct FileSink {
-    dir: PathBuf,
-    receive_enabled: Arc<AtomicBool>,
-    partial: Option<Partial>,
-    saved: Option<SavedFile>,
+/// A file being received: its partial in the save root it started in.
+pub(crate) struct DiskPartial {
+    transfer_id: u64,
+    file: File,
+    root: PathBuf,
+    /// The partial area path without extension: `.part` holds the data, `.rec` the record.
+    stem: PathBuf,
+    /// Where the finished file goes, relative to `root`.
+    rel: PathBuf,
+    /// More than one piece, so a kept partial can resume.
+    resumable: bool,
+    /// The offered size, remembered with the file key once committed (`already_received`);
+    /// `None` for what was not offered (a clipboard image saved whole).
+    offered_size: Option<u64>,
+    /// The partial's length as far as this side wrote or truncated it.
+    len: u64,
+    /// Free bytes this file still needs: its size less `len`. Written bytes leave the free space
+    /// and the promise at once, so nothing is counted twice.
+    reserved: u64,
+    /// The volume the promise is counted on (`Volume::root`).
+    volume: PathBuf,
 }
 
-impl FileSink {
-    pub(crate) const fn new(dir: PathBuf, receive_enabled: Arc<AtomicBool>) -> Self {
+impl DiskPartial {
+    pub(crate) const fn transfer_id(&self) -> u64 {
+        self.transfer_id
+    }
+}
+
+type Job = Box<dyn FnOnce() + Send>;
+
+/// Runs commits on a few threads, so a slow flush never holds up the next file. The threads end
+/// once the pool is dropped and its queue is empty.
+pub(crate) struct CommitPool {
+    jobs: Option<mpsc::Sender<Job>>,
+}
+
+impl CommitPool {
+    /// A pool of `threads` workers; when none can be started, jobs run on the caller's thread.
+    pub(crate) fn new(threads: usize) -> Self {
+        let (jobs, queue) = mpsc::channel::<Job>();
+        let queue = Arc::new(Mutex::new(queue));
+        let started = (0..threads.max(1))
+            .filter(|n| {
+                let queue = Arc::clone(&queue);
+                thread::Builder::new()
+                    .name(format!("synk-commit-{n}"))
+                    .spawn(move || loop {
+                        let job = lock(&queue).recv();
+                        match job {
+                            Ok(job) => job(),
+                            Err(_) => return,
+                        }
+                    })
+                    .is_ok()
+            })
+            .count();
         Self {
-            dir,
+            jobs: (started > 0).then_some(jobs),
+        }
+    }
+
+    fn run(&self, job: impl FnOnce() + Send + 'static) {
+        match &self.jobs {
+            Some(jobs) => {
+                if let Err(mpsc::SendError(job)) = jobs.send(Box::new(job)) {
+                    job();
+                }
+            }
+            None => job(),
+        }
+    }
+}
+
+/// Receives files and folders into the save root.
+pub(crate) struct DiskSink {
+    root: SaveRoot,
+    receive_enabled: Arc<AtomicBool>,
+    pool: CommitPool,
+    /// Modified times of the directories received, put back after anything is created in them.
+    dir_times: Arc<Mutex<HashMap<PathBuf, u64>>>,
+    on_saved: OnSaved,
+    write_delay: Duration,
+    /// Bytes promised to the files being received, per volume, so two offers cannot count the
+    /// same space and a file on one volume holds none on another.
+    promised: HashMap<PathBuf, u64>,
+    free_space: FreeSpace,
+}
+
+impl DiskSink {
+    pub(crate) fn new(
+        root: SaveRoot,
+        receive_enabled: Arc<AtomicBool>,
+        commit_threads: usize,
+        on_saved: OnSaved,
+    ) -> Self {
+        Self {
+            root,
             receive_enabled,
-            partial: None,
-            saved: None,
+            pool: CommitPool::new(commit_threads),
+            dir_times: Arc::default(),
+            on_saved,
+            write_delay: Duration::ZERO,
+            promised: HashMap::new(),
+            free_space: Arc::new(volume_of),
         }
     }
 
-    /// Receive `bytes` whole as one file named `name`, like a transfer that arrived complete.
-    pub(crate) fn save_whole(&mut self, name: &str, bytes: &[u8]) -> SynkResult<SavedFile> {
-        let offer = Offer {
-            transfer_id: 0,
-            kind: TransferKind::File,
-            name,
-            total_bytes: bytes.len() as u64,
+    /// Ask `free_space` which volume holds the save root and how much room it has: a stand-in
+    /// for full or separate disks in tests.
+    pub(crate) fn with_free_space(mut self, free_space: FreeSpace) -> Self {
+        self.free_space = free_space;
+        self
+    }
+
+    /// The volume `needed` more bytes would go to in `dir`, when they fit there next to what the
+    /// files being received on it still need, with `FREE_MARGIN` to spare. A volume of unknown
+    /// size takes anything, counted under `dir` itself.
+    fn room(&self, dir: &Path, needed: u64) -> SynkResult<PathBuf> {
+        let Some(volume) = (self.free_space)(dir) else {
+            return Ok(dir.to_owned());
         };
-        self.begin(&offer)?;
-        let saved = self
-            .write(bytes)
-            .and_then(|()| self.finish(true))
-            .map(|()| self.take_saved());
-        match saved {
-            Ok(Some(saved)) => Ok(saved),
-            Ok(None) => Err(io::Error::other("the file was not saved").into()),
-            Err(err) => {
-                let _ = self.finish(false);
-                Err(err)
+        let promised = self.promised.get(&volume.root).copied().unwrap_or(0);
+        if volume.free.saturating_sub(promised) >= needed.saturating_add(FREE_MARGIN) {
+            Ok(volume.root)
+        } else {
+            Err(SynkError::Refused(NO_SPACE.into()))
+        }
+    }
+
+    fn promise(&mut self, volume: &Path, bytes: u64) {
+        if bytes > 0 {
+            *self.promised.entry(volume.to_owned()).or_default() += bytes;
+        }
+    }
+
+    fn release(&mut self, volume: &Path, bytes: u64) {
+        if let Some(promised) = self.promised.get_mut(volume) {
+            *promised = promised.saturating_sub(bytes);
+            if *promised == 0 {
+                self.promised.remove(volume);
             }
         }
     }
 
-    /// The file committed by the last successful `finish(true)`, once.
-    pub(crate) const fn take_saved(&mut self) -> Option<SavedFile> {
-        self.saved.take()
+    /// Make every write take at least `delay`: a stand-in for a slow disk in tests.
+    pub(crate) const fn with_write_delay(mut self, delay: Duration) -> Self {
+        self.write_delay = delay;
+        self
     }
 
-    fn commit(&self, partial: &mut Partial) -> io::Result<SavedFile> {
-        let file = partial
-            .file
-            .take()
-            .ok_or_else(|| io::Error::other("the transfer file is already closed"))?;
-        file.sync_all()?;
-        drop(file);
-        unhide(&partial.temp);
-        mark_of_the_web(&partial.temp);
-        let path = move_without_replacing(&partial.temp, &self.dir, &partial.name)?;
-        info!(saved = %path.display(), bytes = partial.bytes, "file received");
-        let name = path.file_name().map_or_else(
-            || partial.name.clone(),
-            |n| n.to_string_lossy().into_owned(),
-        );
-        Ok(SavedFile {
-            name,
-            bytes: partial.bytes,
-        })
+    fn check_enabled(&self) -> SynkResult<()> {
+        if self.receive_enabled.load(Ordering::Relaxed) {
+            Ok(())
+        } else {
+            Err(SynkError::Config("receiving files is turned off".into()))
+        }
     }
 }
 
-impl TransferSink for FileSink {
-    fn begin(&mut self, offer: &Offer<'_>) -> SynkResult<()> {
-        if !self.receive_enabled.load(Ordering::Relaxed) {
-            return Err(SynkError::Config("receiving files is turned off".into()));
+impl FileSink for DiskSink {
+    type Partial = DiskPartial;
+
+    fn begin(&mut self, file: &IncomingFile<'_>) -> SynkResult<(DiskPartial, Option<Held>)> {
+        self.check_enabled()?;
+        let root = current_root(&self.root);
+        let area = partial_area(&root)?;
+        let stem = area.join(hex(&file.file_key));
+        let (part, rec) = (stem.with_extension("part"), stem.with_extension("rec"));
+
+        // A file of one piece never resumes, so it needs no record.
+        let resumable = file.size > PIECE_BYTES;
+        let kept = resumable
+            .then(|| fs::read(&rec).ok())
+            .flatten()
+            .and_then(|bytes| ResumeRecord::parse(&bytes))
+            .filter(|record| record.is_for(file))
+            .and_then(|_| {
+                let data = OpenOptions::new().write(true).open(&part).ok()?;
+                let held = FileSource::new(File::open(&part).ok()?).ok()?;
+                Some((data, held))
+            });
+        let held_len = kept.as_ref().map_or(0, |(_, held)| held.size());
+        let needed = file.size.saturating_sub(held_len);
+        let volume = self.room(&area, needed)?;
+        let (data, held) = if let Some((data, held)) = kept {
+            (data, Some(Box::new(held) as Held))
+        } else {
+            let data = OpenOptions::new()
+                .write(true)
+                .create(true)
+                .truncate(true)
+                .open(&part)?;
+            if resumable {
+                let record = ResumeRecord::new(file, part.to_string_lossy());
+                fs::write(&rec, record.encode())?;
+            }
+            (data, None)
+        };
+        self.promise(&volume, needed);
+        Ok((
+            DiskPartial {
+                transfer_id: file.transfer_id,
+                file: data,
+                root,
+                stem,
+                rel: file.placement.relative_path(),
+                resumable,
+                offered_size: Some(file.size),
+                len: held_len,
+                reserved: needed,
+                volume,
+            },
+            held,
+        ))
+    }
+
+    fn make_dir(&mut self, dir: &IncomingFile<'_>) -> SynkResult<()> {
+        self.check_enabled()?;
+        let path = current_root(&self.root).join(dir.placement.relative_path());
+        fs::create_dir_all(&path)?;
+        if dir.mtime_ms != 0 {
+            set_dir_time(&path, dir.mtime_ms);
+            lock(&self.dir_times).insert(path.clone(), dir.mtime_ms);
         }
-        let name = sanitize_filename(offer.name)?;
-        fs::create_dir_all(&self.dir)?;
-        if free_space(&self.dir).is_some_and(|free| free < offer.total_bytes) {
-            return Err(io::Error::from(ErrorKind::StorageFull).into());
+        if let Some(parent) = path.parent() {
+            restore_dir_time(&self.dir_times, parent);
         }
-        let (file, temp) = create_temp(&self.dir)?;
-        self.partial = Some(Partial {
-            file: Some(file),
-            temp,
-            name,
-            bytes: 0,
+        Ok(())
+    }
+
+    /// The folder held for `group_key` in the current root's partial area (on its way, or
+    /// arrived in the last 7 days: its late directories go there too), or a name neither taken
+    /// there nor held for another folder still on its way.
+    fn group_folder(&mut self, group_key: &[u8; 16], folder: &str) -> SynkResult<String> {
+        self.check_enabled()?;
+        let root = current_root(&self.root);
+        let area = partial_area(&root)?;
+        if let Some(arrived) = read_group(&group_file(&area, group_key, ARRIVED_EXT)) {
+            return Ok(arrived);
+        }
+        let groups = load_groups(&area);
+        let chosen = groups.get(group_key).cloned().unwrap_or_else(|| {
+            let folders = root.join(FOLDERS_DIR);
+            free_folder_name(folder, |name| {
+                folders.join(name).exists() || groups.values().any(|taken| taken == name)
+            })
         });
+        // Written on every use, so the sweep keeps the name while the transfer is alive.
+        fs::write(group_file(&area, group_key, GROUP_EXT), &chosen)?;
+        Ok(chosen)
+    }
+
+    fn truncate(&mut self, partial: &mut DiskPartial, len: u64) -> SynkResult<()> {
+        partial.file.set_len(len)?;
+        // The cut bytes are free again, and needed again.
+        let freed = partial.len.saturating_sub(len);
+        partial.len = partial.len.min(len);
+        partial.reserved += freed;
+        self.promise(&partial.volume, freed);
         Ok(())
     }
 
-    fn write(&mut self, data: &[u8]) -> SynkResult<()> {
-        let partial = self
-            .partial
-            .as_mut()
-            .ok_or_else(|| SynkError::Protocol("no file transfer is open".into()))?;
-        let file = partial
-            .file
-            .as_mut()
-            .ok_or_else(|| SynkError::Protocol("no file transfer is open".into()))?;
-        file.write_all(data)?;
-        partial.bytes += data.len() as u64;
+    fn write_at(&mut self, partial: &mut DiskPartial, offset: u64, data: &[u8]) -> SynkResult<()> {
+        if !self.write_delay.is_zero() {
+            thread::sleep(self.write_delay);
+        }
+        let mut written = 0;
+        while written < data.len() {
+            let n = partial
+                .file
+                .seek_write(&data[written..], offset + written as u64)?;
+            if n == 0 {
+                return Err(io::Error::from(ErrorKind::WriteZero).into());
+            }
+            written += n;
+        }
+        let end = offset.saturating_add(data.len() as u64);
+        let grown = end.saturating_sub(partial.len).min(partial.reserved);
+        partial.len = partial.len.max(end);
+        partial.reserved -= grown;
+        self.release(&partial.volume, grown);
         Ok(())
     }
 
-    /// `ok = true` makes the file durable and gives it its final name. If that fails the partial
-    /// file is kept so the `finish(false)` that follows can remove it. `ok = false` deletes it.
-    fn finish(&mut self, ok: bool) -> SynkResult<()> {
-        let Some(mut partial) = self.partial.take() else {
-            return Ok(());
-        };
-        if !ok {
-            discard(partial);
-            return Ok(());
-        }
-        match self.commit(&mut partial) {
-            Ok(saved) => {
-                self.saved = Some(saved);
-                Ok(())
+    fn commit(&mut self, partial: DiskPartial, mtime_ms: u64, done: Commit) {
+        self.release(&partial.volume, partial.reserved);
+        let dir_times = Arc::clone(&self.dir_times);
+        let on_saved = Arc::clone(&self.on_saved);
+        self.pool.run(move || {
+            let id = partial.transfer_id;
+            let result = publish(partial, mtime_ms, &dir_times);
+            if let Ok(path) = &result {
+                on_saved(id, path);
             }
-            Err(err) => {
-                self.partial = Some(partial);
-                Err(err.into())
+            done.finish(result.map(|_| ()).map_err(SynkError::from));
+        });
+    }
+
+    fn abort(&mut self, partial: DiskPartial, keep: bool) {
+        let DiskPartial {
+            file,
+            stem,
+            resumable,
+            reserved,
+            volume,
+            ..
+        } = partial;
+        self.release(&volume, reserved);
+        drop(file);
+        if !keep || !resumable {
+            remove_partial(&stem);
+        }
+    }
+
+    fn discard(&mut self, key: &[u8; 16], whole_group: bool) {
+        discard_partials(&current_root(&self.root), key, whole_group);
+    }
+
+    /// The current root committed this file (same key and size) less than 7 days ago.
+    fn already_received(&mut self, file: &IncomingFile<'_>) -> bool {
+        let mark = current_root(&self.root)
+            .join(PARTIAL_DIR)
+            .join(hex(&file.file_key))
+            .with_extension(RECEIVED_EXT);
+        let fresh = fs::metadata(&mark).is_ok_and(|meta| {
+            meta.modified()
+                .is_ok_and(|at| at.elapsed().unwrap_or_default() < PARTIAL_MAX_AGE)
+        });
+        fresh
+            && fs::read_to_string(&mark)
+                .is_ok_and(|text| text.trim().parse::<u64>().ok() == Some(file.size))
+    }
+}
+
+/// Make the partial durable and move it into place. On failure the partial and its record go.
+fn publish(
+    partial: DiskPartial,
+    mtime_ms: u64,
+    dir_times: &Mutex<HashMap<PathBuf, u64>>,
+) -> io::Result<PathBuf> {
+    let DiskPartial {
+        file,
+        root,
+        stem,
+        rel,
+        offered_size,
+        ..
+    } = partial;
+    let result = (|| {
+        let part = stem.with_extension("part");
+        // The mark goes first: writing its stream would change the file's modified time.
+        mark_of_the_web(&part);
+        file.sync_all()?;
+        if let Some(at) = system_time(mtime_ms) {
+            file.set_modified(at)?;
+        }
+        drop(file);
+        let target = root.join(&rel);
+        let dir = target.parent().unwrap_or(&root);
+        let name = target
+            .file_name()
+            .map_or_else(|| "file".into(), |n| n.to_string_lossy().into_owned());
+        fs::create_dir_all(dir)?;
+        let path = move_without_replacing(&part, dir, &name)?;
+        restore_dir_time(dir_times, dir);
+        Ok(path)
+    })();
+    match &result {
+        Ok(path) => {
+            let _ = fs::remove_file(stem.with_extension("rec"));
+            if let Some(size) = offered_size {
+                // Before the verdict goes out: a re-offer after a lost verdict finds it.
+                let mark = stem.with_extension(RECEIVED_EXT);
+                if let Err(err) = fs::write(mark, size.to_string()) {
+                    debug!(error = %err, "could not remember a received file");
+                }
             }
+            info!(saved = %path.display(), "file received");
         }
+        Err(_) => remove_partial(&stem),
     }
+    result
 }
 
-impl Drop for FileSink {
-    fn drop(&mut self) {
-        if let Some(partial) = self.partial.take() {
-            discard(partial);
-        }
+/// Save `bytes` whole as a received file called `name` (placed by its category) in `root`.
+/// Returns where it was saved.
+pub(crate) fn save_whole(
+    root: &Path,
+    receive_enabled: &AtomicBool,
+    name: &str,
+    bytes: &[u8],
+) -> SynkResult<PathBuf> {
+    if !receive_enabled.load(Ordering::Relaxed) {
+        return Err(SynkError::Config("receiving files is turned off".into()));
     }
-}
-
-fn discard(partial: Partial) {
-    drop(partial.file);
-    if let Err(err) = fs::remove_file(&partial.temp) {
-        if err.kind() != ErrorKind::NotFound {
-            debug!(error = %err, "could not remove a partial download");
-        }
-    }
-}
-
-/// Delete the temp files that an earlier run left behind in `dir`: no transfer can be running
-/// when this is called at start. Returns how many were removed.
-pub(crate) fn remove_stale_partials(dir: &Path) -> usize {
-    let Ok(entries) = fs::read_dir(dir) else {
-        return 0;
+    let area = partial_area(root)?;
+    let stem = area.join(hex(&random_bytes::<16>()));
+    let mut file = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(stem.with_extension("part"))?;
+    io::Write::write_all(&mut file, bytes)?;
+    let partial = DiskPartial {
+        transfer_id: 0,
+        file,
+        root: root.to_owned(),
+        stem,
+        rel: Placement::single(name, PlacementPolicy::ByCategory).relative_path(),
+        resumable: false,
+        offered_size: None,
+        len: 0,
+        reserved: 0,
+        volume: PathBuf::new(),
     };
+    Ok(publish(partial, 0, &Mutex::default())?)
+}
+
+/// Delete what an earlier run left behind: partials, records, folder names and received-file
+/// marks in the partial area untouched for `max_age`, and the temp files of versions before 0.3.0 in `root` (no
+/// transfer writes those any more). Returns how many files were removed.
+pub(crate) fn sweep_partials(root: &Path, max_age: Duration) -> usize {
+    let now = SystemTime::now();
     let mut removed = 0;
-    for entry in entries.flatten() {
-        let name = entry.file_name();
-        let name = name.to_string_lossy();
-        let is_partial = name.starts_with(PARTIAL_PREFIX) && name.ends_with(PARTIAL_SUFFIX);
-        if is_partial && entry.file_type().is_ok_and(|kind| kind.is_file()) {
-            match fs::remove_file(entry.path()) {
-                Ok(()) => removed += 1,
-                Err(err) => debug!(error = %err, "could not remove a stale partial download"),
+    let mut remove = |path: &Path| match fs::remove_file(path) {
+        Ok(()) => removed += 1,
+        Err(err) => debug!(error = %err, "could not remove a stale partial download"),
+    };
+    if let Ok(entries) = fs::read_dir(root.join(PARTIAL_DIR)) {
+        for entry in entries.flatten() {
+            let stale = entry.metadata().is_ok_and(|meta| {
+                meta.is_file()
+                    && meta
+                        .modified()
+                        .is_ok_and(|at| now.duration_since(at).unwrap_or_default() >= max_age)
+            });
+            if stale {
+                remove(&entry.path());
+            }
+        }
+    }
+    if let Ok(entries) = fs::read_dir(root) {
+        for entry in entries.flatten() {
+            let name = entry.file_name();
+            let name = name.to_string_lossy();
+            let legacy = name.starts_with(LEGACY_PREFIX)
+                && name.ends_with(LEGACY_SUFFIX)
+                && entry.file_type().is_ok_and(|kind| kind.is_file());
+            if legacy {
+                remove(&entry.path());
             }
         }
     }
     if removed > 0 {
-        info!(removed, "removed partial downloads left by an earlier run");
+        info!(removed, "removed stale partial downloads");
     }
     removed
 }
@@ -237,38 +573,174 @@ pub(crate) fn image_extension(bytes: &[u8]) -> &'static str {
     }
 }
 
-/// Create a new, empty, hidden temp file in `dir` under a name nothing else can have.
-fn create_temp(dir: &Path) -> io::Result<(File, PathBuf)> {
-    for _ in 0..100 {
-        let unique = format!("{:016x}", u64::from_be_bytes(random_bytes::<8>()));
-        let path = dir.join(format!("{PARTIAL_PREFIX}{unique}{PARTIAL_SUFFIX}"));
-        let opened = OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .attributes(FILE_ATTRIBUTE_HIDDEN)
-            .open(&path);
-        match opened {
-            Ok(file) => return Ok((file, path)),
-            Err(err) if err.kind() == ErrorKind::AlreadyExists => {}
-            Err(err) => return Err(err),
-        }
-    }
-    Err(io::Error::from(ErrorKind::AlreadyExists))
+/// Lowercase hex of `bytes`.
+pub(crate) fn hex(bytes: &[u8]) -> String {
+    use std::fmt::Write;
+    bytes.iter().fold(String::new(), |mut out, b| {
+        let _ = write!(out, "{b:02x}");
+        out
+    })
 }
 
-/// Make a finished file visible: the temp file is hidden while it is being received. Only the
-/// hidden attribute is cleared, and a failure leaves the (verified) file hidden but saved.
-fn unhide(path: &Path) {
+/// The 16 bytes `hex` wrote; `None` for anything else.
+pub(crate) fn unhex(text: &str) -> Option<[u8; 16]> {
+    let mut out = [0u8; 16];
+    if text.len() != 32 {
+        return None;
+    }
+    for (i, byte) in out.iter_mut().enumerate() {
+        *byte = u8::from_str_radix(text.get(2 * i..2 * i + 2)?, 16).ok()?;
+    }
+    Some(out)
+}
+
+fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// The partial area of `root`, created (hidden) when missing.
+fn partial_area(root: &Path) -> io::Result<PathBuf> {
+    let area = root.join(PARTIAL_DIR);
+    if !area.is_dir() {
+        fs::create_dir_all(&area)?;
+        hide(&area);
+    }
+    Ok(area)
+}
+
+/// Delete what `root` keeps of the file `key` (with `whole_group`: of every member of the
+/// folder transfer `key`, and the folder name it was given).
+pub(crate) fn discard_partials(root: &Path, key: &[u8; 16], whole_group: bool) {
+    let area = root.join(PARTIAL_DIR);
+    if !whole_group {
+        remove_partial(&area.join(hex(key)));
+        return;
+    }
+    for (stem, record) in records(&area) {
+        if record.group.is_some_and(|group| group.key == *key) {
+            remove_partial(&stem);
+        }
+    }
+    for ext in [GROUP_EXT, ARRIVED_EXT] {
+        let _ = fs::remove_file(group_file(&area, key, ext));
+    }
+}
+
+/// The folder transfer `key` has arrived in `root`: its name no longer holds a later folder
+/// off (once the user deletes the folder, the name is free), but directories of it that come
+/// late, after a reconnect, still find it for 7 days.
+pub(crate) fn group_arrived(root: &Path, key: &[u8; 16]) {
+    let area = root.join(PARTIAL_DIR);
+    let held = group_file(&area, key, GROUP_EXT);
+    if let Some(folder) = read_group(&held) {
+        // Written afresh, so the 7 days count from now.
+        if fs::write(group_file(&area, key, ARRIVED_EXT), folder).is_ok() {
+            let _ = fs::remove_file(held);
+        }
+    }
+}
+
+fn group_file(area: &Path, key: &[u8; 16], ext: &str) -> PathBuf {
+    area.join(hex(key)).with_extension(ext)
+}
+
+/// The folder name stored at `path`, sanitized like any name from outside.
+fn read_group(path: &Path) -> Option<String> {
+    fs::read_to_string(path)
+        .ok()
+        .map(|folder| sanitize_name(&folder))
+}
+
+/// Every resume record in the partial area, with the path of its partial (without extension).
+fn records(area: &Path) -> Vec<(PathBuf, ResumeRecord)> {
+    let Ok(entries) = fs::read_dir(area) else {
+        return Vec::new();
+    };
+    entries
+        .flatten()
+        .filter_map(|entry| {
+            let path = entry.path();
+            if path.extension()? != "rec" {
+                return None;
+            }
+            let record = ResumeRecord::parse(&fs::read(&path).ok()?)?;
+            Some((path.with_extension(""), record))
+        })
+        .collect()
+}
+
+/// The folder each folder transfer still on its way was given: from the resume records of its
+/// kept partials, and from the `.grp` names, which also cover a folder paused between two
+/// members (when no partial, and so no record, is left) and folders of small files (which keep
+/// no records). Names are sanitized as they are read back, like any name from outside.
+fn load_groups(area: &Path) -> HashMap<[u8; 16], String> {
+    let mut groups: HashMap<[u8; 16], String> = records(area)
+        .into_iter()
+        .filter_map(|(_, record)| {
+            record
+                .group
+                .map(|group| (group.key, sanitize_name(&group.folder)))
+        })
+        .collect();
+    let Ok(entries) = fs::read_dir(area) else {
+        return groups;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.extension().is_some_and(|ext| ext == GROUP_EXT) {
+            let key = path.file_stem().and_then(|s| s.to_str()).and_then(unhex);
+            if let (Some(key), Some(folder)) = (key, read_group(&path)) {
+                groups.insert(key, folder);
+            }
+        }
+    }
+    groups
+}
+
+fn remove_partial(stem: &Path) {
+    for ext in ["part", "rec"] {
+        if let Err(err) = fs::remove_file(stem.with_extension(ext)) {
+            if err.kind() != ErrorKind::NotFound {
+                debug!(error = %err, "could not remove a partial download");
+            }
+        }
+    }
+}
+
+fn system_time(mtime_ms: u64) -> Option<SystemTime> {
+    (mtime_ms != 0).then(|| UNIX_EPOCH + Duration::from_millis(mtime_ms))
+}
+
+/// Best effort: a directory whose time cannot be set keeps the time it got.
+fn set_dir_time(path: &Path, mtime_ms: u64) {
+    let Some(at) = system_time(mtime_ms) else {
+        return;
+    };
+    let set = OpenOptions::new()
+        .access_mode(FILE_WRITE_ATTRIBUTES)
+        .custom_flags(FILE_FLAG_BACKUP_SEMANTICS)
+        .open(path)
+        .and_then(|dir| dir.set_modified(at));
+    if let Err(err) = set {
+        debug!(error = %err, "could not set a received folder's modified time");
+    }
+}
+
+/// Creating something in `dir` changed its modified time: put back the one it was received with.
+fn restore_dir_time(dir_times: &Mutex<HashMap<PathBuf, u64>>, dir: &Path) {
+    let time = lock(dir_times).get(dir).copied();
+    if let Some(mtime_ms) = time {
+        set_dir_time(dir, mtime_ms);
+    }
+}
+
+fn hide(path: &Path) {
     let name = wide(path);
     // SAFETY: the path is NUL-terminated UTF-16.
     let attributes = unsafe { GetFileAttributesW(name.as_ptr()) };
-    if attributes == INVALID_FILE_ATTRIBUTES {
-        debug!("could not read the attributes of a received file");
-        return;
-    }
-    // SAFETY: as above.
-    if unsafe { SetFileAttributesW(name.as_ptr(), attributes & !FILE_ATTRIBUTE_HIDDEN) } == 0 {
-        debug!("could not make a received file visible");
+    if attributes != INVALID_FILE_ATTRIBUTES {
+        // SAFETY: as above.
+        unsafe { SetFileAttributesW(name.as_ptr(), attributes | FILE_ATTRIBUTE_HIDDEN) };
     }
 }
 
@@ -281,12 +753,13 @@ fn mark_of_the_web(path: &Path) {
     }
 }
 
-/// Rename `temp` to `dir\name`, or to `name (1)`, `name (2)`, ... when that name is taken. The
-/// rename itself refuses to replace an existing file, so two writers can never clobber each other.
-fn move_without_replacing(temp: &Path, dir: &Path, name: &str) -> io::Result<PathBuf> {
-    let from = wide(temp);
-    for attempt in 0..MAX_NAME_ATTEMPTS {
-        let target = dir.join(numbered(name, attempt));
+/// Rename `from` to `dir\name`, or to `name (2)`, `name (3)`, ... when that name is taken, as a
+/// folder's second copy is named. The rename itself refuses to replace an existing file, so two
+/// writers can never clobber each other.
+fn move_without_replacing(from: &Path, dir: &Path, name: &str) -> io::Result<PathBuf> {
+    let from = wide(from);
+    for copy in 1..=MAX_NAME_ATTEMPTS {
+        let target = dir.join(numbered(name, copy));
         // SAFETY: both paths are NUL-terminated UTF-16; flags 0 means "do not replace".
         let moved = unsafe { MoveFileExW(from.as_ptr(), wide(&target).as_ptr(), 0) };
         if moved != 0 {
@@ -303,21 +776,42 @@ fn move_without_replacing(temp: &Path, dir: &Path, name: &str) -> io::Result<Pat
     Err(io::Error::from(ErrorKind::AlreadyExists))
 }
 
-/// `name` for attempt 0, then `stem (n).ext`.
-fn numbered(name: &str, attempt: u32) -> String {
-    if attempt == 0 {
+/// The name of copy `copy` of `name`: `name` itself for the first, then `stem (copy).ext`.
+fn numbered(name: &str, copy: u32) -> String {
+    if copy <= 1 {
         return name.to_owned();
     }
     let path = Path::new(name);
     let stem = path.file_stem().and_then(|s| s.to_str()).unwrap_or(name);
     match path.extension().and_then(|e| e.to_str()) {
-        Some(ext) => format!("{stem} ({attempt}).{ext}"),
-        None => format!("{stem} ({attempt})"),
+        Some(ext) => format!("{stem} ({copy}).{ext}"),
+        None => format!("{stem} ({copy})"),
     }
 }
 
 fn wide(path: &Path) -> Vec<u16> {
     path.as_os_str().encode_wide().chain(Some(0)).collect()
+}
+
+/// The volume holding `dir`, with the bytes available on it to this user; `None` when it cannot be
+/// determined.
+pub(crate) fn volume_of(dir: &Path) -> Option<Volume> {
+    let path = wide(dir);
+    let mut root = vec![0u16; VOLUME_PATH_UNITS as usize];
+    // SAFETY: `path` is NUL-terminated and `root` holds `VOLUME_PATH_UNITS` units.
+    let ok = unsafe { GetVolumePathNameW(path.as_ptr(), root.as_mut_ptr(), VOLUME_PATH_UNITS) };
+    if ok == 0 {
+        return None;
+    }
+    root.truncate(
+        root.iter()
+            .position(|&unit| unit == 0)
+            .unwrap_or(root.len()),
+    );
+    Some(Volume {
+        root: PathBuf::from(OsString::from_wide(&root)),
+        free: free_space(dir)?,
+    })
 }
 
 /// Bytes available to this user on the volume holding `dir`; `None` when it cannot be determined.
@@ -336,263 +830,4 @@ fn free_space(dir: &Path) -> Option<u64> {
 }
 
 #[cfg(test)]
-mod tests {
-    use synk_core::crypto::sha256;
-    use synk_core::protocol::{ControlFrame, TransferKind};
-    use synk_core::session::transfer::TransferReceiver;
-
-    use super::*;
-
-    struct TempDir(PathBuf);
-
-    impl TempDir {
-        fn new(tag: &str) -> Self {
-            let dir = std::env::temp_dir().join(format!("synk-files-{tag}-{}", std::process::id()));
-            let _ = fs::remove_dir_all(&dir);
-            fs::create_dir_all(&dir).unwrap();
-            Self(dir)
-        }
-
-        fn names(&self) -> Vec<String> {
-            let mut names: Vec<String> = fs::read_dir(&self.0)
-                .unwrap()
-                .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
-                .collect();
-            names.sort();
-            names
-        }
-    }
-
-    impl Drop for TempDir {
-        fn drop(&mut self) {
-            let _ = fs::remove_dir_all(&self.0);
-        }
-    }
-
-    fn receiver(dir: &TempDir, enabled: bool, max: u64) -> TransferReceiver<FileSink> {
-        let sink = FileSink::new(dir.0.clone(), Arc::new(AtomicBool::new(enabled)));
-        TransferReceiver::new(sink, max, max)
-    }
-
-    fn offer(id: u64, name: &str, total: u64) -> ControlFrame {
-        ControlFrame::TransferOffer {
-            transfer_id: id,
-            kind: TransferKind::File,
-            name: name.into(),
-            total_bytes: total,
-        }
-    }
-
-    fn chunk(id: u64, offset: u64, data: &[u8]) -> ControlFrame {
-        ControlFrame::TransferChunk {
-            transfer_id: id,
-            offset,
-            data: data.to_vec(),
-        }
-    }
-
-    fn complete(id: u64, data: &[u8]) -> ControlFrame {
-        ControlFrame::TransferComplete {
-            transfer_id: id,
-            sha256: sha256(data),
-        }
-    }
-
-    fn result_ok(frame: Option<ControlFrame>) -> bool {
-        match frame {
-            Some(ControlFrame::TransferResult { ok, .. }) => ok,
-            other => panic!("expected a TransferResult, got {other:?}"),
-        }
-    }
-
-    fn receive(rx: &mut TransferReceiver<FileSink>, id: u64, name: &str, data: &[u8]) -> bool {
-        assert!(rx.handle(&offer(id, name, data.len() as u64)).is_none());
-        let (head, tail) = data.split_at(data.len() / 2);
-        assert!(rx.handle(&chunk(id, 0, head)).is_none());
-        assert!(rx.handle(&chunk(id, head.len() as u64, tail)).is_none());
-        result_ok(rx.handle(&complete(id, data)))
-    }
-
-    #[test]
-    fn a_verified_file_lands_under_its_name_with_the_mark_of_the_web() {
-        let dir = TempDir::new("motw");
-        let mut rx = receiver(&dir, true, 1 << 20);
-        assert!(receive(&mut rx, 1, "clip.mp4", b"media payload"));
-        assert_eq!(dir.names(), ["clip.mp4"]);
-        let path = dir.0.join("clip.mp4");
-        assert_eq!(fs::read(&path).unwrap(), b"media payload");
-        let zone = fs::read_to_string(format!("{}:Zone.Identifier", path.display())).unwrap();
-        assert!(zone.contains("ZoneId=3"));
-    }
-
-    #[test]
-    fn a_name_collision_gets_a_suffix_and_never_replaces_the_existing_file() {
-        let dir = TempDir::new("collision");
-        fs::write(dir.0.join("clip.mp4"), b"precious").unwrap();
-        let mut rx = receiver(&dir, true, 1 << 20);
-        assert!(receive(&mut rx, 1, "clip.mp4", b"first"));
-        assert!(receive(&mut rx, 2, "clip.mp4", b"second"));
-        assert_eq!(dir.names(), ["clip (1).mp4", "clip (2).mp4", "clip.mp4"]);
-        assert_eq!(fs::read(dir.0.join("clip.mp4")).unwrap(), b"precious");
-        assert_eq!(fs::read(dir.0.join("clip (1).mp4")).unwrap(), b"first");
-        assert_eq!(fs::read(dir.0.join("clip (2).mp4")).unwrap(), b"second");
-    }
-
-    #[test]
-    fn a_hash_mismatch_fails_the_transfer_and_leaves_nothing_behind() {
-        let dir = TempDir::new("mismatch");
-        let mut rx = receiver(&dir, true, 1 << 20);
-        assert!(rx.handle(&offer(1, "bad.bin", 4)).is_none());
-        assert!(rx.handle(&chunk(1, 0, b"abcd")).is_none());
-        assert!(!result_ok(rx.handle(&complete(1, b"abce"))));
-        assert_eq!(dir.names().len(), 0);
-    }
-
-    #[test]
-    fn a_cancelled_transfer_leaves_no_temp_file() {
-        let dir = TempDir::new("cancel");
-        let mut rx = receiver(&dir, true, 1 << 20);
-        assert!(rx.handle(&offer(1, "big.bin", 100)).is_none());
-        assert!(rx.handle(&chunk(1, 0, b"partial")).is_none());
-        assert_eq!(dir.names().len(), 1);
-        assert!(!result_ok(
-            rx.handle(&ControlFrame::TransferCancel { transfer_id: 1 })
-        ));
-        assert_eq!(dir.names().len(), 0);
-    }
-
-    #[test]
-    fn a_receiver_dropped_mid_transfer_deletes_the_partial_file() {
-        let dir = TempDir::new("dropped");
-        let mut rx = receiver(&dir, true, 1 << 20);
-        assert!(rx.handle(&offer(1, "big.bin", 100)).is_none());
-        assert!(rx.handle(&chunk(1, 0, b"partial")).is_none());
-        drop(rx);
-        assert_eq!(dir.names().len(), 0);
-    }
-
-    #[test]
-    fn an_offer_over_the_limit_is_refused_before_anything_is_written() {
-        let dir = TempDir::new("limit");
-        let mut rx = receiver(&dir, true, 10);
-        assert!(!result_ok(rx.handle(&offer(1, "big.bin", 11))));
-        assert_eq!(dir.names().len(), 0);
-        assert!(receive(&mut rx, 2, "ok.bin", b"0123456789"));
-    }
-
-    #[test]
-    fn an_offer_while_receiving_is_disabled_is_refused() {
-        let dir = TempDir::new("disabled");
-        let mut rx = receiver(&dir, false, 1 << 20);
-        match rx.handle(&offer(1, "a.txt", 1)) {
-            Some(ControlFrame::TransferResult {
-                ok: false, reason, ..
-            }) => assert!(reason.contains("turned off"), "{reason}"),
-            other => panic!("expected a refusal, got {other:?}"),
-        }
-        assert_eq!(dir.names().len(), 0);
-    }
-
-    #[test]
-    fn an_offer_larger_than_the_free_space_is_refused() {
-        let dir = TempDir::new("space");
-        let mut rx = receiver(&dir, true, u64::MAX);
-        match rx.handle(&offer(1, "huge.bin", u64::MAX / 2)) {
-            Some(ControlFrame::TransferResult {
-                ok: false, reason, ..
-            }) => assert_eq!(reason, "disk full"),
-            other => panic!("expected a refusal, got {other:?}"),
-        }
-        assert_eq!(dir.names().len(), 0);
-    }
-
-    #[test]
-    fn hostile_names_are_refused() {
-        let dir = TempDir::new("names");
-        let mut rx = receiver(&dir, true, 1 << 20);
-        for name in ["..\\evil.exe", "a:stream", "CON", "", "dir/file"] {
-            assert!(!result_ok(rx.handle(&offer(9, name, 1))), "{name:?}");
-        }
-        assert_eq!(dir.names().len(), 0);
-    }
-
-    #[test]
-    fn stale_partial_files_are_removed_and_nothing_else() {
-        let dir = TempDir::new("stale");
-        for name in [
-            ".synk-0011223344556677.part",
-            ".synk-aabb.part",
-            "keep.part",
-            "notes.txt",
-        ] {
-            fs::write(dir.0.join(name), b"x").unwrap();
-        }
-        fs::create_dir(dir.0.join(".synk-folder.part")).unwrap();
-
-        assert_eq!(remove_stale_partials(&dir.0), 2);
-        assert_eq!(dir.names(), [".synk-folder.part", "keep.part", "notes.txt"]);
-        assert_eq!(remove_stale_partials(&dir.0.join("missing")), 0);
-    }
-
-    #[test]
-    fn the_temp_file_is_hidden_while_receiving_and_visible_once_committed() {
-        use std::os::windows::fs::MetadataExt;
-
-        let dir = TempDir::new("hidden");
-        let mut rx = receiver(&dir, true, 1 << 20);
-        assert!(rx.handle(&offer(1, "a.bin", 4)).is_none());
-        let temp = dir.0.join(&dir.names()[0]);
-        let hidden = |path: &Path| fs::metadata(path).unwrap().file_attributes() & 2 != 0;
-        assert!(hidden(&temp), "{temp:?} should be hidden");
-
-        assert!(rx.handle(&chunk(1, 0, b"data")).is_none());
-        assert!(result_ok(rx.handle(&complete(1, b"data"))));
-        assert!(!hidden(&dir.0.join("a.bin")));
-    }
-
-    #[test]
-    fn a_whole_buffer_is_saved_like_a_received_file() {
-        let dir = TempDir::new("whole");
-        let mut sink = FileSink::new(dir.0.clone(), Arc::new(AtomicBool::new(true)));
-        let saved = sink.save_whole("clipboard-image.heic", b"payload").unwrap();
-        assert_eq!(saved.name, "clipboard-image.heic");
-        let again = sink.save_whole("clipboard-image.heic", b"more").unwrap();
-        assert_eq!(again.name, "clipboard-image (1).heic");
-        assert_eq!(
-            dir.names(),
-            ["clipboard-image (1).heic", "clipboard-image.heic"]
-        );
-
-        let mut off = FileSink::new(dir.0.clone(), Arc::new(AtomicBool::new(false)));
-        assert!(off.save_whole("x.bin", b"1").is_err());
-        assert_eq!(dir.names().len(), 2);
-    }
-
-    #[test]
-    fn image_extensions_come_from_the_content() {
-        let ftyp =
-            |brand: &[u8; 4]| [&[0, 0, 0, 24, b'f', b't', b'y', b'p'][..], brand, &[0; 8]].concat();
-        assert_eq!(
-            image_extension(&[0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A]),
-            "png"
-        );
-        assert_eq!(
-            image_extension(&[0xFF, 0xD8, 0xFF, 0xE0, 0, 0, 0, 0]),
-            "jpg"
-        );
-        assert_eq!(image_extension(&ftyp(b"heic")), "heic");
-        assert_eq!(image_extension(&ftyp(b"mif1")), "heic");
-        assert_eq!(image_extension(&ftyp(b"avif")), "avif");
-        assert_eq!(image_extension(&ftyp(b"mp42")), "bin");
-        assert_eq!(image_extension(b"plain text"), "bin");
-        assert_eq!(image_extension(b""), "bin");
-    }
-
-    #[test]
-    fn numbered_names_keep_the_extension() {
-        assert_eq!(numbered("a.txt", 0), "a.txt");
-        assert_eq!(numbered("a.txt", 3), "a (3).txt");
-        assert_eq!(numbered("a.tar.gz", 1), "a.tar (1).gz");
-        assert_eq!(numbered("noext", 2), "noext (2)");
-    }
-}
+mod tests;

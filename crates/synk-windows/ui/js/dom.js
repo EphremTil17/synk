@@ -26,6 +26,32 @@ export function setText(node, value) {
   if (node.textContent !== text) node.textContent = text;
 }
 
+// The " · " between the pieces of a metadata line ("Sent · 2.5 GB"): SEP as a setParts part, SEP_HTML in
+// markup. Both are a .sep span, which gives the dot the same room on each side whatever is set beside it.
+export const SEP = Symbol("sep");
+export const SEP_HTML = '<span class="sep"> · </span>';
+
+// Text that carries numeric readouts. `parts` mixes plain strings (set in Outfit) with one-element arrays,
+// [value], whose text is a number with its unit and is set in JetBrains Mono, and SEP. Rebuilds only on a
+// change. A value next to plain text is marked so CSS can widen the space between them.
+export function setParts(node, parts) {
+  const key = parts.map((part) => (part === SEP ? "\u0002" : Array.isArray(part) ? `\u0001${part[0]}` : part)).join("");
+  if (node._readout === key) return;
+  node._readout = key;
+  node.replaceChildren(
+    ...parts.map((part, i) => {
+      if (part === SEP) return html(SEP_HTML);
+      if (!Array.isArray(part)) return part;
+      const span = document.createElement("span");
+      span.className = "num";
+      span.classList.toggle("after-text", typeof parts[i - 1] === "string");
+      span.classList.toggle("before-text", typeof parts[i + 1] === "string");
+      span.textContent = part[0];
+      return span;
+    })
+  );
+}
+
 // Set a <select> value unless the user is interacting with it (an open dropdown keeps focus).
 export function setSelect(select, value) {
   if (document.activeElement === select) return;
@@ -66,7 +92,11 @@ export function formatCountdown(totalSecs) {
   return `${Math.floor(secs / 60)}:${String(secs % 60).padStart(2, "0")}`;
 }
 
+// The time for today ("5:10 PM", or the locale's own 24-hour form), the date for anything older.
 export function formatClock(unixSecs) {
   if (!unixSecs) return "";
-  return new Date(unixSecs * 1000).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
+  const date = new Date(unixSecs * 1000);
+  return new Date().toDateString() === date.toDateString()
+    ? date.toLocaleTimeString([], { timeStyle: "short" })
+    : date.toLocaleDateString([], { month: "short", day: "numeric" });
 }

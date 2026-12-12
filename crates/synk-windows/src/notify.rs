@@ -1,5 +1,5 @@
-//! Native Windows notifications for what the phone sends, so a push never goes unnoticed while the
-//! window is closed. The notification is a balloon raised on Synk's own tray icon: Windows shows it
+//! Native Windows notifications for what the phone sends and for sends started from Explorer or a
+//! drop, so neither goes unnoticed while the window is closed. The notification is a balloon raised on Synk's own tray icon: Windows shows it
 //! as a toast, keeps it in Notification Center and holds it back under Do Not Disturb, and no
 //! second icon appears.
 
@@ -43,10 +43,13 @@ pub(crate) enum Received {
     Image,
 }
 
-/// Where "something arrived from the phone" goes. The daemon talks to this, never to Windows, so
-/// tests can record instead of showing notifications.
+/// Where notifications go. The daemon talks to this, never to Windows, so tests can record
+/// instead of showing notifications.
 pub(crate) trait Notifier: Send + Sync {
+    /// Something arrived from the phone.
     fn received(&self, what: Received);
+    /// Say `text` as it is (how a send from Explorer or a drop is going).
+    fn say(&self, text: &str);
 }
 
 /// A notifier that shows nothing.
@@ -54,47 +57,69 @@ pub(crate) struct Silent;
 
 impl Notifier for Silent {
     fn received(&self, _what: Received) {}
+    fn say(&self, _text: &str) {}
 }
 
-/// Counts of what arrived since the last notification.
-#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+/// One thing to tell the user.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Note {
+    Received(Received),
+    Say(String),
+}
+
+/// What happened since the last notification: counts of what arrived, and every distinct line
+/// about a send (one batch's "Sent ..." never hides under the next one's "Sending ...").
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
 struct Pending {
     files: u32,
     images: u32,
+    said: Vec<String>,
 }
 
 impl Pending {
-    const fn add(&mut self, what: Received) {
-        match what {
-            Received::File => self.files += 1,
-            Received::Image => self.images += 1,
+    fn add(&mut self, note: Note) {
+        match note {
+            Note::Received(Received::File) => self.files += 1,
+            Note::Received(Received::Image) => self.images += 1,
+            Note::Say(text) => {
+                if !self.said.contains(&text) {
+                    self.said.push(text);
+                }
+            }
         }
     }
 
-    fn body(self) -> String {
+    fn body(&self) -> String {
         let plural =
             |n: u32, one: &str, many: &str| format!("{n} {}", if n == 1 { one } else { many });
-        match (self.files, self.images) {
-            (files, 0) => format!(
+        let received = match (self.files, self.images) {
+            (0, 0) => None,
+            (files, 0) => Some(format!(
                 "Received {} from your phone",
                 plural(files, "file", "files")
-            ),
-            (0, images) => format!(
+            )),
+            (0, images) => Some(format!(
                 "Received {} from your phone",
                 plural(images, "image", "images")
-            ),
-            (files, images) => format!(
+            )),
+            (files, images) => Some(format!(
                 "Received {} and {} from your phone",
                 plural(files, "file", "files"),
                 plural(images, "image", "images")
-            ),
-        }
+            )),
+        };
+        self.said
+            .iter()
+            .cloned()
+            .chain(received)
+            .collect::<Vec<_>>()
+            .join("\n")
     }
 }
 
-/// Shows a Windows notification for what arrives, at most one per `MIN_GAP`.
+/// Shows a Windows notification for what happens, at most one per `MIN_GAP`.
 pub(crate) struct NativeNotifier {
-    events: Sender<Received>,
+    events: Sender<Note>,
 }
 
 impl NativeNotifier {
@@ -112,14 +137,18 @@ impl NativeNotifier {
 
 impl Notifier for NativeNotifier {
     fn received(&self, what: Received) {
-        let _ = self.events.send(what);
+        let _ = self.events.send(Note::Received(what));
+    }
+
+    fn say(&self, text: &str) {
+        let _ = self.events.send(Note::Say(text.to_owned()));
     }
 }
 
 /// Collects events and calls `show` with a summary: at once for the first one, and then no sooner
 /// than `gap` after the previous call, with everything that arrived in between. Returns when every
 /// sender is gone.
-fn coalesce(queue: &Receiver<Received>, gap: Duration, mut show: impl FnMut(&str)) {
+fn coalesce(queue: &Receiver<Note>, gap: Duration, mut show: impl FnMut(&str)) {
     let mut last_shown: Option<Instant> = None;
     while let Ok(first) = queue.recv() {
         let mut pending = Pending::default();
@@ -193,11 +222,46 @@ mod tests {
 
     #[test]
     fn the_summary_names_what_arrived() {
-        let say = |files, images| Pending { files, images }.body();
+        let say = |files, images| {
+            Pending {
+                files,
+                images,
+                said: Vec::new(),
+            }
+            .body()
+        };
         assert_eq!(say(1, 0), "Received 1 file from your phone");
         assert_eq!(say(3, 0), "Received 3 files from your phone");
         assert_eq!(say(0, 1), "Received 1 image from your phone");
         assert_eq!(say(2, 4), "Received 2 files and 4 images from your phone");
+        let mut pending = Pending::default();
+        pending.add(Note::Say("Sending 3 files to Pixel".into()));
+        assert_eq!(pending.body(), "Sending 3 files to Pixel");
+        pending.add(Note::Received(Received::File));
+        assert_eq!(
+            pending.body(),
+            "Sending 3 files to Pixel\nReceived 1 file from your phone"
+        );
+    }
+
+    /// Spec task 9: a batch's done or failed line survives the next batch's news in the same gap.
+    #[test]
+    fn every_send_line_in_one_gap_is_shown() {
+        let mut pending = Pending::default();
+        for line in [
+            "Sent 2 files to Pixel",
+            "Sending a folder to Pixel",
+            "Could not send a file to Pixel",
+            "Sending a folder to Pixel",
+        ] {
+            pending.add(Note::Say(line.into()));
+        }
+        pending.add(Note::Received(Received::Image));
+        assert_eq!(
+            pending.body(),
+            "Sent 2 files to Pixel\nSending a folder to Pixel\nCould not send a file to Pixel\n\
+             Received 1 image from your phone"
+        );
     }
 
     #[test]
@@ -216,12 +280,12 @@ mod tests {
         });
 
         // The first one is shown at once; the next ones wait for the gap and are summarised.
-        events.send(Received::File).unwrap();
+        events.send(Note::Received(Received::File)).unwrap();
         thread::sleep(Duration::from_millis(50));
         for _ in 0..4 {
-            events.send(Received::File).unwrap();
+            events.send(Note::Received(Received::File)).unwrap();
         }
-        events.send(Received::Image).unwrap();
+        events.send(Note::Received(Received::Image)).unwrap();
         thread::sleep(Duration::from_millis(500));
         drop(events);
         worker.join().unwrap();

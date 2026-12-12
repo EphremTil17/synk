@@ -104,40 +104,96 @@
   transform: scale(0.92);
 }
 
-/* Scrollable main view */
+/* Views: an optional fixed head, one scrolling body, an optional bottom bar */
 .view-root {
   flex: 1;
-  overflow-y: auto;
-  padding: 8px 24px 28px;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+}
+
+.view {
+  flex: 1;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+}
+
+.view.enter-fade {
   animation: view-fade 180ms var(--ease-smooth);
-  scrollbar-width: thin;
-  scrollbar-color: transparent transparent;
 }
 
-.view-root:hover {
-  scrollbar-color: #2c2c2c transparent;
+.view.enter-forward {
+  animation: view-forward 220ms var(--ease-smooth);
 }
 
-.view-root::-webkit-scrollbar {
-  width: 4px;
-}
-
-.view-root::-webkit-scrollbar-track {
-  background: transparent;
-}
-
-.view-root::-webkit-scrollbar-thumb {
-  background: transparent;
-  border-radius: 999px;
-}
-
-.view-root:hover::-webkit-scrollbar-thumb {
-  background: #2c2c2c;
+.view.enter-back {
+  animation: view-back 220ms var(--ease-smooth);
 }
 
 @keyframes view-fade {
   from { opacity: 0; transform: translateY(4px); }
   to { opacity: 1; transform: translateY(0); }
+}
+
+@keyframes view-forward {
+  from { opacity: 0; transform: translateX(16px); }
+  to { opacity: 1; transform: translateX(0); }
+}
+
+@keyframes view-back {
+  from { opacity: 0; transform: translateX(-16px); }
+  to { opacity: 1; transform: translateX(0); }
+}
+
+.view-head {
+  flex-shrink: 0;
+  padding: 8px 24px 12px;
+  border-bottom: 1px solid transparent;
+  transition: border-color 160ms ease;
+}
+
+.view-head.scrolled {
+  border-bottom-color: var(--border-hairline);
+}
+
+.view-scroll {
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
+  /* The 4 px scrollbar always keeps its gutter, inside the right padding, so content sits 24 px from both
+     edges whether or not the view scrolls. */
+  scrollbar-gutter: stable;
+  padding: 8px 20px 28px 24px;
+}
+
+.view-scroll::-webkit-scrollbar {
+  width: 4px;
+}
+
+.view-scroll::-webkit-scrollbar-track {
+  background: transparent;
+}
+
+.view-scroll::-webkit-scrollbar-thumb {
+  background: transparent;
+  border-radius: 999px;
+}
+
+.view-scroll:hover::-webkit-scrollbar-thumb {
+  background: #2c2c2c;
+}
+
+.view-bar {
+  flex-shrink: 0;
+  height: 60px;
+  padding: 0 16px 0 12px;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  border-top: 1px solid var(--border-hairline);
 }
 
 /* Page header */
@@ -146,7 +202,6 @@
   align-items: center;
   justify-content: space-between;
   min-height: 36px;
-  margin-bottom: 20px;
 }
 
 .page-title-group {
@@ -241,7 +296,7 @@
   border: 1px solid var(--border-hairline);
   border-radius: var(--radius-md);
   padding: 16px;
-  margin-bottom: 28px;
+  margin-bottom: 16px;
 }
 
 .hero-top {
@@ -380,6 +435,12 @@
   line-height: 1.3;
   color: var(--text-primary);
   overflow-wrap: anywhere;
+}
+
+.row-title.is-clipped {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 
 .row-subtitle {
@@ -617,7 +678,7 @@
   flex: 1;
 }
 
-/* IPC error toast */
+/* IPC error toast, kept clear of a view's bottom bar */
 .toast {
   position: fixed;
   left: 24px;
@@ -633,4 +694,459 @@
   line-height: 1.4;
   user-select: text;
   animation: view-fade 160ms var(--ease-smooth);
+}
+
+.app-shell:has(.view-bar) .toast {
+  bottom: 76px;
+}
+
+/* A number with its unit inside a readout; words and separators around it stay in Outfit. */
+.num {
+  font-family: var(--font-mono);
+  font-weight: 500;
+  font-size: max(12px, 0.92em);
+  font-variant-numeric: tabular-nums;
+  font-synthesis: none;
+  letter-spacing: -0.02em;
+}
+
+/* Outfit's narrow space nearly vanishes beside a mono figure; widen it where words meet numbers. */
+.num.after-text {
+  margin-left: 0.2em;
+}
+
+.num.before-text {
+  margin-right: 0.2em;
+}
+
+/* The " · " in a metadata line: both spaces in Outfit and widened alike, as a space beside a figure is, so
+   the dot has the same room on each side whether words or figures sit beside it. */
+.sep {
+  font-family: var(--font-sans);
+  margin: 0 0.2em;
+}
+
+/* Small buttons: icon only, a text action beside a section label, the bottom bar's labelled button */
+.icon-btn {
+  width: 36px;
+  height: 36px;
+  flex-shrink: 0;
+  border: none;
+  border-radius: var(--radius-sm);
+  background: transparent;
+  color: var(--text-secondary);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+  transition: background 140ms ease, color 140ms ease, transform 100ms ease;
+}
+
+.icon-btn:hover {
+  background: var(--bg-hover);
+  color: var(--text-primary);
+}
+
+.icon-btn:active {
+  transform: scale(0.92);
+}
+
+.btn-text {
+  height: 32px;
+  margin-right: -8px;
+  padding: 0 8px;
+  border: none;
+  border-radius: var(--radius-sm);
+  background: transparent;
+  color: var(--text-secondary);
+  font-size: 14px;
+  font-weight: 500;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  white-space: nowrap;
+  cursor: pointer;
+  transition: background 140ms ease, color 140ms ease;
+}
+
+.btn-text svg {
+  width: 18px;
+  height: 18px;
+}
+
+.btn-text:hover {
+  background: var(--bg-hover);
+  color: var(--text-primary);
+}
+
+.btn-text.is-danger:hover {
+  color: var(--danger);
+  background: rgba(248, 113, 113, 0.1);
+}
+
+.bar-btn {
+  height: 40px;
+  min-width: 0;
+  padding: 0 12px;
+  border: none;
+  border-radius: var(--radius-sm);
+  background: transparent;
+  color: var(--text-primary);
+  font-size: 14px;
+  font-weight: 500;
+  display: inline-flex;
+  align-items: center;
+  gap: 10px;
+  cursor: pointer;
+  transition: background 140ms ease, transform 100ms ease;
+}
+
+.bar-btn > svg {
+  flex-shrink: 0;
+  color: var(--text-secondary);
+}
+
+.bar-btn:hover {
+  background: var(--bg-hover);
+}
+
+.bar-btn:active {
+  transform: scale(0.97);
+}
+
+.bar-summary {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: 13px;
+  color: var(--text-secondary);
+  font-variant-numeric: tabular-nums;
+}
+
+.bar-summary:empty {
+  display: none;
+}
+
+.section-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  min-height: 32px;
+}
+
+.section-head .section-label {
+  margin-bottom: 0;
+}
+
+/* Home: drop tile, paired devices */
+.drop-tile {
+  margin-bottom: 28px;
+  padding: 24px 16px 20px;
+  border: 1px dashed var(--border-strong);
+  border-radius: var(--radius-md);
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  text-align: center;
+  transition: border-color 160ms ease, background 160ms ease;
+}
+
+.drop-body {
+  max-width: 100%;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  transition: transform 200ms var(--ease-smooth);
+}
+
+.drop-icon {
+  width: 44px;
+  height: 44px;
+  margin-bottom: 12px;
+  border-radius: 50%;
+  background: var(--bg-badge);
+  border: 1px solid var(--border-subtle);
+  color: var(--text-primary);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  transition: transform 200ms var(--ease-smooth), background 160ms ease, color 160ms ease, border-color 160ms ease;
+}
+
+.drop-title {
+  font-size: 14px;
+  font-weight: 600;
+  line-height: 1.3;
+  max-width: 100%;
+  overflow-wrap: anywhere;
+}
+
+.drop-sub {
+  margin-top: 4px;
+  max-width: 100%;
+  font-size: 13px;
+  line-height: 1.4;
+  color: var(--text-secondary);
+  overflow-wrap: anywhere;
+}
+
+.drop-actions {
+  margin-top: 16px;
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: center;
+  gap: 8px;
+}
+
+.drop-tile.is-over {
+  border-style: solid;
+  border-color: var(--text-primary);
+  background: var(--bg-hover);
+}
+
+.drop-tile.is-over .drop-icon {
+  transform: translateY(-3px);
+  background: var(--accent-on);
+  border-color: var(--accent-on);
+  color: var(--accent-thumb-on);
+}
+
+/* The buttons give way and keep their space, so the tile does not change height under the pointer. */
+.drop-tile.is-over .drop-actions {
+  visibility: hidden;
+}
+
+.drop-tile.is-over .drop-body {
+  transform: translateY(26px);
+}
+
+@media (max-height: 600px) {
+  .drop-tile {
+    padding-top: 16px;
+    padding-bottom: 16px;
+  }
+
+  .drop-icon {
+    display: none;
+  }
+}
+
+.row-item.is-active [data-field="status"] {
+  color: var(--status-connected);
+}
+
+.empty-block {
+  padding: 16px;
+  border: 1px solid var(--border-hairline);
+  border-radius: var(--radius-md);
+  background: var(--bg-surface);
+  font-size: 13px;
+  line-height: 1.4;
+  color: var(--text-secondary);
+}
+
+.empty-block > button {
+  margin-top: 12px;
+}
+
+/* Activity: two-way switch between transfers and other events */
+.segmented {
+  margin-top: 12px;
+  padding: 2px;
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 2px;
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--radius-sm);
+}
+
+.segmented > button {
+  height: 30px;
+  border: none;
+  border-radius: 4px;
+  background: transparent;
+  color: var(--text-secondary);
+  font-size: 14px;
+  font-weight: 500;
+  cursor: pointer;
+  transition: background 140ms ease, color 140ms ease;
+}
+
+.segmented > button:hover {
+  color: var(--text-primary);
+}
+
+.segmented > button[aria-pressed="true"] {
+  background: var(--bg-active);
+  color: var(--text-primary);
+}
+
+/* Transfer rows. Each transfer is one compact unit: name line, then the bar (running rows), then the readout,
+   4-6 px apart; units sit 20 px apart with no divider, so space alone does the grouping. Three alignment lines:
+   the left content edge (icon, bar, readout), the text column (name), the right content edge (actions, bar end,
+   readout end); the bar keeps equal gaps to both window edges. Every height is whole pixels, so the 3 px bar
+   stays sharp. */
+.t-list {
+  display: flex;
+  flex-direction: column;
+}
+
+.t-row {
+  display: grid;
+  grid-template-columns: 20px minmax(0, 1fr) auto;
+  column-gap: 12px;
+  align-items: center;
+  margin: 0 -12px;
+  padding: 10px 12px;
+}
+
+.t-icon {
+  grid-column: 1;
+  grid-row: 1;
+}
+
+.t-name {
+  grid-column: 2;
+  grid-row: 1;
+  min-width: 0;
+  display: flex;
+  align-items: baseline;
+  gap: 8px;
+  padding-left: 4px;
+}
+
+.t-name-text {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: 14px;
+  line-height: 18px;
+  color: var(--text-primary);
+}
+
+.t-count {
+  flex-shrink: 0;
+  font-size: 13px;
+  line-height: 18px;
+  color: var(--text-secondary);
+  font-variant-numeric: tabular-nums;
+}
+
+/* 32 px targets that take only the 20 px name line, so they never push the bar down. */
+.t-actions {
+  grid-column: 3;
+  grid-row: 1;
+  display: flex;
+  margin: -6px -6px -6px 0;
+}
+
+.t-actions .icon-btn {
+  width: 32px;
+  height: 32px;
+}
+
+.t-bar {
+  grid-column: 1 / -1;
+  grid-row: 2;
+  height: 3px;
+  margin-top: 6px;
+  background: var(--border-subtle);
+  overflow: hidden;
+}
+
+.t-fill {
+  height: 100%;
+  background: var(--accent-on);
+  transform-origin: left;
+  transform: scaleX(0);
+  transition: transform 260ms linear;
+}
+
+.t-row[data-state="paused"] .t-fill {
+  background: var(--text-muted);
+}
+
+/* Speed and time sit right. A transfer's progress never truncates: the speed wraps under it instead; any
+   other status (a reason, a size) truncates with the full text in its tooltip. */
+.t-meta {
+  grid-column: 1 / -1;
+  grid-row: 3;
+  min-width: 0;
+  margin-top: 4px;
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: space-between;
+  column-gap: 12px;
+  font-size: 11px;
+  line-height: 16px;
+  color: var(--text-secondary);
+}
+
+/* The one line below the 12 px floor, by the owner's call: the readout under a transfer, words and figures alike. */
+.t-meta .num {
+  font-size: 11px;
+}
+
+.t-status {
+  flex: 1 1 0;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.t-row[data-state="active"] .t-status,
+.t-row[data-state="paused"] .t-status {
+  flex: 0 1 auto;
+}
+
+.t-rate {
+  margin-left: auto;
+  white-space: nowrap;
+}
+
+.t-rate:empty {
+  display: none;
+}
+
+/* Finished rows keep their actions out of sight until the row is hovered or holds focus. */
+.t-row[data-state="done"] .t-actions,
+.t-row[data-state="cancelled"] .t-actions {
+  opacity: 0;
+  transition: opacity 120ms ease;
+}
+
+.t-row[data-state="done"]:hover .t-actions,
+.t-row[data-state="cancelled"]:hover .t-actions,
+.t-row:focus-within .t-actions {
+  opacity: 1;
+}
+
+.t-row[data-state="failed"] .t-status {
+  color: var(--danger);
+}
+
+/* Settings: the Save to folder button, under the row's text */
+.row-indent {
+  padding-left: 36px;
+}
+
+.save-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+}
+
+.btn-path {
+  min-width: 0;
+  padding: 0 12px;
+}
+
+.btn-path > span {
+  overflow: hidden;
+  text-overflow: ellipsis;
 }

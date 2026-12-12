@@ -8,17 +8,17 @@ use std::pin::Pin;
 use std::sync::Mutex as StdMutex;
 use std::time::{Duration, Instant};
 
-use synk_core::crypto::{build_client_config, PeerTrustMode};
+use synk_core::crypto::{build_client_config, random_bytes, PeerTrustMode};
 use synk_core::host_input::InputSink;
 use synk_core::logging::file_sink::RotatingFileWriter;
 use synk_core::protocol::{
     ClipboardTextFrame, ControlFrame, InputState, KeyEventFrame, TransferKind,
 };
-use synk_core::session::transfer::send_transfer;
 use synk_core::session::{
     handshake, BulkItem, HandshakeOutcome, LocalInfo, PairingPrompt, Role, Session, SessionEnd,
     SessionHandles,
 };
+use synk_core::transfer::{OutgoingFile, TransferSender};
 use synk_core::transport::{connect_mtls, MtlsPeerStream, UdpInputSender};
 use tokio::net::TcpListener;
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::INPUT;
@@ -202,14 +202,52 @@ async fn next_result(phone: &mut SessionHandles) -> (bool, String) {
     received.expect("no TransferResult within 5 s")
 }
 
-async fn offer(phone: &SessionHandles, id: u64, name: &str, total_bytes: u64) {
+async fn offer(phone: &SessionHandles, id: u64, name: &str, size: u64) {
     let frame = ControlFrame::TransferOffer {
         transfer_id: id,
         kind: TransferKind::File,
+        to_clipboard: false,
+        file_key: random_bytes(),
         name: name.into(),
-        total_bytes,
+        size,
+        mtime_ms: 0,
+        group: None,
     };
     phone.bulk.send(BulkItem::Frame(frame)).await.unwrap();
+}
+
+/// Send `bytes` from the test phone the way the app does, and return the host's verdict.
+async fn send(
+    phone: &mut SessionHandles,
+    id: u64,
+    kind: TransferKind,
+    name: &str,
+    bytes: Vec<u8>,
+) -> (bool, String) {
+    let file = OutgoingFile::file(id, kind, random_bytes(), name, Arc::new(bytes));
+    send_file(phone, file).await
+}
+
+/// Send `file` from the test phone and wait for the host's `TransferResult`, as `(ok, reason)`.
+async fn send_file(phone: &mut SessionHandles, file: OutgoingFile) -> (bool, String) {
+    let id = file.transfer_id;
+    let sender = TransferSender::start(phone.bulk.clone(), Arc::new(|_| {}));
+    assert!(sender.send(file));
+    let verdict = tokio::time::timeout(Duration::from_secs(20), async {
+        loop {
+            match phone.incoming.recv().await {
+                Some(ControlFrame::TransferResult {
+                    transfer_id,
+                    ok,
+                    reason,
+                }) if transfer_id == id => return (ok, reason),
+                Some(frame) => sender.handle(frame),
+                None => panic!("the session ended while waiting for a result"),
+            }
+        }
+    })
+    .await;
+    verdict.expect("no TransferResult within 20 s")
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -243,11 +281,11 @@ async fn frames_that_fail_locally_leave_the_session_up_and_a_reconnect_works() {
     .await;
     assert!(h.state.sessions.is_active());
 
-    // 2. A file over the size limit is refused at the offer.
+    // 2. A file bigger than the save volume's free space is refused at the offer.
     offer(&phone, 1, "huge.bin", 5 << 40).await;
     assert_eq!(
         next_result(&mut phone).await,
-        (false, "size over limit".into())
+        (false, crate::files::receiver::NO_SPACE.into())
     );
     assert!(h.state.sessions.is_active());
 
@@ -269,19 +307,21 @@ async fn frames_that_fail_locally_leave_the_session_up_and_a_reconnect_works() {
         .unwrap();
 
     // 4. The session is still fully working: a real file arrives intact.
-    send_transfer(
-        &phone.bulk,
-        3,
-        TransferKind::File,
-        "hello.txt",
-        Cursor::new(b"hello".to_vec()),
-        5,
-        |_| {},
-    )
-    .await
-    .unwrap();
-    assert_eq!(next_result(&mut phone).await, (true, String::new()));
-    assert_eq!(fs::read(h.downloads().join("hello.txt")).unwrap(), b"hello");
+    assert_eq!(
+        send(
+            &mut phone,
+            3,
+            TransferKind::File,
+            "hello.txt",
+            b"hello".to_vec()
+        )
+        .await,
+        (true, String::new())
+    );
+    assert_eq!(
+        fs::read(h.downloads().join("Documents/hello.txt")).unwrap(),
+        b"hello"
+    );
     assert!(h.state.sessions.is_active());
 
     // 5. Killing the client clears the session at once, and an immediate reconnect succeeds.
@@ -300,31 +340,44 @@ async fn frames_that_fail_locally_leave_the_session_up_and_a_reconnect_works() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn a_partial_upload_is_deleted_when_the_session_ends() {
+async fn a_partial_upload_is_kept_for_a_resume_when_the_session_ends() {
     let h = harness("partial", true).await;
     let (phone, _) = h.connect().await.unwrap();
     wait_for("the session to register", || h.state.sessions.is_active()).await;
 
-    offer(&phone, 1, "big.bin", 1 << 20).await;
+    // More than one piece: only such a file can resume.
+    offer(&phone, 1, "big.bin", 5 << 20).await;
     phone
         .bulk
         .send(BulkItem::Chunk {
             transfer_id: 1,
             offset: 0,
-            data: vec![7; 4096],
+            data: vec![7; 4096].into(),
         })
         .await
         .unwrap();
-    wait_for("the temp file", || {
-        fs::read_dir(h.downloads()).is_ok_and(|mut d| d.next().is_some())
-    })
-    .await;
+    let area = h.downloads().join(crate::files::receiver::PARTIAL_DIR);
+    let part_len = || {
+        fs::read_dir(&area).ok().and_then(|d| {
+            d.flatten()
+                .find(|e| e.path().extension().is_some_and(|x| x == "part"))
+                // The handle's size, not the directory entry's, which lags while it is open.
+                .and_then(|e| fs::File::open(e.path()).and_then(|f| f.metadata()).ok())
+                .map(|m| m.len())
+        })
+    };
+    wait_for("the partial data", || part_len() == Some(4096)).await;
 
     drop(phone);
-    wait_for("the partial file to be deleted", || {
-        fs::read_dir(h.downloads()).is_ok_and(|mut d| d.next().is_none())
+    wait_for("the row to say it stopped", || {
+        h.state
+            .transfer_rows()
+            .first()
+            .is_some_and(|r| r.state == hub::RowState::Failed)
     })
     .await;
+    assert_eq!(part_len(), Some(4096), "the partial stays for a resume");
+    assert!(downloads_names(&h).is_empty(), "nothing is published");
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -782,8 +835,9 @@ async fn an_image_the_phone_declines_with_a_result_stops_being_sent() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn an_image_the_phone_cancels_stops_being_sent() {
-    refused_image_stops_chunks("cancel", |transfer_id| ControlFrame::TransferCancel {
+    refused_image_stops_chunks("cancel", |transfer_id| ControlFrame::TransferStop {
         transfer_id,
+        keep_partial: false,
     })
     .await;
 }
@@ -1030,7 +1084,8 @@ fn a_config_reset_and_a_folder_move_during_startup_are_in_the_log_file() {
     let dirs = Dirs {
         data: dir.0.join("local").join("Synk"),
         legacy_data: Some(roaming),
-        downloads: dir.0.join("downloads"),
+        save_root: dir.0.join("downloads"),
+        send_to: None,
     };
 
     // The same order as `main`: move the folder, start logging, report the move, load the state.
@@ -1042,7 +1097,7 @@ fn a_config_reset_and_a_folder_move_during_startup_are_in_the_log_file() {
         .finish();
     let state = tracing::subscriber::with_default(subscriber, || {
         moved.log();
-        DaemonState::with_dirs(dirs.data.clone(), dirs.downloads.clone())
+        DaemonState::with_dirs(dirs.data.clone(), dirs.save_root.clone())
     })
     .expect("the damaged config is replaced, not fatal");
 
@@ -1174,19 +1229,15 @@ fn tiny_png() -> Vec<u8> {
     out
 }
 
-async fn send_image(phone: &SessionHandles, id: u64, bytes: Vec<u8>) {
-    let total = bytes.len() as u64;
-    send_transfer(
-        &phone.bulk,
+async fn send_image(phone: &mut SessionHandles, id: u64, bytes: Vec<u8>) -> (bool, String) {
+    send(
+        phone,
         id,
         TransferKind::ClipboardImage,
         "clipboard.png",
-        Cursor::new(bytes),
-        total,
-        |_| {},
+        bytes,
     )
     .await
-    .unwrap();
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -1203,29 +1254,19 @@ async fn keystrokes_are_not_held_up_by_a_slow_image_step() {
     });
     let _release = ReleaseOnDrop(Arc::clone(&release));
     let h = harness_with("slow-image", true, services).await;
-    let (phone, _) = h.connect().await.unwrap();
+    let (mut phone, _) = h.connect().await.unwrap();
     wait_for("the session", || h.state.sessions.is_active()).await;
 
     // The image is complete and its (slow) step is running...
-    send_image(&phone, 1, tiny_png()).await;
+    assert!(send_image(&mut phone, 1, tiny_png()).await.0);
     wait_for("the image step to start", || started.load(Ordering::SeqCst)).await;
     // ...while more than the worker's queue holds streams in behind it...
     let big = vec![1u8; 12 << 20];
-    tokio::time::timeout(
-        Duration::from_secs(20),
-        send_transfer(
-            &phone.bulk,
-            2,
-            TransferKind::File,
-            "big.bin",
-            Cursor::new(big),
-            12 << 20,
-            |_| {},
-        ),
-    )
-    .await
-    .expect("the transfer behind the slow image step stalled")
-    .unwrap();
+    assert_eq!(
+        send(&mut phone, 2, TransferKind::File, "big.bin", big).await,
+        (true, String::new()),
+        "the transfer behind the slow image step stalled"
+    );
     // ...and the user types.
     for _ in 0..3 {
         phone
@@ -1256,15 +1297,36 @@ impl Notifier for Told {
     fn received(&self, what: Received) {
         lock(&self.0).push(what);
     }
+
+    fn say(&self, _text: &str) {}
+}
+
+/// Every file under `root` (outside the partial area), as `/`-separated paths, sorted.
+fn files_under(root: &Path) -> Vec<String> {
+    let mut names = Vec::new();
+    let mut pending = vec![(root.to_owned(), String::new())];
+    while let Some((dir, prefix)) = pending.pop() {
+        let Ok(entries) = fs::read_dir(&dir) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let name = entry.file_name().to_string_lossy().into_owned();
+            if name == crate::files::receiver::PARTIAL_DIR {
+                continue;
+            }
+            if entry.file_type().unwrap().is_dir() {
+                pending.push((entry.path(), format!("{prefix}{name}/")));
+            } else {
+                names.push(format!("{prefix}{name}"));
+            }
+        }
+    }
+    names.sort();
+    names
 }
 
 fn downloads_names(h: &Harness) -> Vec<String> {
-    let mut names: Vec<String> = fs::read_dir(h.downloads()).map_or_default(|dir| {
-        dir.map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
-            .collect()
-    });
-    names.sort();
-    names
+    files_under(&h.downloads())
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -1279,8 +1341,10 @@ async fn an_image_the_clipboard_cannot_take_is_saved_as_a_file_and_the_phone_hea
     wait_for("the session", || h.state.sessions.is_active()).await;
 
     // An image the clipboard handles goes on the clipboard and is announced.
-    send_image(&phone, 1, tiny_png()).await;
-    assert_eq!(next_result(&mut phone).await, (true, String::new()));
+    assert_eq!(
+        send_image(&mut phone, 1, tiny_png()).await,
+        (true, String::new())
+    );
     wait_for("the image on the clipboard", || {
         !lock(&clipboard.images).is_empty()
     })
@@ -1293,14 +1357,16 @@ async fn an_image_the_clipboard_cannot_take_is_saved_as_a_file_and_the_phone_hea
         &[0; 32],
     ]
     .concat();
-    send_image(&phone, 2, heic.clone()).await;
-    assert_eq!(next_result(&mut phone).await, (true, String::new()));
+    assert_eq!(
+        send_image(&mut phone, 2, heic.clone()).await,
+        (true, String::new())
+    );
     wait_for("the saved image", || {
-        downloads_names(&h) == ["clipboard-image.heic"]
+        downloads_names(&h) == ["Pictures/clipboard-image.heic"]
     })
     .await;
     assert_eq!(
-        fs::read(h.downloads().join("clipboard-image.heic")).unwrap(),
+        fs::read(h.downloads().join("Pictures/clipboard-image.heic")).unwrap(),
         heic
     );
     wait_for("the activity entry", || {
@@ -1328,9 +1394,18 @@ async fn an_image_over_the_clipboard_limit_but_within_the_file_limit_is_received
     wait_for("the session", || h.state.sessions.is_active()).await;
 
     let big = vec![5u8; 2 << 20];
-    send_image(&phone, 1, big.clone()).await;
-    assert_eq!(next_result(&mut phone).await, (true, String::new()));
-    assert_eq!(fs::read(h.downloads().join("clipboard.png")).unwrap(), big);
+    assert_eq!(
+        send_image(&mut phone, 1, big.clone()).await,
+        (true, String::new())
+    );
+    wait_for("the saved image", || {
+        downloads_names(&h) == ["Pictures/clipboard.png"]
+    })
+    .await;
+    assert_eq!(
+        fs::read(h.downloads().join("Pictures/clipboard.png")).unwrap(),
+        big
+    );
     assert!(lock(&clipboard.images).is_empty());
     wait_for("the notification", || !lock(&told.0).is_empty()).await;
     assert_eq!(*lock(&told.0), [Received::Image]);
@@ -1345,18 +1420,10 @@ async fn a_received_file_is_announced_with_a_notification() {
     let (mut phone, _) = h.connect().await.unwrap();
     wait_for("the session", || h.state.sessions.is_active()).await;
 
-    send_transfer(
-        &phone.bulk,
-        1,
-        TransferKind::File,
-        "a.txt",
-        Cursor::new(b"hi".to_vec()),
-        2,
-        |_| {},
-    )
-    .await
-    .unwrap();
-    assert_eq!(next_result(&mut phone).await, (true, String::new()));
+    assert_eq!(
+        send(&mut phone, 1, TransferKind::File, "a.txt", b"hi".to_vec()).await,
+        (true, String::new())
+    );
     wait_for("the notification", || !lock(&told.0).is_empty()).await;
     assert_eq!(*lock(&told.0), [Received::File]);
 }
@@ -1407,7 +1474,7 @@ async fn newer_clipboard_text_cancels_the_older_image_that_is_still_being_sent()
 
     let position = |wanted: &dyn Fn(&ControlFrame) -> bool| seen.iter().position(wanted);
     let cancel = position(
-        &|f| matches!(f, ControlFrame::TransferCancel { transfer_id } if *transfer_id == id),
+        &|f| matches!(f, ControlFrame::TransferStop { transfer_id, .. } if *transfer_id == id),
     );
     let text_at = position(&|f| matches!(f, ControlFrame::ClipboardText(_)));
     assert!(cancel.is_some(), "the image was not cancelled");
@@ -1466,7 +1533,7 @@ async fn a_superseded_image_never_has_frames_behind_its_cancel_or_the_newer_text
             ControlFrame::TransferComplete { transfer_id, .. } => {
                 format!("done{}", transfer_id % 1000)
             }
-            ControlFrame::TransferCancel { transfer_id } => format!("cancel{}", transfer_id % 1000),
+            ControlFrame::TransferStop { transfer_id, .. } => format!("stop{}", transfer_id % 1000),
             ControlFrame::ClipboardText(t) => t.text.clone(),
             other => other.kind_name().to_owned(),
         })
@@ -1497,7 +1564,7 @@ async fn a_superseded_image_never_has_frames_behind_its_cancel_or_the_newer_text
         };
         let ends: Vec<usize> = at(&|f| {
             matches!(f, ControlFrame::TransferComplete { transfer_id, .. }
-                | ControlFrame::TransferCancel { transfer_id } if *transfer_id == id)
+                | ControlFrame::TransferStop { transfer_id, .. } if *transfer_id == id)
         });
         let first_end = ends.first().copied();
         assert!(
@@ -1518,8 +1585,11 @@ async fn a_superseded_image_never_has_frames_behind_its_cancel_or_the_newer_text
         );
     }
     // No frame of an image follows its cancel.
-    for cancel in at(&|f| matches!(f, ControlFrame::TransferCancel { .. })) {
-        let ControlFrame::TransferCancel { transfer_id: id } = seen[cancel] else {
+    for cancel in at(&|f| matches!(f, ControlFrame::TransferStop { .. })) {
+        let ControlFrame::TransferStop {
+            transfer_id: id, ..
+        } = seen[cancel]
+        else {
             unreachable!()
         };
         assert!(
@@ -1603,8 +1673,10 @@ async fn a_busy_clipboard_is_retried_before_an_image_is_saved_as_a_file() {
     let (mut phone, _) = h.connect().await.unwrap();
     wait_for("the session", || h.state.sessions.is_active()).await;
 
-    send_image(&phone, 1, tiny_png()).await;
-    assert_eq!(next_result(&mut phone).await, (true, String::new()));
+    assert_eq!(
+        send_image(&mut phone, 1, tiny_png()).await,
+        (true, String::new())
+    );
     wait_for("the image on the clipboard", || {
         count_activity(&h.state, "Image copied to clipboard (0 KB)") == 1
     })
@@ -1632,8 +1704,7 @@ async fn an_image_that_cannot_be_kept_says_why_when_file_receiving_is_off() {
         &[0; 32],
     ]
     .concat();
-    send_image(&phone, 1, heic).await;
-    assert_eq!(next_result(&mut phone).await, (true, String::new()));
+    assert_eq!(send_image(&mut phone, 1, heic).await, (true, String::new()));
     wait_for("the failure entry", || {
         h.state
             .snapshot()
@@ -1644,3 +1715,5 @@ async fn an_image_that_cannot_be_kept_says_why_when_file_receiving_is_off() {
     .await;
     assert_eq!(downloads_names(&h).len(), 0);
 }
+
+mod files;

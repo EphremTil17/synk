@@ -1,5 +1,9 @@
-//! Incoming file storage.
+//! Files on this PC: receiving into the save root, and walking what is sent.
 
 pub(crate) mod receiver;
+pub(crate) mod scan;
 
-pub(crate) use receiver::{image_extension, remove_stale_partials, FileSink};
+pub(crate) use receiver::{
+    current_root, image_extension, save_whole, sweep_partials, volume_of, DiskSink, FreeSpace,
+    SaveRoot, PARTIAL_MAX_AGE,
+};

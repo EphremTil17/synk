@@ -1,22 +1,25 @@
 //! The daemon's long-running loops: discovery beacons, the mTLS control server with its sessions,
 //! clipboard forwarding and the housekeeping tick.
 
-use std::io::Cursor;
+use std::collections::HashSet;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
+use synk_core::crypto::random_bytes;
 use synk_core::discovery::{DiscoveryBeacon, DiscoverySocket};
 use synk_core::host_input::{HostInputProcessor, InputSink, SendInputSink};
 use synk_core::protocol::{ClipboardTextFrame, ControlFrame, TransferKind};
-use synk_core::session::transfer::{cancel_transfer, send_transfer};
 use synk_core::session::{
     handshake, BulkItem, HandshakeOutcome, LocalInfo, Role, Session, SessionEnd, SessionHandles,
 };
+use synk_core::transfer::{
+    for_receiver, for_sender, OnEvent, OutgoingFile, TransferEvent, TransferSender, TransferState,
+    RECEIVE_QUEUE_FRAMES,
+};
 use synk_core::transport::{accept_mtls, MtlsPeerStream, UdpInputReceiver};
 use synk_core::{SynkError, SynkResult};
-use tauri::AppHandle;
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{mpsc, OwnedSemaphorePermit, Semaphore};
 use tokio::time::{interval, interval_at, MissedTickBehavior};
@@ -27,12 +30,14 @@ use super::input::{read_pointer_settings, spawn_input_thread, PointerSettings};
 use super::net::BroadcastTargets;
 use super::pairing::HostPrompt;
 use super::sessions::{ActiveSession, ImageOutbox};
-use super::transfers::{run_worker, ClipboardWriter, SystemClipboard, WorkItem};
+use super::transfers::{
+    spawn_lanes, ClipboardWriter, LaneControl, LaneQueues, SystemClipboard, WorkItem, MB,
+};
 use super::{lock, wifi, DaemonState, Notice};
 use crate::clipboard::monitor::spawn_clipboard_listener;
 use crate::clipboard::{LocalClipboardItem, WindowsClipboard};
-use crate::files::remove_stale_partials;
-use crate::notify::{NativeNotifier, Notifier, Silent};
+use crate::files::{sweep_partials, volume_of, FreeSpace, PARTIAL_MAX_AGE};
+use crate::notify::Notifier;
 
 /// Connections that may be in the handshake at the same time; further ones are closed at once.
 const MAX_CONCURRENT_HANDSHAKES: usize = 4;
@@ -41,8 +46,21 @@ const MAX_CONCURRENT_HANDSHAKES: usize = 4;
 /// from the paired phone.
 const MAX_HANDSHAKES_PER_IP: usize = 2;
 
-/// Frames the session task may queue for its worker before it waits for it.
-const WORK_QUEUE: usize = 256;
+/// Frames the session task may queue for a lane before it waits for it: twice the engine's
+/// `RECEIVE_QUEUE_FRAMES` (one credit window of chunks and the offers around it), so the phone's
+/// sender runs out of credit long before a lane's queue fills, and the session task never waits
+/// on file data however slow the disk is.
+const LANE_QUEUE: usize = 2 * RECEIVE_QUEUE_FRAMES;
+
+/// Commits running at once on a session's files lane.
+const COMMIT_THREADS: usize = 8;
+
+/// How often progress gathered for the transfer list is looked at (each row is still shown at
+/// most four times a second).
+const TRANSFER_EVENTS_EVERY: Duration = Duration::from_millis(125);
+
+/// How often stale partial downloads are looked for while Synk runs.
+const SWEEP_EVERY: Duration = Duration::from_hours(1);
 
 const DISCOVERY_INTERVAL: Duration = Duration::from_secs(2);
 
@@ -55,7 +73,8 @@ const INPUT_BLOCKED_NOTICE_EVERY: Duration = Duration::from_secs(30);
 const TELEMETRY_EVERY: Duration = Duration::from_secs(2);
 const TELEMETRY_FIRST: Duration = Duration::from_secs(1);
 
-/// How long the sender of a clipboard image waits for the phone's verdict on it.
+/// How long the sender of a clipboard image waits for the phone's verdict on it, from the moment
+/// the image is queued.
 const IMAGE_VERDICT_WAIT: Duration = Duration::from_secs(60);
 
 /// Input that arrived within this long counts as flowing.
@@ -99,23 +118,29 @@ pub(crate) struct Services {
     pub notifier: Arc<dyn Notifier>,
     /// Where the Windows pointer settings come from.
     pub pointer_settings: PointerSettings,
+    /// Threads committing received files, per session.
+    pub commit_threads: usize,
+    /// Extra time every received chunk takes to write (a slow disk, in tests).
+    pub write_delay: Duration,
+    /// Which volume holds the save root and how much room it has (a full disk, in tests).
+    pub free_space: FreeSpace,
 }
 
 impl Services {
     /// The real thing: Wi-Fi streaming mode, clipboard forwarding, `SendInput`, the clipboard and
-    /// Windows notifications.
-    pub(crate) fn system(clipboard: WindowsClipboard, app: Option<AppHandle>) -> Self {
+    /// `notifier` (Windows notifications).
+    pub(crate) fn system(clipboard: WindowsClipboard, notifier: Arc<dyn Notifier>) -> Self {
         Self {
             wlan_streaming: true,
             clipboard_forwarding: true,
             watch_foreground: true,
             input_sink: Box::new(|| Box::new(SendInputSink)),
             clipboard: Arc::new(SystemClipboard(clipboard)),
-            notifier: match app {
-                Some(app) => Arc::new(NativeNotifier::start(app)),
-                None => Arc::new(Silent),
-            },
+            notifier,
             pointer_settings: read_pointer_settings,
+            commit_threads: COMMIT_THREADS,
+            write_delay: Duration::ZERO,
+            free_space: Arc::new(volume_of),
         }
     }
 
@@ -131,8 +156,11 @@ impl Services {
             watch_foreground: false,
             input_sink: Box::new(make_sink),
             clipboard: Arc::new(super::transfers::SanitizeOnly::default()),
-            notifier: Arc::new(Silent),
+            notifier: Arc::new(crate::notify::Silent),
             pointer_settings: super::input::untouched_settings,
+            commit_threads: COMMIT_THREADS,
+            write_delay: Duration::ZERO,
+            free_space: Arc::new(volume_of),
         }
     }
 }
@@ -144,18 +172,25 @@ pub(crate) struct Started {
     pub input: Option<(SocketAddr, JoinHandle<()>)>,
 }
 
-/// Spawn the daemon's loops on the listen addresses from the config. Call from inside the tokio runtime.
-pub(crate) fn spawn_daemon_loops(state: Arc<DaemonState>) {
+/// Spawn the daemon's loops on the listen addresses from the config, then queue `send` (the
+/// paths Synk was started with by Send to). Call from inside the tokio runtime.
+pub(crate) fn spawn_daemon_loops(state: Arc<DaemonState>, send: Vec<std::path::PathBuf>) {
     let listen = Listen::from_config(&state.config_snapshot().network);
     tokio::spawn(async move {
-        let services = Services::system(state.clipboard.clone(), state.app_handle());
-        match start(state, listen, services).await {
+        let services = Services::system(state.clipboard.clone(), state.notifier());
+        match start(Arc::clone(&state), listen, services).await {
             Ok(started) => info!(
                 control = %started.control_addr,
                 input = ?started.input.as_ref().map(|(addr, _)| addr),
                 "daemon listening"
             ),
             Err(err) => error!(error = %err, "could not start the control server"),
+        }
+        if !send.is_empty() {
+            let sent = tokio::task::spawn_blocking(move || state.send_paths(&send, true)).await;
+            if let Ok(Err(err)) = sent {
+                warn!(error = %err, "could not send what Explorer passed");
+            }
         }
     });
 }
@@ -183,7 +218,9 @@ pub(crate) async fn start(
     let control_addr = listener.local_addr()?;
     let input = bind_input(&state, listen.input, services.pointer_settings);
 
-    remove_stale_partials(&state.downloads_dir);
+    sweep_partials(&state.current_save_root(), PARTIAL_MAX_AGE);
+    state.set_notifier(Arc::clone(&services.notifier));
+    tokio::spawn(run_transfer_events(Arc::clone(&state)));
 
     if let Some(port) = listen.discovery_port {
         tokio::spawn(run_discovery_broadcaster(Arc::clone(&state), port));
@@ -486,7 +523,8 @@ fn report_handshake_failure(state: &DaemonState, remote: SocketAddr, err: &SynkE
 /// Removes a session from every shared place on every way out of `run_session`, including a panic:
 /// it stops accepting its input, releases whatever it still holds down and clears the connected
 /// peer. Only the newest session may do the latter, so a stale teardown never disturbs a
-/// replacement. Transfers die with the session's worker, which deletes their partial files.
+/// replacement. Incoming transfers end with the session's lanes, which keep their partial files
+/// for a resume; outgoing ones wait for the next session.
 struct SessionGuard {
     state: Arc<DaemonState>,
     session: Arc<ActiveSession>,
@@ -534,6 +572,14 @@ async fn run_session(
     let generation = state
         .input
         .publish(ip, &outcome.udp_key, Arc::clone(&processor));
+    let images = Arc::new(ImageOutbox::default());
+    let transfers = TransferSender::start(
+        bulk.clone(),
+        state.send_events(image_events(Arc::clone(&state), Arc::clone(&images))),
+    );
+    let (clip_lane, clip) = mpsc::channel(LANE_QUEUE);
+    let (files_lane, files) = mpsc::channel(LANE_QUEUE);
+    let (files_control, files_controls) = LaneControl::new(files_lane.clone());
     let session = Arc::new(ActiveSession {
         generation,
         device_id: outcome.peer_id,
@@ -542,15 +588,19 @@ async fn run_session(
         peer_fp: outcome.peer_fp,
         closed: closed.clone(),
         bulk,
+        transfers,
+        files_lane,
+        files_control,
         rtt_us,
         processor,
-        images: ImageOutbox::default(),
+        images,
     });
     let turned_away = state.sessions.register(Arc::clone(&session));
     let guard = SessionGuard {
         state: Arc::clone(&state),
         session: Arc::clone(&session),
     };
+    let mut took_over_from = None;
     if let Some(loser) = turned_away {
         if Arc::ptr_eq(&loser, &session) {
             // A newer session registered first: this one never became current.
@@ -566,17 +616,33 @@ async fn run_session(
             // Another device took over: tell the old one, so it does not reconnect and evict this
             // one in turn.
             loser.closed.close_orderly();
+            took_over_from = Some(loser.device_name.clone());
         }
     }
     info!(device = %session.device_name, %ip, "session established");
-    state.push_activity("connect", format!("Connected to {}", session.device_name));
+    let news = match took_over_from {
+        Some(old) => format!("{} took over from {old}", session.device_name),
+        None => format!("Connected to {}", session.device_name),
+    };
+    state.push_activity("connect", news);
 
     tokio::spawn(send_clipboard_images(
         Arc::clone(&state),
         Arc::clone(&session),
     ));
-    let (work, work_rx) = mpsc::channel(WORK_QUEUE);
-    spawn_worker(&state, &services, hi, work_rx);
+    spawn_lanes(
+        &state,
+        &services,
+        &hi,
+        &state.receive_events(generation, session.device_name.clone()),
+        LaneQueues {
+            clip,
+            files,
+            files_controls,
+        },
+    );
+    state.on_session_started(&session);
+    let mut router = Router::default();
 
     let mut telemetry = interval_at(
         tokio::time::Instant::now() + TELEMETRY_FIRST,
@@ -586,7 +652,7 @@ async fn run_session(
     loop {
         tokio::select! {
             frame = incoming.recv() => match frame {
-                Some(frame) => handle_frame(&state, &session, &work, frame).await,
+                Some(frame) => handle_frame(&state, &session, &clip_lane, &mut router, frame).await,
                 None => break,
             },
             _ = telemetry.tick() => state.notify_ui(),
@@ -595,6 +661,7 @@ async fn run_session(
     let end = closed.wait().await;
     let was_current = guard.teardown();
     drop(guard);
+    state.on_session_ended(generation);
     match &*end {
         SessionEnd::Closed => info!(device = %session.device_name, "session closed"),
         SessionEnd::Timeout => {
@@ -614,29 +681,42 @@ async fn run_session(
     }
 }
 
-fn spawn_worker(
-    state: &Arc<DaemonState>,
-    services: &Arc<Services>,
-    hi: mpsc::Sender<ControlFrame>,
-    work: mpsc::Receiver<WorkItem>,
-) {
-    let state = Arc::clone(state);
-    let services = Arc::clone(services);
-    let runtime = tokio::runtime::Handle::current();
-    let spawned = std::thread::Builder::new()
-        .name("synk-transfers".into())
-        .spawn(move || run_worker(&state, services, &hi, work, runtime));
-    if let Err(err) = spawned {
-        error!(error = %err, "could not start the transfer worker");
+/// Which incoming transfers are clipboard images, so their frames go to the clipboard lane.
+#[derive(Default)]
+struct Router {
+    images: HashSet<u64>,
+}
+
+impl Router {
+    /// The lane for a `Transfer*` frame: clipboard images within the clipboard limit go with
+    /// clipboard text (keeping their order), everything else to the files lane.
+    fn clip_lane_takes(&mut self, state: &DaemonState, frame: &ControlFrame) -> bool {
+        match frame {
+            ControlFrame::TransferOffer {
+                transfer_id,
+                kind: TransferKind::ClipboardImage,
+                size,
+                ..
+            } if *size <= u64::from(state.clipboard_config().max_image_mb) * MB => {
+                self.images.insert(*transfer_id);
+                true
+            }
+            ControlFrame::TransferChunk { transfer_id, .. } => self.images.contains(transfer_id),
+            ControlFrame::TransferComplete { transfer_id, .. }
+            | ControlFrame::TransferStop { transfer_id, .. } => self.images.remove(transfer_id),
+            _ => false,
+        }
     }
 }
 
-/// Handle one frame from the phone. A failure here is the frame's own problem: it is logged or
-/// answered with a `TransferResult`, and the session carries on.
+/// Handle one frame from the phone. Keys are handled here and now; everything else is routed to
+/// its lane before any work. A failure is the frame's own problem: it is logged or answered with
+/// a `TransferResult`, and the session carries on.
 async fn handle_frame(
     state: &Arc<DaemonState>,
     session: &ActiveSession,
-    work: &mpsc::Sender<WorkItem>,
+    clip_lane: &mpsc::Sender<WorkItem>,
+    router: &mut Router,
     frame: ControlFrame,
 ) {
     match frame {
@@ -646,30 +726,69 @@ async fn handle_frame(
             lock(&session.processor).key_event(&key.text, key.virtual_key, key.is_down, enabled);
         }
         ControlFrame::ClipboardText(ClipboardTextFrame { text, sensitive }) => {
-            let _ = work.send(WorkItem::ClipboardText { text, sensitive }).await;
+            let _ = clip_lane
+                .send(WorkItem::ClipboardText { text, sensitive })
+                .await;
         }
-        ControlFrame::TransferOffer { .. }
-        | ControlFrame::TransferChunk { .. }
-        | ControlFrame::TransferComplete { .. } => {
-            let _ = work.send(WorkItem::Transfer(frame)).await;
+        // Answers to what this PC sends go to its sender, the phone's transfers to a lane; a
+        // stop may be either.
+        frame if for_receiver(&frame) => {
+            if for_sender(&frame) {
+                session.transfers.handle(frame.clone());
+            }
+            let lane = if router.clip_lane_takes(state, &frame) {
+                clip_lane
+            } else {
+                &session.files_lane
+            };
+            let _ = lane.send(WorkItem::Transfer(frame)).await;
         }
-        ControlFrame::TransferCancel { transfer_id } => {
-            session.images.settle(transfer_id);
-            let _ = work.send(WorkItem::Transfer(frame)).await;
+        frame if for_sender(&frame) => session.transfers.handle(frame),
+        other => debug!(frame = other.kind_name(), "ignoring unexpected frame"),
+    }
+}
+
+/// Show transfer progress (at most four times a second per row), write the list when it changed,
+/// and now and then clear partial downloads nobody came back for.
+pub(super) async fn run_transfer_events(state: Arc<DaemonState>) {
+    let mut ticker = interval(TRANSFER_EVENTS_EVERY);
+    ticker.set_missed_tick_behavior(MissedTickBehavior::Delay);
+    let mut last_sweep = Instant::now();
+    loop {
+        ticker.tick().await;
+        state.flush_transfers();
+        if last_sweep.elapsed() >= SWEEP_EVERY {
+            last_sweep = Instant::now();
+            let root = state.current_save_root();
+            tokio::task::spawn_blocking(move || sweep_partials(&root, PARTIAL_MAX_AGE));
         }
-        ControlFrame::TransferResult {
+    }
+}
+
+/// What the session's sender reports about the clipboard images it sends: the phone's verdict
+/// (or stop) settles the image in flight, and a refusal is worth an activity entry unless this PC
+/// cancelled the image itself.
+fn image_events(state: Arc<DaemonState>, images: Arc<ImageOutbox>) -> OnEvent {
+    Arc::new(move |event| {
+        let TransferEvent::State {
             transfer_id,
-            ok,
-            reason,
-        } => {
-            session.images.settle(transfer_id);
-            if !ok && !session.images.was_cancelled(transfer_id) {
+            state: outcome,
+            by_peer,
+        } = event
+        else {
+            return;
+        };
+        if !outcome.is_final() {
+            return;
+        }
+        images.settle(transfer_id);
+        if let TransferState::Failed(reason) = outcome {
+            if by_peer && !images.was_cancelled(transfer_id) {
                 warn!(transfer_id, %reason, "the phone did not accept what we sent");
                 state.push_activity("error", format!("Phone declined a transfer: {reason}"));
             }
         }
-        other => debug!(frame = other.kind_name(), "ignoring unexpected frame"),
-    }
+    })
 }
 
 /// Sends clipboard images queued in the session's outbox, one transfer at a time. An image the
@@ -683,46 +802,28 @@ async fn send_clipboard_images(state: Arc<DaemonState>, session: Arc<ActiveSessi
             _ = closed.wait() => return,
         }
         while let Some((id, png)) = session.images.start_next(|| state.next_transfer_id()) {
-            let total = png.len() as u64;
-            let pushing = send_transfer(
-                &session.bulk,
+            let image = OutgoingFile::file(
                 id,
                 TransferKind::ClipboardImage,
+                random_bytes(),
                 "clipboard.png",
-                Cursor::new(png),
-                total,
-                |_| {},
+                Arc::new(png),
             );
-            // Biased: once the transfer is settled, nothing more of it is pushed.
-            let sent = tokio::select! {
-                biased;
-                () = session.images.settled(id) => None,
-                sent = pushing => Some(sent),
-            };
-            match sent {
-                None => debug!(
-                    transfer_id = id,
-                    "the clipboard image is not being sent any more"
-                ),
-                Some(Err(err)) => {
-                    debug!(error = %err, "clipboard image not sent");
-                    session.images.end();
-                    break;
+            if !session.transfers.send(image) {
+                session.images.end();
+                return;
+            }
+            tokio::select! {
+                () = session.images.settled(id) => {}
+                () = tokio::time::sleep(IMAGE_VERDICT_WAIT) => {
+                    debug!(transfer_id = id, "no verdict on the clipboard image");
                 }
-                Some(Ok(())) => {
-                    tokio::select! {
-                        () = session.images.settled(id) => {}
-                        () = tokio::time::sleep(IMAGE_VERDICT_WAIT) => {
-                            debug!(transfer_id = id, "no verdict on the clipboard image");
-                        }
-                        _ = closed.wait() => return,
-                    }
-                }
+                _ = closed.wait() => return,
             }
             if session.images.was_cancelled(id) {
-                // A newer clipboard item replaced this image: the cancel goes out here, in order
+                // A newer clipboard item replaced this image: the stop goes out here, in order
                 // behind whatever of the image was already queued.
-                let _ = cancel_transfer(&session.bulk, id).await;
+                session.transfers.stop(id, false).wait().await;
             }
             session.images.end();
         }
