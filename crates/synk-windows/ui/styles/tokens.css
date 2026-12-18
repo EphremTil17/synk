@@ -39,6 +39,8 @@
   --status-idle: #525252;
   --status-pairing: #f5f5f5;
   --danger: #f87171;
+  /* Only the update banner (icon, Update button) and the Public-network hazard icon. */
+  --attention: #f5a524;
 
   --radius-sm: 6px;
   --radius-md: 10px;

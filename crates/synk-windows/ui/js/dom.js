@@ -26,6 +26,13 @@ export function setText(node, value) {
   if (node.textContent !== text) node.textContent = text;
 }
 
+// When the focused control was hidden or removed, focus moves to `next()`, so the keyboard stays in place.
+export function keepFocus(next) {
+  const active = document.activeElement;
+  if (active && active !== document.body && active.isConnected && active.offsetParent !== null) return;
+  next()?.focus();
+}
+
 // The " · " between the pieces of a metadata line ("Sent · 2.5 GB"): SEP as a setParts part, SEP_HTML in
 // markup. Both are a .sep span, which gives the dot the same room on each side whatever is set beside it.
 export const SEP = Symbol("sep");

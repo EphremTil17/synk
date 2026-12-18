@@ -1,6 +1,6 @@
-import { icons } from "../icons.js";
-import { formatClock, html, reconcile, setParts, setText } from "../dom.js";
-import { IN_PROGRESS, createTransferRow, setSelected, updateTransferRow } from "./transfer_row.js";
+import { icons, sized } from "../icons.js";
+import { formatClock, html, keepFocus, reconcile, setParts, setText } from "../dom.js";
+import { IN_PROGRESS, actionIcon, actionLabel, actionsFor, createTransferRow, setSelected, updateTransferRow } from "./transfer_row.js";
 
 // The tab last shown, kept while the app runs.
 let openTab = "transfers";
@@ -9,7 +9,7 @@ const ACTIVITY_ICONS = {
   clipboard: icons.clipboard,
   image: icons.image,
   file: icons.download,
-  input: icons.pointer,
+  input: icons.shieldAlert,
   error: icons.alert,
 };
 
@@ -39,15 +39,16 @@ function selectionSummary(rows) {
 }
 
 function createEventRow(kind) {
+  const icon = Object.hasOwn(ACTIVITY_ICONS, kind) ? ACTIVITY_ICONS[kind] : icons.phone;
   return html(`
     <div class="row-item">
       <div class="row-left">
-        <div class="row-icon">${ACTIVITY_ICONS[kind] || icons.phone}</div>
+        <div class="row-icon">${icon}</div>
         <div class="row-text">
           <div class="row-title" data-field="summary"></div>
         </div>
       </div>
-      <span class="activity-time num" data-field="time"></span>
+      <span class="activity-time" data-field="time"></span>
     </div>`);
 }
 
@@ -98,10 +99,15 @@ export function createActivityView(handlers) {
           <div class="empty-note" id="transfers-empty">Nothing sent or received yet. Drop files on Home to send them to your phone.</div>
         </div>
         <div data-panel="other">
-          <div class="row-list" id="event-list"></div>
+          <div class="section-head" id="events-head">
+            <div class="section-label">Recent</div>
+            <button class="btn-text" type="button" id="btn-clear-events">Clear</button>
+          </div>
+          <div class="row-list event-list" id="event-list"></div>
           <div class="empty-note" id="events-empty">Clipboard, pairing and connection events will appear here.</div>
         </div>
       </div>
+      <div class="menu" role="menu" id="row-menu" hidden></div>
     </div>`);
 
   const $ = (selector) => el.querySelector(selector);
@@ -122,6 +128,7 @@ export function createActivityView(handlers) {
     for (const id of selected) if (!shown.has(id)) selected.delete(id);
     const rows = finished.filter((t) => selected.has(t.id));
     const selecting = rows.length > 0;
+    if (selecting) closeMenu(false);
     el.classList.toggle("is-selecting", selecting);
     $("#head-page").hidden = selecting;
     $("#tabs").hidden = selecting;
@@ -138,13 +145,6 @@ export function createActivityView(handlers) {
     const label = rows.some(recycles) ? "Move to the Recycle Bin" : "Discard the partial downloads";
     recycle.setAttribute("aria-label", label);
     recycle.title = `${label} (Delete)`;
-  }
-
-  // When the focused control was hidden or removed, focus moves to `next()`, so the keyboard stays in place.
-  function keepFocus(next) {
-    const active = document.activeElement;
-    if (active && active !== document.body && active.isConnected && active.offsetParent !== null) return;
-    next()?.focus();
   }
 
   const backButton = () => $("#head-page .back-btn");
@@ -169,6 +169,7 @@ export function createActivityView(handlers) {
   }
 
   function selectAll() {
+    closeMenu(false);
     for (const id of finishedIds()) selected.add(id);
     renderSelection();
     keepFocus(() => $("#btn-unselect"));
@@ -224,12 +225,91 @@ export function createActivityView(handlers) {
     if (await deleting(() => handlers.deleteTransfers([id], true))) keepFocus(() => checkboxAt(place));
   }
 
-  const onAction = (id, action) => {
-    if (action === "delete") deleteRow(id);
+  // The More menu of one row: the actions that do not fit on it. Arrow keys move through it; Esc, Tab, a click
+  // elsewhere or a scroll close it.
+  const menu = $("#row-menu");
+  let menuOwner = null;
+
+  function closeMenu(refocus) {
+    if (!menuOwner) return;
+    const owner = menuOwner;
+    menuOwner = null;
+    menu.hidden = true;
+    menu.replaceChildren();
+    owner.setAttribute("aria-expanded", "false");
+    owner.closest(".t-row")?.classList.remove("menu-open");
+    if (refocus && owner.isConnected) owner.focus();
+  }
+
+  function openMenu(button, id) {
+    const row = button.closest(".t-row")?._row;
+    if (!row) return;
+    const reopen = menuOwner === button;
+    closeMenu(false);
+    if (reopen) return;
+    menu.replaceChildren(
+      ...actionsFor(row).more.map((action) => {
+        const item = html(`<button class="menu-item" type="button" role="menuitem" tabindex="-1">${sized(actionIcon(action), 16)}<span></span></button>`);
+        item.lastElementChild.textContent = actionLabel(row, action);
+        item.addEventListener("click", () => {
+          closeMenu(true);
+          onAction(id, action);
+        });
+        return item;
+      })
+    );
+    menuOwner = button;
+    button.setAttribute("aria-expanded", "true");
+    button.closest(".t-row").classList.add("menu-open");
+    menu.setAttribute("aria-label", `More actions for ${row.name}`);
+    menu.hidden = false;
+    const at = button.getBoundingClientRect();
+    const height = menu.offsetHeight;
+    const below = at.bottom + 4 + height <= window.innerHeight - 8;
+    menu.style.left = `${Math.max(8, at.right - menu.offsetWidth)}px`;
+    menu.style.top = `${below ? at.bottom + 4 : Math.max(8, at.top - 4 - height)}px`;
+    menu.firstElementChild?.focus();
+  }
+
+  menu.addEventListener("keydown", (event) => {
+    const items = [...menu.children];
+    const at = items.indexOf(document.activeElement);
+    const go = { ArrowDown: at + 1, ArrowUp: at - 1, Home: 0, End: items.length - 1 }[event.key];
+    if (go !== undefined) {
+      event.preventDefault();
+      items[(go + items.length) % items.length]?.focus();
+    } else if (event.key === "Escape") {
+      event.preventDefault();
+      closeMenu(true);
+    } else if (event.key === "Tab") {
+      event.preventDefault();
+      closeMenu(true);
+    }
+  });
+  menu.addEventListener("focusout", (event) => {
+    if (menuOwner && !menu.contains(event.relatedTarget) && event.relatedTarget !== menuOwner) closeMenu(false);
+  });
+  el.addEventListener("pointerdown", (event) => {
+    if (menuOwner && !menu.contains(event.target) && !menuOwner.contains(event.target)) closeMenu(false);
+  });
+  scroller.addEventListener("scroll", () => closeMenu(false), { passive: true });
+
+  // After a row leaves the list, the focus goes where that row was.
+  async function removeRow(id) {
+    const place = placeOf(id);
+    await handlers.transferAction(id, "remove");
+    keepFocus(() => checkboxAt(place));
+  }
+
+  function onAction(id, action, button) {
+    if (action === "more") openMenu(button, id);
+    else if (action === "delete") deleteRow(id);
+    else if (action === "remove") removeRow(id);
     else handlers.transferAction(id, action);
-  };
+  }
 
   function showTab(name) {
+    closeMenu(false);
     openTab = name;
     for (const tab of el.querySelectorAll("[data-tab]")) tab.setAttribute("aria-pressed", String(tab.dataset.tab === name));
     for (const panel of el.querySelectorAll("[data-panel]")) panel.hidden = panel.dataset.panel !== name;
@@ -239,12 +319,20 @@ export function createActivityView(handlers) {
   $(".back-btn").addEventListener("click", handlers.goHome);
   $("#btn-received").addEventListener("click", handlers.openDownloads);
   $("#btn-clear").addEventListener("click", handlers.clearTransfers);
+  $("#btn-clear-events").addEventListener("click", async () => {
+    await handlers.clearActivity();
+    keepFocus(backButton);
+  });
   $("#btn-unselect").addEventListener("click", clearSelection);
   $("#btn-select-all").addEventListener("click", selectAll);
   $("#btn-unlist").addEventListener("click", () => deleteSelected(false));
   $("#btn-recycle").addEventListener("click", () => deleteSelected(true));
   for (const tab of el.querySelectorAll("[data-tab]")) tab.addEventListener("click", () => showTab(tab.dataset.tab));
   showTab(openTab);
+
+  function syncMenuOwner() {
+    if (menuOwner && (!menuOwner.isConnected || !finishedList.contains(menuOwner))) closeMenu(false);
+  }
 
   function renderTransfers(transfers) {
     const progress = transfers.filter((t) => IN_PROGRESS.has(t.state));
@@ -259,26 +347,29 @@ export function createActivityView(handlers) {
     $("#sec-finished").hidden = finished.length === 0;
     $("#transfers-empty").hidden = transfers.length > 0;
     renderSelection();
+    syncMenuOwner();
   }
 
   return {
     el,
 
     update(snapshot) {
-      renderTransfers(snapshot.transfers);
+      renderTransfers(snapshot.transfers || []);
+      const events = Array.isArray(snapshot.recent_activity) ? snapshot.recent_activity : [];
 
       reconcile(
         $("#event-list"),
-        snapshot.recent_activity,
+        events,
         (item) => `${item.kind}:${item.timestamp_unix}:${item.summary}`,
         (item) => createEventRow(item.kind),
         (row, item) => {
           setText(row.querySelector('[data-field="summary"]'), item.summary);
-          setText(row.querySelector('[data-field="time"]'), formatClock(item.timestamp_unix));
+          setParts(row.querySelector('[data-field="time"]'), [[formatClock(item.timestamp_unix)]]);
         }
       );
-      $("#event-list").hidden = snapshot.recent_activity.length === 0;
-      $("#events-empty").hidden = snapshot.recent_activity.length > 0;
+      $("#event-list").hidden = events.length === 0;
+      $("#btn-clear-events").hidden = events.length === 0;
+      $("#events-empty").hidden = events.length > 0;
     },
 
     // A progress event patches its row in place; a new row or one that changed section goes through the
@@ -286,13 +377,21 @@ export function createActivityView(handlers) {
     transfer(row, snapshot, added) {
       const list = IN_PROGRESS.has(row.state) ? progressList : finishedList;
       const el = !added && list._rows?.get(row.id);
-      if (el) updateTransferRow(el, row);
-      else renderTransfers(snapshot.transfers);
+      if (el) {
+        updateTransferRow(el, row);
+        syncMenuOwner();
+      } else {
+        renderTransfers(snapshot.transfers || []);
+      }
     },
 
     // Ctrl+A selects every finished transfer (by the key's place, whatever the keyboard layout), Delete moves
     // the selection to the Recycle Bin once however long it is held, Esc clears it. True when the key was used.
     keydown(event) {
+      if (menuOwner && event.key === "Escape") {
+        closeMenu(true);
+        return true;
+      }
       if (openTab !== "transfers") return false;
       if (event.code === "KeyA" && (event.ctrlKey || event.metaKey) && !event.altKey && finished.length) {
         selectAll();

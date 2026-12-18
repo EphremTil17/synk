@@ -1,0 +1,141 @@
+// What Home says about the connection, the network and Synk itself, as small pure functions of the snapshot.
+
+// The one-way network delay from the daemon (`connected_peer.delay_ms`), in ms with one decimal, as setParts parts.
+export function delayParts(delayMs) {
+  if (typeof delayMs !== "number" || !Number.isFinite(delayMs) || delayMs < 0) return ["No reading yet"];
+  return [[`${(delayMs + 0).toFixed(1)} ms`], " network delay"];
+}
+
+// Why input stops, by `input_block` (contract sections 5 and 7). Unknown values read as a UAC prompt.
+const BLOCKED = {
+  1: "Windows is blocking Synk: an administrator window is in front.",
+  2: "Windows is blocking Synk: a UAC prompt is up.",
+  3: "Windows is blocking Synk: the PC is locked.",
+  4: "Remote input is off.",
+};
+
+export function inputBlockText(block) {
+  if (typeof block !== "number" || !Number.isInteger(block) || block <= 0) return null;
+  return Object.hasOwn(BLOCKED, block) ? BLOCKED[block] : BLOCKED[2];
+}
+
+const RULE_TITLES = {
+  missing: "Synk's firewall rule is missing",
+  disabled: "Synk's firewall rule is turned off",
+  wrong_profile: "Synk's firewall rule does not cover this network",
+  blocked: "Windows Firewall is blocking Synk",
+};
+
+function joinAnd(parts) {
+  return parts.length < 2 ? parts.join("") : `${parts.slice(0, -1).join(", ")} and ${parts.at(-1)}`;
+}
+
+function cleanNames(list) {
+  if (!Array.isArray(list)) return [];
+  const out = [];
+  for (const item of list) {
+    if (typeof item !== "string") continue;
+    const name = item.trim();
+    if (name && !out.includes(name)) out.push(name);
+  }
+  return out;
+}
+
+// The network notices to show, in order. While a phone is connected only the Public-network warning shows
+// when the session's own network is Public (nothing else is blocking it). On a Public network the Public
+// warning alone explains what to do, naming `public_networks` while no phone is connected.
+// When Windows Firewall is set to block all incoming connections, block_all replaces the firewall rule notice.
+export function networkNotices(network, connected = false) {
+  if (!network || typeof network !== "object") return [];
+  const notices = [];
+  const isPublic = network.category === "public";
+  const rule = network.firewall_rule;
+  if (!connected) {
+    if (network.block_all === true) {
+      notices.push({ kind: "block_all" });
+    } else if (Object.hasOwn(RULE_TITLES, rule) && !isPublic) {
+      notices.push({ kind: "rule", rule, title: RULE_TITLES[rule], fixable: network.fixable === true });
+    }
+  }
+  if (isPublic) {
+    const names = connected ? [] : cleanNames(network.public_networks);
+    notices.push({
+      kind: "public",
+      names,
+      title: names.length ? `Windows treats ${joinAnd(names)} as Public` : "Windows treats this network as Public",
+      body: connected
+        ? "Your phone is connected on this Public network. Which network is it?"
+        : rule === "ok"
+          ? "Synk is allowed here, though shared networks often block devices from seeing each other. Which network is it?"
+          : "That keeps your phone from finding this PC. Which network is it?",
+    });
+  }
+  if (!connected) {
+    if (typeof network.firewall_product === "string" && network.firewall_product) {
+      notices.push({ kind: "product", name: network.firewall_product });
+    }
+    if (typeof network.vpn === "string" && network.vpn) {
+      notices.push({ kind: "vpn", name: network.vpn });
+    }
+    if (network.managed === true) notices.push({ kind: "managed" });
+  }
+  return notices;
+}
+
+// The update banner's text for each state, or null when there is nothing to show.
+export function updateBanner(update) {
+  if (typeof update?.version !== "string" || !update.version) return null;
+  const percent = progressPercent(update.progress);
+  switch (update.state) {
+    case "downloading":
+      return { title: ["Downloading Synk ", [update.version]], sub: [[`${percent} %`]], percent, actions: [] };
+    case "ready":
+      return { title: ["Synk ", [update.version], " is ready"], sub: ["Synk restarts to finish"], actions: ["install"] };
+    case "failed":
+      return { title: ["Couldn't update to ", [update.version], "."], actions: ["later", "install"] };
+    default:
+      return { title: ["Synk ", [update.version], " is available"], notes: true, actions: ["later", "install"] };
+  }
+}
+
+// `progress` is a 0.0-1.0 fraction (contract section 4), clamped to [0, 1] and rounded to whole percent.
+function progressPercent(progress) {
+  const value = typeof progress === "number" && Number.isFinite(progress) ? progress : 0;
+  return Math.round(Math.min(1, Math.max(0, value)) * 100);
+}
+
+const MONTHS = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
+const DAY_MS = 86400 * 1000;
+
+// "today", "yesterday", "3 days ago", "on 12 Nov", or "on 12 Nov 2025" for dates past a year.
+function relativeDay(unixSecs, nowMs = Date.now()) {
+  if (typeof unixSecs !== "number" || !Number.isFinite(unixSecs) || unixSecs <= 0) return "";
+  const then = new Date(unixSecs * 1000);
+  const now = new Date(nowMs);
+  const days = Math.round(
+    (Date.UTC(now.getFullYear(), now.getMonth(), now.getDate()) -
+      Date.UTC(then.getFullYear(), then.getMonth(), then.getDate())) /
+      DAY_MS
+  );
+  if (days <= 0) return "today";
+  if (days === 1) return "yesterday";
+  if (days < 14) return `${days} days ago`;
+  const date = `${then.getDate()} ${MONTHS[then.getMonth()]}`;
+  return days >= 365 ? `on ${date} ${then.getFullYear()}` : `on ${date}`;
+}
+
+export function peerStatusText(peer, active, nowMs = Date.now()) {
+  if (active) return "Connected now";
+  const lastConnected = relativeDay(peer?.last_connected_unix, nowMs);
+  if (lastConnected) return `Last connected ${lastConnected}`;
+  const paired = relativeDay(peer?.paired_at_unix, nowMs);
+  if (paired) return `Paired ${paired}`;
+  return "Paired";
+}
+
+const ADMIN_HELPER_STATES = new Set(["off", "on", "working", "failed"]);
+
+// The admin helper switch and notice action appear only when the daemon reports an admin_helper state.
+export function hasAdminHelper(snapshot) {
+  return typeof snapshot?.admin_helper === "string" && ADMIN_HELPER_STATES.has(snapshot.admin_helper);
+}

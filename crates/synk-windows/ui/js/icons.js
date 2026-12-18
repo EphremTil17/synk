@@ -4,7 +4,31 @@
 const icon = (body) =>
   `<svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">${body}</svg>`;
 
+// An icon drawn at `size` px; below 20 px the stroke grows so the line keeps its weight on screen.
+export function sized(svg, size) {
+  const stroke = size < 20 ? (1.6 * 24) / size : 1.75;
+  return svg
+    .replace('width="20" height="20"', `width="${size}" height="${size}"`)
+    .replace('stroke-width="1.75"', `stroke-width="${stroke.toFixed(2)}"`);
+}
+
 export const icons = {
+  hazard: icon(`<path d="M10.3 3.9 2.4 17.6A2 2 0 0 0 4.1 20.6h15.8a2 2 0 0 0 1.7-3L13.7 3.9a2 2 0 0 0-3.4 0z"/><path d="M12 9.5v4M12 17h.01"/>`),
+  update: icon(`<circle cx="12" cy="12" r="9"/><path d="M12 7.5v8m0 0-3.5-3.5M12 15.5l3.5-3.5"/>`),
+  info: icon(`<circle cx="12" cy="12" r="9"/><path d="M12 11v5.5M12 7.5h.01"/>`),
+  more: icon(`<circle cx="5.5" cy="12" r="1"/><circle cx="12" cy="12" r="1"/><circle cx="18.5" cy="12" r="1"/>`),
+  chevDown: icon(`<path d="m6 9 6 6 6-6"/>`),
+  chevUp: icon(`<path d="m6 15 6-6 6 6"/>`),
+  link: icon(
+    `<path d="M10 14a4.5 4.5 0 0 0 6.4 0l3-3a4.5 4.5 0 0 0-6.4-6.4l-1 1"/><path d="M14 10a4.5 4.5 0 0 0-6.4 0l-3 3a4.5 4.5 0 0 0 6.4 6.4l1-1"/>`
+  ),
+  shield: icon(`<path d="M12 21s-7.5-3.5-7.5-9.5V5.5L12 3l7.5 2.5V11.5c0 6-7.5 9.5-7.5 9.5z"/><path d="m9 12 2 2 4-4"/>`),
+  shieldAlert: icon(`<path d="M12 21s-7.5-3.5-7.5-9.5V5.5L12 3l7.5 2.5V11.5c0 6-7.5 9.5-7.5 9.5z"/><path d="M12 8v4.5M12 16h.01"/>`),
+  lock: icon(`<rect x="4.5" y="10.5" width="15" height="10" rx="2"/><path d="M8 10.5V7.5a4 4 0 0 1 8 0v3"/>`),
+  folder: icon(
+    `<path d="M3.5 7.5V6.5a2 2 0 0 1 2-2h3.2a1.5 1.5 0 0 1 1.2.6l1.2 1.6h7.4a2 2 0 0 1 2 2v8.8a2 2 0 0 1-2 2h-13a2 2 0 0 1-2-2z"/>`
+  ),
+
   back: icon(`<path d="m15 18-6-6 6-6"/>`),
   chevron: icon(`<path d="m9 18 6-6-6-6"/>`),
   settings: icon(
@@ -25,7 +49,6 @@ export const icons = {
   radio: icon(
     `<path d="M16.247 7.761a6 6 0 0 1 0 8.478"/><path d="M19.075 4.933a10 10 0 0 1 0 14.134"/><path d="M4.925 19.067a10 10 0 0 1 0-14.134"/><path d="M7.753 16.239a6 6 0 0 1 0-8.478"/><circle cx="12" cy="12" r="2"/>`
   ),
-  timer: icon(`<line x1="10" x2="14" y1="2" y2="2"/><line x1="12" x2="15" y1="14" y2="11"/><circle cx="12" cy="14" r="8"/>`),
   fileText: icon(
     `<path d="M6 22a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h8a2.4 2.4 0 0 1 1.704.706l3.588 3.588A2.4 2.4 0 0 1 20 8v12a2 2 0 0 1-2 2z"/><path d="M14 2v5a1 1 0 0 0 1 1h5"/><path d="M10 9H8"/><path d="M16 13H8"/><path d="M16 17H8"/>`
   ),
@@ -40,7 +63,6 @@ export const icons = {
   ),
   gauge: icon(`<path d="m12 14 4-4"/><path d="M3.34 19a10 10 0 1 1 17.32 0"/>`),
   alert: icon(`<circle cx="12" cy="12" r="10"/><line x1="12" x2="12" y1="8" y2="12"/><line x1="12" x2="12.01" y1="16" y2="16"/>`),
-  reset: icon(`<path d="M3 12a9 9 0 1 0 9-9 9.75 9.75 0 0 0-6.74 2.74L3 8"/><path d="M3 3v5h5"/>`),
 
   // Transfer actions
   pause: icon(`<rect x="14" y="3" width="5" height="18" rx="1"/><rect x="5" y="3" width="5" height="18" rx="1"/>`),

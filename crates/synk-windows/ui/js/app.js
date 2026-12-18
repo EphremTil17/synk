@@ -4,6 +4,7 @@ import { createHomeView } from "./views/home.js";
 import { createPairingModal } from "./views/pairing_modal.js";
 import { createSettingsView } from "./views/settings.js";
 import { IN_PROGRESS } from "./views/transfer_row.js";
+import { hasAdminHelper } from "./status.js";
 
 const MAX_TRANSFERS = 200;
 
@@ -121,7 +122,7 @@ function dropTransfers(keep) {
 async function sendDropped(paths) {
   if (!paths?.length || !snapshot) return;
   if (snapshot.trusted_peers.length === 0) {
-    showError("Pair a phone before sending files");
+    showError("Pair your phone before sending files");
     return;
   }
   const sent = await guarded(api.sendPaths(paths), "Could not send");
@@ -130,6 +131,8 @@ async function sendDropped(paths) {
 
 const handlers = {
   openSettings: () => showView("settings", "forward"),
+  openAdminHelper: () => showView("settings", "forward", "#tgl-admin-helper"),
+  openRemoteInput: () => showView("settings", "forward", '[data-setting="remote_input_enabled"]'),
   openActivity: () => showView("activity", "forward"),
   goHome: () => showView("home", "back"),
   updateSettings: (patch) => applyResult(api.updateSettings(patch), "Could not save the setting"),
@@ -138,6 +141,7 @@ const handlers = {
   setAutostart: (enabled) => applyResult(api.setAutostart(enabled)),
   openDownloads: () => guarded(api.openDownloads(), "Could not open the folder"),
   exportBugReport: () => guarded(api.exportBugReport()),
+  openLink: (which) => guarded(api.openLink(which), "Could not open the link"),
   pickAndSend: (folder) => guarded(api.pickAndSend(folder), "Could not send"),
   transferAction: async (id, action) => {
     const done = await guarded(api.transferAction(id, action), ACTION_ERRORS[action]);
@@ -171,6 +175,22 @@ const handlers = {
   resetSaveDir: async () => {
     if (await guarded(api.resetSaveDir(), "Could not change the folder")) refresh();
   },
+  clearActivity: () => applyResult(api.clearActivity(), "Could not clear the list"),
+  openNetworkSettings: () => guarded(api.openNetworkSettings(), "Could not open the network settings"),
+  // Resolves to Windows' refusal as text when the rule was not changed, otherwise to undefined.
+  fixFirewallRule: async () => {
+    try {
+      apply(await api.fixFirewallRule());
+      return undefined;
+    } catch (error) {
+      return typeof error === "string" ? error : (error && error.message) || String(error);
+    }
+  },
+  dismissCrashNotice: () => applyResult(api.dismissCrashNotice()),
+  updateInstall: () => applyResult(api.updateInstall(), "Could not start the update"),
+  updateDismiss: (version) => applyResult(api.updateDismiss(version)),
+  adminHelperAvailable: hasAdminHelper,
+  setAdminHelper: (enabled) => applyResult(api.setAdminHelper(enabled), "Could not change the setting"),
 };
 
 const modal = createPairingModal(
@@ -186,17 +206,21 @@ let view = { tick() {}, update() {} };
 let current = null;
 
 // `direction` picks the entrance: forward slides in from the right, back from the left. Going back puts
-// focus on the control that opened the view; opening a view puts it on the back button.
-function showView(name, direction) {
+// focus on the control that opened the view; opening a view puts it on the back button, or on `focus` (a
+// selector) when given, scrolled into view.
+function showView(name, direction, focus) {
   const from = current;
   current = name;
+  view.destroy?.();
   view = VIEWS[name](handlers, countdowns);
   view.el.classList.add(`enter-${direction || "fade"}`);
   viewRoot.replaceChildren(view.el);
   titlebar.classList.remove("scrolled");
   if (snapshot) view.update(snapshot);
-  const focusTarget = name === "home" ? view.el.querySelector(`[data-opens="${from}"]`) : view.el.querySelector(".back-btn");
+  const target = focus && view.el.querySelector(focus);
+  const focusTarget = target || (name === "home" ? view.el.querySelector(`[data-opens="${from}"]`) : view.el.querySelector(".back-btn"));
   if (direction) focusTarget?.focus();
+  target?.scrollIntoView({ block: "center" });
 }
 
 function apply(next) {
@@ -238,6 +262,7 @@ function patchTransfer(row) {
 async function refresh() {
   const fresh = await guarded(api.getSnapshot());
   if (fresh) apply(fresh);
+  return fresh;
 }
 
 // Escape answers the pairing dialog with Reject when it is open; otherwise the view takes its keys first (the

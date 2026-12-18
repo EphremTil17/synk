@@ -111,13 +111,14 @@ export function setSwitch(button, on) {
   if (knob.on !== value) move(knob, value);
 }
 
-// Makes the whole row of each switch under `root` toggle it, so the row is the click target.
+// Makes the whole row of each switch under `root` toggle it, so the row is the click target. A click on another
+// control in the row (an info button, a link in its popover) stays with that control.
 export function rowToggles(root) {
-  for (const button of root.querySelectorAll(".row-item > .toggle")) {
+  for (const button of root.querySelectorAll(".row-item > .toggle, .set-row > .toggle")) {
     const row = button.parentElement;
     row.classList.add("clickable");
     row.addEventListener("click", (event) => {
-      if (!button.contains(event.target)) button.click();
+      if (!event.target.closest("button, a, input, select, .tip")) button.click();
     });
   }
 }

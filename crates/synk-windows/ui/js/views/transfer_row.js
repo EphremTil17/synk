@@ -1,4 +1,4 @@
-import { icons } from "../icons.js";
+import { icons, sized } from "../icons.js";
 import { SEP, formatClock, html, setParts, setText } from "../dom.js";
 
 // One row per TransferRow (files contract). A row is built once per id and then patched in place, so a
@@ -7,17 +7,13 @@ import { SEP, formatClock, html, setParts, setText } from "../dom.js";
 const MIB = 1024 * 1024;
 const UNITS = ["B", "KB", "MB", "GB", "TB"];
 
-// Actions per state, in the contract's order; `reveal` and `delete` (to the Recycle Bin) only for rows this
-// PC received.
-const ACTIONS = {
+// Actions per state: at most two shown on the row, the rest behind More. `reveal` and `delete` (to the Recycle
+// Bin) only for rows this PC received; a received folder has no Show in folder, since Open shows it.
+const RUNNING = {
   queued: ["cancel"],
   active: ["pause", "cancel"],
   paused: ["resume", "cancel"],
-  failed: ["retry", "remove"],
-  done: ["open", "reveal", "delete", "remove"],
-  cancelled: ["retry", "remove"],
 };
-const RECEIVED_ONLY = new Set(["reveal", "delete"]);
 
 const ACTION_UI = {
   pause: [icons.pause, "Pause"],
@@ -32,14 +28,19 @@ const ACTION_UI = {
 
 export const IN_PROGRESS = new Set(["queued", "active", "paused"]);
 
+// { shown, more }: the row's own buttons, and what the More menu holds.
 export function actionsFor(row) {
-  const actions = ACTIONS[row.state] || [];
-  if (row.direction !== "in") return actions.filter((a) => !RECEIVED_ONLY.has(a));
-  // A failed or cancelled row can be deleted too: a folder's saved files go to the Recycle Bin, and what
-  // was kept to resume is discarded.
-  const stopped = row.state === "failed" || row.state === "cancelled";
-  return stopped ? ["retry", "delete", "remove"] : actions;
+  if (RUNNING[row.state]) return { shown: RUNNING[row.state], more: [] };
+  const received = row.direction === "in";
+  const more = received ? ["delete", "remove"] : ["remove"];
+  if (row.state !== "done") return { shown: ["retry"], more };
+  if (!received) return { shown: ["open"], more };
+  return { shown: row.category === "folders" ? ["open"] : ["open", "reveal"], more };
 }
+
+export const actionLabel = (row, action) => (action === "delete" ? deleteLabel(row) : ACTION_UI[action][1]);
+
+export const actionIcon = (action) => ACTION_UI[action][0];
 
 // What Delete does with a received row, in words: a failed or cancelled file only has a partial download.
 function deleteLabel(row) {
@@ -68,11 +69,15 @@ function progressParts(done, total) {
 
 export const formatRate = (bytesPerSec) => `${(bytesPerSec / MIB).toFixed(1)} MB/s`;
 
-function formatEta(secs) {
-  if (secs === null || secs === undefined) return "";
-  if (secs < 60) return `${Math.max(1, Math.round(secs))} s`;
-  if (secs < 3600) return `${Math.round(secs / 60)} min`;
-  return `${Math.floor(secs / 3600)} h ${Math.round((secs % 3600) / 60)} min`;
+export function formatEta(secs) {
+  if (typeof secs !== "number" || !Number.isFinite(secs) || secs < 0) return "";
+  const whole = Math.round(secs);
+  if (whole < 60) return `${Math.max(1, whole)} s`;
+  const minutes = Math.round(whole / 60);
+  if (minutes < 60) return `${minutes} min`;
+  const hours = Math.floor(minutes / 60);
+  const rest = minutes % 60;
+  return rest ? `${hours} h ${rest} min` : `${hours} h`;
 }
 
 // Status and trailing text as setParts parts; the daemon's reasons stay plain text.
@@ -94,18 +99,26 @@ function statusParts(row) {
   }
 }
 
+// What sits at the right of a running row's readout; a finished row has none.
 function trailingParts(row) {
   if (row.state === "active") {
     const eta = formatEta(row.eta_secs);
     return eta ? [[formatRate(row.bytes_per_sec)], SEP, [eta], " left"] : [[formatRate(row.bytes_per_sec)]];
   }
   if (row.state === "queued") return [[formatBytes(row.total_bytes)]];
-  if (row.state === "paused") return [];
-  return [[formatClock(row.finished_at || row.started_at)]];
+  return [];
+}
+
+// A finished row's one meta line: its status, then the time it ended.
+function metaParts(row) {
+  if (IN_PROGRESS.has(row.state)) return statusParts(row);
+  const time = formatClock(row.finished_at || row.started_at);
+  return time ? [...statusParts(row), SEP, [time]] : statusParts(row);
 }
 
 // A finished row can be selected: `onSelect(id, event)` gets a click on the row or its checkbox (the
-// category icon gives way to the checkbox on hover, on focus and while anything is selected).
+// category icon gives way to the checkbox on hover, on focus and while anything is selected). `onAction(id,
+// action, button)` gets each action button, More included.
 export function createTransferRow(onAction, onSelect) {
   const el = html(`
     <div class="t-row">
@@ -131,7 +144,7 @@ export function createTransferRow(onAction, onSelect) {
   };
   el._parts.actions.addEventListener("click", (event) => {
     const button = event.target.closest("button[data-action]");
-    if (button) onAction(el.dataset.id, button.dataset.action);
+    if (button) onAction(el.dataset.id, button.dataset.action, button);
   });
   el.addEventListener("click", (event) => {
     if (el.classList.contains("is-selectable") && !event.target.closest(".t-actions")) onSelect(el.dataset.id, event);
@@ -144,37 +157,48 @@ export function setSelected(el, selected) {
   el._parts.check.setAttribute("aria-checked", String(selected));
 }
 
+function actionButton(action, label, icon, name) {
+  const button = html(`<button class="icon-btn" type="button" data-action="${action}">${sized(icon, 18)}</button>`);
+  button.setAttribute("aria-label", `${label} ${name}`);
+  button.title = label;
+  return button;
+}
+
 function renderActions(el, row) {
   const { actions } = el._parts;
   const hadFocus = actions.contains(document.activeElement);
-  actions.replaceChildren(
-    ...actionsFor(row).map((action) => {
-      const [icon, fixed] = ACTION_UI[action];
-      const label = action === "delete" ? deleteLabel(row) : fixed;
-      const danger = action === "delete" ? " is-danger" : "";
-      const button = html(`<button class="icon-btn${danger}" type="button" data-action="${action}">${icon}</button>`);
-      button.setAttribute("aria-label", `${label} ${row.name}`);
-      button.title = label;
-      return button;
-    })
-  );
+  const { shown, more } = actionsFor(row);
+  const buttons = shown.map((action) => actionButton(action, actionLabel(row, action), actionIcon(action), row.name));
+  if (more.length) {
+    const button = actionButton("more", "More actions", icons.more, `for ${row.name}`);
+    button.setAttribute("aria-haspopup", "menu");
+    button.setAttribute("aria-expanded", "false");
+    buttons.push(button);
+  }
+  actions.replaceChildren(...buttons);
   if (hadFocus) actions.firstElementChild?.focus();
 }
 
 export function updateTransferRow(el, row) {
   const p = el._parts;
   el.dataset.id = row.id;
+  el._row = row;
+  const actionsKey = `${row.state}|${row.direction}|${row.category}|${row.name}`;
+  if (el._actionsKey !== actionsKey) {
+    el._actionsKey = actionsKey;
+    renderActions(el, row);
+  }
   if (el.dataset.state !== row.state || el.dataset.direction !== row.direction) {
     el.dataset.state = row.state;
     el.dataset.direction = row.direction;
-    renderActions(el, row);
     const selectable = !IN_PROGRESS.has(row.state);
     el.classList.toggle("is-selectable", selectable);
     p.check.hidden = !selectable;
   }
   if (el.dataset.category !== row.category) {
     el.dataset.category = row.category;
-    p.glyph.innerHTML = row.category === "pictures" ? icons.image : icons[row.category] || icons.other;
+    p.glyph.innerHTML =
+      row.category === "pictures" ? icons.image : Object.hasOwn(icons, row.category) ? icons[row.category] : icons.other;
   }
   setText(p.name, row.name);
   if (p.check.getAttribute("aria-label") !== `Select ${row.name}`) p.check.setAttribute("aria-label", `Select ${row.name}`);
@@ -189,7 +213,7 @@ export function updateTransferRow(el, row) {
     const pct = row.total_bytes > 0 ? Math.min(100, (row.done_bytes / row.total_bytes) * 100) : 0;
     p.fill.style.transform = `scaleX(${(pct / 100).toFixed(4)})`;
   }
-  setParts(p.status, statusParts(row));
+  setParts(p.status, metaParts(row));
   p.status.title = p.status.textContent;
   setParts(p.rate, trailingParts(row));
 }

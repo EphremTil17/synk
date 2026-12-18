@@ -44,8 +44,7 @@ export function createPairingModal(root, onRespond, countdowns) {
     groups[1].textContent = code.slice(3);
     card.querySelector(".sas-box").setAttribute("aria-label", `Verification code ${code.slice(0, 3)} ${code.slice(3)}`);
     card.querySelector(".modal-title").textContent = `Pair with ${pending.device_name}?`;
-    card.querySelector(".modal-desc").textContent =
-      `Confirm this 6-digit verification code matches your phone screen before trusting its certificate (${pending.fingerprint_short}).`;
+    card.querySelector(".modal-desc").textContent = "Check that this code matches the one on your phone.";
 
     nodes = {
       timer: card.querySelector(".modal-timer"),
