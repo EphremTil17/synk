@@ -3,7 +3,7 @@
 use std::collections::HashSet;
 use std::future::Future;
 use std::io::Cursor;
-use std::net::{SocketAddr, UdpSocket};
+use std::net::{IpAddr, SocketAddr, UdpSocket};
 use std::pin::Pin;
 use std::sync::Mutex as StdMutex;
 use std::time::{Duration, Instant};
@@ -13,6 +13,7 @@ use synk_core::host_input::InputSink;
 use synk_core::logging::file_sink::RotatingFileWriter;
 use synk_core::protocol::{
     ClipboardTextFrame, ControlFrame, InputState, KeyEventFrame, TransferKind,
+    FEATURE_USER_INITIATED,
 };
 use synk_core::session::{
     handshake, BulkItem, HandshakeOutcome, LocalInfo, PairingPrompt, Role, Session, SessionEnd,
@@ -23,7 +24,7 @@ use synk_core::transport::{connect_mtls, MtlsPeerStream, UdpInputSender};
 use tokio::net::TcpListener;
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::INPUT;
 
-use super::server::{forward_item, serve, start, Listen, Services};
+use super::server::{self, forward_item, serve, start, Listen, Services};
 use super::transfers::{ClipboardWriter, SanitizeOnly};
 use super::*;
 use crate::clipboard::LocalClipboardItem;
@@ -92,6 +93,7 @@ fn local_info() -> LocalInfo {
         device_id: "phone-1".into(),
         device_name: "Test Phone".into(),
         udp_port: 0,
+        features: 0,
     }
 }
 
@@ -102,6 +104,16 @@ async fn connect_as(
     phone: &DeviceIdentity,
     trusts_host: bool,
 ) -> SynkResult<(MtlsPeerStream, HandshakeOutcome)> {
+    connect_as_info(addr, host_fp, phone, trusts_host, &local_info()).await
+}
+
+async fn connect_as_info(
+    addr: SocketAddr,
+    host_fp: [u8; 32],
+    phone: &DeviceIdentity,
+    trusts_host: bool,
+    info: &LocalInfo,
+) -> SynkResult<(MtlsPeerStream, HandshakeOutcome)> {
     let trust = if trusts_host {
         PeerTrustMode::Pinned(HashSet::from([host_fp]))
     } else {
@@ -111,7 +123,7 @@ async fn connect_as(
     let outcome = handshake(
         &mut stream,
         Role::Phone,
-        &local_info(),
+        info,
         trusts_host,
         phone.fingerprint_sha256,
         &Approve,
@@ -255,10 +267,9 @@ async fn frames_that_fail_locally_leave_the_session_up_and_a_reconnect_works() {
     let h = harness("robust", true).await;
     let (mut phone, outcome) = h.connect().await.unwrap();
     wait_for("the session to register", || h.state.sessions.is_active()).await;
-    assert_eq!(
-        h.state.snapshot().connected_peer.unwrap().device_name,
-        "Test Phone"
-    );
+    let peer = h.state.snapshot().connected_peer.unwrap();
+    assert_eq!(peer.device_name, "Test Phone");
+    assert_eq!(peer.app_version, synk_core::APP_VERSION);
     assert_ne!(outcome.udp_key, [0; 32]);
 
     // 1. Clipboard text the host cannot apply (embedded NUL).
@@ -493,7 +504,10 @@ async fn pairing_is_a_single_slot_that_only_the_current_request_id_can_answer() 
         read_lock(&h.state.trust_store).contains(&first.fingerprint_sha256)
     })
     .await;
-    assert!(!h.state.pairing.mode_open());
+    wait_for("the pairing window to close", || {
+        !h.state.pairing.mode_open()
+    })
+    .await;
     assert!(h.state.pairing.pending_view().is_none());
     assert!(!read_lock(&h.state.trust_store).contains(&intruder.fingerprint_sha256));
 }
@@ -726,41 +740,420 @@ async fn the_daemon_binds_its_ports_carries_input_end_to_end_and_stops_cleanly()
     wait_for("the session to end", || !state.sessions.is_active()).await;
 }
 
+/// P5 / AC-21 (PCD-11): repeated refusals from one address add one entry, while a second address
+/// still gets its own entry (fails if the limit were global).
 #[tokio::test(flavor = "multi_thread")]
-async fn an_untrusted_device_knocking_repeatedly_adds_one_rejection_notice() {
+async fn refusals_are_rate_limited_per_address() {
     let h = harness("knock", true).await;
-    let intruder = DeviceIdentity::generate("intruder").unwrap();
-    let rejected = |state: &DaemonState| {
-        state
-            .snapshot()
-            .recent_activity
-            .iter()
-            .filter(|a| a.summary == "Rejected an untrusted device")
-            .count()
-    };
+    let listener_v6 = TcpListener::bind("[::1]:0").await.unwrap();
+    let addr_v6 = listener_v6.local_addr().unwrap();
+    tokio::spawn(serve(
+        Arc::clone(&h.state),
+        listener_v6,
+        Arc::new(isolated(&RecordingSink::default())),
+    ));
 
-    for _ in 0..4 {
-        assert!(h.connect_raw(&intruder, false).await.is_err());
+    let intruder = DeviceIdentity::generate("intruder").unwrap();
+    let host_fp = h.state.identity.fingerprint_sha256;
+    for target in [h.addr, addr_v6] {
+        for _ in 0..3 {
+            assert!(connect_as(target, host_fp, &intruder, false).await.is_err());
+        }
     }
-    wait_for("the rejection notice", || rejected(&h.state) == 1).await;
+
+    let summary_v4 = server::refusal_summary("127.0.0.1".parse().unwrap());
+    let summary_v6 = server::refusal_summary("::1".parse().unwrap());
+    wait_for("both per-address refusal entries", || {
+        count_activity(&h.state, &summary_v4) == 1 && count_activity(&h.state, &summary_v6) == 1
+    })
+    .await;
     // Let any further handshake failures be reported before counting again.
-    tokio::time::sleep(Duration::from_millis(300)).await;
-    assert_eq!(rejected(&h.state), 1);
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert_eq!(count_activity(&h.state, &summary_v4), 1);
+    assert_eq!(count_activity(&h.state, &summary_v6), 1);
+}
+
+/// P5: refusals are counted per address over a two-minute window.
+#[test]
+fn refusals_are_reported_once_per_address_per_two_minutes() {
+    let start = Instant::now();
+    let a: IpAddr = "192.168.1.20".parse().unwrap();
+    let b: IpAddr = "192.168.1.21".parse().unwrap();
+    let mut notices = RefusalNotices::default();
+    let due: Vec<bool> = (0..60)
+        .map(|i| notices.due(a, start + Duration::from_secs(2 * i)))
+        .collect();
+    assert_eq!(
+        due.iter().filter(|d| **d).count(),
+        1,
+        "60 refusals in 2 minutes"
+    );
+    assert!(due[0]);
+    assert!(
+        notices.due(b, start + Duration::from_secs(30)),
+        "a second address"
+    );
+    assert!(
+        !notices.due(
+            "::ffff:192.168.1.21".parse().unwrap(),
+            start + Duration::from_secs(31)
+        ),
+        "the same address written as IPv4-mapped"
+    );
+    assert!(
+        notices.due(a, start + Duration::from_secs(120)),
+        "two minutes later"
+    );
+}
+
+/// P6: clearing "Other activity" leaves the transfer list and the settings alone.
+#[test]
+fn clearing_activity_empties_the_list_and_nothing_else() {
+    let dir = TempDir::new("clear-activity");
+    let state = DaemonState::with_dirs(dir.0.join("data"), dir.0.join("downloads")).unwrap();
+    let src = dir.0.join("src");
+    fs::create_dir_all(&src).unwrap();
+    fs::write(src.join("later.txt"), b"later").unwrap();
+    state.send_paths(&[src.join("later.txt")], false).unwrap();
+    state.push_activity("error", "one");
+    state.push_activity("input", "two");
+    let before = state.snapshot();
+    assert_eq!(before.recent_activity.len(), 2);
+    assert_eq!(before.transfers.len(), 1);
+
+    state.clear_activity();
+    let after = state.snapshot();
+    assert!(after.recent_activity.is_empty());
+    assert_eq!(after.transfers.len(), 1, "transfers stay");
+    assert_eq!(after.transfers[0].id, before.transfers[0].id);
+    assert_eq!(
+        serde_json::to_value(&after.config).unwrap(),
+        serde_json::to_value(&before.config).unwrap()
+    );
+    assert_eq!(after.trusted_peers.len(), before.trusted_peers.len());
+}
+
+/// P7: the start after a crash reports it, until the notice is dismissed; the new keys carry
+/// what the later packages fill in.
+#[test]
+fn a_crash_marker_is_reported_at_the_next_start_until_dismissed() {
+    let dir = TempDir::new("crash-marker");
+    let data = dir.0.join("data");
+    let fresh = DaemonState::with_dirs(data.clone(), dir.0.join("downloads")).unwrap();
+    let json = serde_json::to_value(fresh.snapshot()).unwrap();
+    assert_eq!(json["crashed_last_run"], false);
+    assert!(
+        json.get("admin_helper").is_none(),
+        "admin_helper must be omitted from the 0.5.0 snapshot"
+    );
+    assert!(json["update"].is_null());
+    assert_eq!(json["app"]["version"], synk_core::APP_VERSION);
+    assert_eq!(json["app"]["build_commit"], synk_core::BUILD_COMMIT);
+    drop(fresh);
+
+    fs::create_dir_all(data.join("logs")).unwrap();
+    fs::write(data.join("logs").join(crash::MARKER_FILE), "Panic: boom").unwrap();
+    let restarted = DaemonState::with_dirs(data.clone(), dir.0.join("downloads")).unwrap();
+    assert!(restarted.snapshot().crashed_last_run);
+    restarted.dismiss_crash_notice().unwrap();
+    assert!(!restarted.snapshot().crashed_last_run);
+    assert!(!data.join("logs").join(crash::MARKER_FILE).exists());
+    let again = DaemonState::with_dirs(data, dir.0.join("downloads")).unwrap();
+    assert!(!again.snapshot().crashed_last_run);
+}
+
+/// P1: the facts a reader gives reach `network{...}` of the snapshot, and a refresh reads again.
+#[test]
+fn the_network_facts_reach_the_snapshot() {
+    use super::network::{Category, Firewall, FirewallRule, LanNetwork, NetworkFacts};
+
+    let dir = TempDir::new("network");
+    let state = DaemonState::with_dirs(dir.0.join("data"), dir.0.join("downloads")).unwrap();
+    assert_eq!(
+        state.snapshot().network.category,
+        "unknown",
+        "before any read"
+    );
+    let reads = Arc::new(AtomicU64::new(0));
+    let counted = Arc::clone(&reads);
+    state.start_network_watch(
+        Arc::new(move || {
+            counted.fetch_add(1, Ordering::Relaxed);
+            NetworkFacts {
+                networks: Some(vec![LanNetwork {
+                    name: "Cafe Wi-Fi".into(),
+                    category: Category::Public,
+                    addrs: vec![],
+                }]),
+                firewall: Some(Firewall {
+                    rules: vec![FirewallRule {
+                        enabled: false,
+                        allow: true,
+                        profiles: 2,
+                    }],
+                    on_profiles: 7,
+                    block_all_profiles: 0,
+                    managed: true,
+                }),
+                firewall_product: Some("Example Firewall".into()),
+                vpn: None,
+            }
+        }),
+        None,
+    );
+    state.refresh_network();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while state.snapshot().network.category == "unknown" {
+        assert!(Instant::now() < deadline, "the first read");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert_eq!(
+        serde_json::to_value(state.snapshot()).unwrap()["network"],
+        serde_json::json!({
+            "category": "public", "firewall_rule": "disabled",
+            "firewall_product": "Example Firewall", "vpn": null, "managed": true, "block_all": false,
+            "fixable": false, "public_networks": ["Cafe Wi-Fi"]
+        })
+    );
+    let before = reads.load(Ordering::Relaxed);
+    state.refresh_network();
+    while reads.load(Ordering::Relaxed) == before {
+        assert!(Instant::now() < deadline, "the refresh");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
+/// AC-12, AC-13, AC-15, AC-27 (PCD-3, INV-3): `fix_firewall` runs Synk's elevated
+/// `--fix-firewall allow-private|allow-domain` mode for the network's own category, leaves Public
+/// allow untouched, refuses Public networks, and supports Domain networks.
+#[test]
+fn fix_firewall_preserves_public_rules_refuses_public_and_handles_domain() {
+    use super::network::{Category, Firewall, FirewallRule, LanNetwork, NetworkFacts};
+    use crate::firewall::{Elevated, PROFILE_DOMAIN, PROFILE_PRIVATE, PUBLIC_REFUSED};
+
+    const PRIVATE: i32 = 2;
+    const PUBLIC: i32 = 4;
+
+    let exe = Path::new(r"C:\Users\Tom&Anna\Synk\synk-windows.exe");
+
+    // AC-12: user rules = Synk allow on Public + Synk block on Private, current category Private.
+    let dir = TempDir::new("fw-private");
+    let state = DaemonState::with_dirs(dir.0.join("data"), dir.0.join("downloads")).unwrap();
+    let rules = Arc::new(StdMutex::new(vec![
+        FirewallRule {
+            enabled: true,
+            allow: true,
+            profiles: PUBLIC,
+        },
+        FirewallRule {
+            enabled: true,
+            allow: false,
+            profiles: PRIVATE,
+        },
+    ]));
+    let rules_reader = Arc::clone(&rules);
+    state.start_network_watch(
+        Arc::new(move || NetworkFacts {
+            networks: Some(vec![LanNetwork {
+                name: "Wi-Fi".into(),
+                category: Category::Private,
+                addrs: vec![],
+            }]),
+            firewall: Some(Firewall {
+                rules: lock(&rules_reader).clone(),
+                on_profiles: 7,
+                block_all_profiles: 0,
+                managed: false,
+            }),
+            firewall_product: None,
+            vpn: None,
+        }),
+        None,
+    );
+    state.reload_network();
+    assert_eq!(state.snapshot().network.firewall_rule, "blocked");
+    assert!(state.snapshot().network.fixable);
+
+    let mut ran_args = None;
+    let after = state
+        .fix_firewall(exe, |program, arguments| {
+            ran_args = Some((program.to_owned(), arguments.to_owned()));
+            // Simulate `--fix-firewall allow-private`: add the Private allow, remove the Private block.
+            let mut list = lock(&rules);
+            list.retain(|r| r.profiles & PUBLIC != 0);
+            list.push(FirewallRule {
+                enabled: true,
+                allow: true,
+                profiles: PROFILE_PRIVATE,
+            });
+            drop(list);
+            Elevated::Exited(0)
+        })
+        .unwrap();
+    let (program, arguments) = ran_args.expect("elevate ran");
+    assert_eq!(program, exe);
+    assert_eq!(arguments, "--fix-firewall allow-private");
+    assert_eq!(after.network.firewall_rule, "ok");
+    assert!(!after.network.fixable);
+    assert!(
+        lock(&rules)
+            .iter()
+            .any(|r| r.enabled && r.allow && r.profiles == PUBLIC),
+        "Public allow rule must remain untouched"
+    );
+
+    // AC-13: current category Public -> fixable=false, fix_firewall returns Decision error and runs nothing.
+    let dir_pub = TempDir::new("fw-public");
+    let pub_state =
+        DaemonState::with_dirs(dir_pub.0.join("data"), dir_pub.0.join("downloads")).unwrap();
+    pub_state.start_network_watch(
+        Arc::new(|| NetworkFacts {
+            networks: Some(vec![LanNetwork {
+                name: "Ethernet".into(),
+                category: Category::Public,
+                addrs: vec![],
+            }]),
+            firewall: Some(Firewall {
+                rules: vec![],
+                on_profiles: 7,
+                block_all_profiles: 0,
+                managed: false,
+            }),
+            firewall_product: None,
+            vpn: None,
+        }),
+        None,
+    );
+    pub_state.reload_network();
+    assert!(!pub_state.snapshot().network.fixable);
+    let mut ran = false;
+    let err = pub_state
+        .fix_firewall(exe, |_, _| {
+            ran = true;
+            Elevated::Exited(0)
+        })
+        .unwrap_err();
+    assert_eq!(err, PUBLIC_REFUSED);
+    assert!(!ran, "elevate must not run on Public networks");
+
+    // AC-15: current category Domain, rule missing -> fixable true before, adds Domain allow, ok after.
+    let dir_dom = TempDir::new("fw-domain");
+    let dom_state =
+        DaemonState::with_dirs(dir_dom.0.join("data"), dir_dom.0.join("downloads")).unwrap();
+    let dom_rules = Arc::new(StdMutex::new(Vec::<FirewallRule>::new()));
+    let dom_reader = Arc::clone(&dom_rules);
+    dom_state.start_network_watch(
+        Arc::new(move || NetworkFacts {
+            networks: Some(vec![LanNetwork {
+                name: "Corp".into(),
+                category: Category::Domain,
+                addrs: vec![],
+            }]),
+            firewall: Some(Firewall {
+                rules: lock(&dom_reader).clone(),
+                on_profiles: 7,
+                block_all_profiles: 0,
+                managed: false,
+            }),
+            firewall_product: None,
+            vpn: None,
+        }),
+        None,
+    );
+    dom_state.reload_network();
+    assert_eq!(dom_state.snapshot().network.firewall_rule, "missing");
+    assert!(dom_state.snapshot().network.fixable);
+    let mut dom_args = None;
+    let dom_after = dom_state
+        .fix_firewall(exe, |program, arguments| {
+            dom_args = Some((program.to_owned(), arguments.to_owned()));
+            lock(&dom_rules).push(FirewallRule {
+                enabled: true,
+                allow: true,
+                profiles: PROFILE_DOMAIN,
+            });
+            Elevated::Exited(0)
+        })
+        .unwrap();
+    let (dom_prog, dom_arg_str) = dom_args.expect("elevate ran for Domain");
+    assert_eq!(dom_prog, exe);
+    assert_eq!(dom_arg_str, "--fix-firewall allow-domain");
+    assert_eq!(dom_after.network.firewall_rule, "ok");
+    assert!(!dom_after.network.fixable);
+}
+
+/// A session with a paired phone stamps `trusted_peers[].last_connected_unix`.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_session_notes_when_the_phone_connected() {
+    let h = harness("last-connected", true).await;
+    let json = |state: &DaemonState| serde_json::to_value(state.snapshot()).unwrap();
+    assert_eq!(json(&h.state)["trusted_peers"][0]["last_connected_unix"], 0);
+    let (_phone, _) = h.connect().await.unwrap();
+    wait_for("the connection to be noted", || {
+        json(&h.state)["trusted_peers"][0]["last_connected_unix"]
+            .as_u64()
+            .is_some_and(|at| at > 0)
+    })
+    .await;
+}
+
+/// AC-19 (PCD-8): connecting writes the trust file once without holding the trust-store lock
+/// during the disk write, so readers (accept, snapshot) are never blocked by fsync.
+#[tokio::test(flavor = "multi_thread")]
+async fn connect_writes_trust_file_once_without_holding_the_trust_store_lock() {
+    let h = harness("trust-no-lock", true).await;
+    let writes = Arc::new(AtomicU64::new(0));
+    let (entered_tx, entered_rx) = mpsc::channel::<()>();
+    let (release_tx, release_rx) = mpsc::channel::<()>();
+    let entered = StdMutex::new(entered_tx);
+    let release = StdMutex::new(release_rx);
+    let writes_in = Arc::clone(&writes);
+    write_lock(&h.state.trust_store).set_writer(Arc::new(move |path, bytes| {
+        writes_in.fetch_add(1, Ordering::Relaxed);
+        let _ = lock(&entered).send(());
+        let _ = lock(&release).recv_timeout(Duration::from_secs(3));
+        write_atomic(path, bytes)
+    }));
+
+    let (_phone, _) = h.connect().await.unwrap();
+    entered_rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("connect must trigger a trust-store write");
+
+    // While the disk write is blocked, another reader must NOT be blocked on trust_store.
+    let read_guard = h.state.trust_store.try_read();
+    let _ = release_tx.send(());
+    assert!(
+        read_guard.is_ok(),
+        "trust_store lock must not be held while writing to disk"
+    );
+    drop(read_guard);
+
+    wait_for("last_connected_unix updated", || {
+        h.state.snapshot().trusted_peers[0].peer.last_connected_unix > 0
+    })
+    .await;
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert_eq!(
+        writes.load(Ordering::Relaxed),
+        1,
+        "connect must write the trust file at most once per established session"
+    );
 }
 
 #[test]
 fn notices_come_at_most_once_per_window_for_each_kind() {
     let dir = TempDir::new("notice");
     let state = DaemonState::with_dirs(dir.0.join("data"), dir.0.join("downloads")).unwrap();
-    assert!(state.notice_due(Notice::UntrustedDevice));
-    assert!(!state.notice_due(Notice::UntrustedDevice));
+    assert!(state.notice_due(Notice::HandshakeCapacity));
+    assert!(!state.notice_due(Notice::HandshakeCapacity));
     assert!(
         state.notice_due(Notice::PairingFailed),
         "another kind has its own clock"
     );
-    lock(&state.notices)[Notice::UntrustedDevice as usize] =
+    lock(&state.notices)[Notice::HandshakeCapacity as usize] =
         Instant::now().checked_sub(Duration::from_secs(11));
-    assert!(state.notice_due(Notice::UntrustedDevice));
+    assert!(state.notice_due(Notice::HandshakeCapacity));
 }
 
 #[test]
@@ -862,6 +1255,8 @@ async fn abandon_pairing(h: &Harness) {
             device_name: "Test Phone".into(),
             udp_port: 0,
             knows_peer: false,
+            app_version: "0.5.0".into(),
+            features: 0,
         })
         .await
         .unwrap();
@@ -907,7 +1302,13 @@ async fn a_burst_of_failed_pairings_gives_one_entry_and_a_burst_of_strangers_one
     }
     tokio::time::sleep(Duration::from_millis(300)).await;
     assert_eq!(count_activity(&h.state, "Pairing cancelled or failed"), 1);
-    assert_eq!(count_activity(&h.state, "Rejected an untrusted device"), 1);
+    assert_eq!(
+        count_activity(
+            &h.state,
+            &server::refusal_summary("127.0.0.1".parse().unwrap())
+        ),
+        1
+    );
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -946,7 +1347,21 @@ async fn a_different_device_replacing_a_session_ends_the_old_one_in_an_orderly_w
     let (mut first, _) = h.connect().await.unwrap();
     wait_for("the first session", || h.state.sessions.is_active()).await;
     let first_generation = h.state.sessions.current().unwrap().generation;
-    let (stream, _) = h.connect_raw(&tablet, true).await.unwrap();
+    let tablet_info = LocalInfo {
+        device_id: "tablet-1".into(),
+        device_name: "Tablet".into(),
+        udp_port: 0,
+        features: FEATURE_USER_INITIATED,
+    };
+    let (stream, _) = connect_as_info(
+        h.addr,
+        h.state.identity.fingerprint_sha256,
+        &tablet,
+        true,
+        &tablet_info,
+    )
+    .await
+    .unwrap();
     let (reader, writer) = stream.into_split();
     let _second = Session::start(reader, writer);
     wait_for("the tablet to take over", || {
@@ -1613,6 +2028,8 @@ async fn a_second_untrusted_handshake_gets_no_nonce_while_one_is_running() {
         device_name: "Test Phone".into(),
         udp_port: 0,
         knows_peer: false,
+        app_version: "0.5.0".into(),
+        features: 0,
     };
 
     // The first attacker connection reads the nonce and keeps the handshake open.
@@ -1714,6 +2131,1011 @@ async fn an_image_that_cannot_be_kept_says_why_when_file_receiving_is_off() {
     })
     .await;
     assert_eq!(downloads_names(&h).len(), 0);
+}
+
+/// Sink whose refusal can be flipped live to test `HostNotice` over a real loopback session.
+#[derive(Clone, Default)]
+struct RefusableSink {
+    refuse: Arc<AtomicBool>,
+}
+
+impl InputSink for RefusableSink {
+    fn inject(&mut self, inputs: &[INPUT]) -> u32 {
+        if self.refuse.load(Ordering::SeqCst) {
+            0
+        } else {
+            u32::try_from(inputs.len()).unwrap()
+        }
+    }
+}
+
+/// P10: a refusing input sink sends `HostNotice` with the fallback block value within ~1 s of
+/// refused input, sends `0` within ~1 s after the block ends, and sends one frame per change.
+#[tokio::test(flavor = "multi_thread")]
+async fn p10_blocked_input_sends_host_notice_once_per_change_over_loopback() {
+    let dir = TempDir::new("p10-host-notice");
+    let state = DaemonState::with_dirs(dir.0.join("data"), dir.0.join("downloads")).unwrap();
+    let phone = DeviceIdentity::generate("phone-1").unwrap();
+    state
+        .pin_peer(
+            "phone-1".into(),
+            "Test Phone".into(),
+            phone.fingerprint_sha256,
+        )
+        .unwrap();
+    let loopback = |port| SocketAddr::from(([127, 0, 0, 1], port));
+    let sink = RefusableSink::default();
+    let refuse = Arc::clone(&sink.refuse);
+    let started = start(
+        Arc::clone(&state),
+        Listen {
+            control: loopback(0),
+            input: loopback(0),
+            discovery_port: None,
+        },
+        Services::isolated(move || Box::new(sink.clone())),
+    )
+    .await
+    .unwrap();
+    let (input_addr, input_thread) = started.input.unwrap();
+    let (stream, outcome) = connect_as(
+        started.control_addr,
+        state.identity.fingerprint_sha256,
+        &phone,
+        true,
+    )
+    .await
+    .unwrap();
+    let (reader, writer) = stream.into_split();
+    let mut phone_session = Session::start(reader, writer);
+    wait_for("the session", || state.sessions.is_active()).await;
+
+    let (notice_tx, mut notice_rx) = tokio::sync::mpsc::unbounded_channel();
+    let collector = tokio::spawn(async move {
+        while let Some(frame) = phone_session.incoming.recv().await {
+            if let ControlFrame::HostNotice {
+                input_block,
+                helper_on,
+            } = frame
+            {
+                let _ = notice_tx.send((Instant::now(), input_block, helper_on));
+            }
+        }
+    });
+
+    let sender = UdpInputSender::connect(input_addr, &outcome.udp_key).unwrap();
+    let send_move = || {
+        sender
+            .send(&InputState {
+                dx: 8,
+                ..InputState::default()
+            })
+            .unwrap();
+    };
+
+    // Before any refusal, accepted input stays at the implicit (0, false) with no HostNotice.
+    send_move();
+    wait_for("initial accepted packet", || state.input.packets() >= 1).await;
+    tokio::time::sleep(Duration::from_millis(1200)).await;
+    assert!(
+        notice_rx.try_recv().is_err(),
+        "no HostNotice when input flows normally"
+    );
+
+    // Turning on refusals while input arrives must produce HostNotice(2, false) within ~1 s
+    // (1.5 s allowance covers the 1 s housekeeping interval + Windows timer resolution).
+    refuse.store(true, Ordering::SeqCst);
+    let block_started = Instant::now();
+    send_move();
+    let (at, block, helper_on) =
+        tokio::time::timeout(Duration::from_millis(1500), notice_rx.recv())
+            .await
+            .expect("HostNotice did not arrive within 1.5 s of refused input")
+            .expect("collector channel closed");
+    assert_eq!((block, helper_on), (2, false));
+    assert!(
+        at.duration_since(block_started) <= Duration::from_millis(1500),
+        "HostNotice took {:?}",
+        at.duration_since(block_started)
+    );
+    assert_eq!(state.snapshot().input_block, 2);
+
+    // Continued refusals across another 1 s tick must NOT send a duplicate HostNotice.
+    for _ in 0..7 {
+        send_move();
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+    assert!(
+        notice_rx.try_recv().is_err(),
+        "repeated refusals must not emit a duplicate HostNotice"
+    );
+
+    // Ending the block: an accepted packet clears `is_blocked()` so `HostNotice(0, false)`
+    // arrives within ~1 s even if another failure happened earlier in the same tick window.
+    refuse.store(false, Ordering::SeqCst);
+    let block_ended = Instant::now();
+    send_move();
+    let (at_clear, cleared, helper_clear) =
+        tokio::time::timeout(Duration::from_millis(1500), notice_rx.recv())
+            .await
+            .expect("clearing HostNotice did not arrive within 1.5 s")
+            .expect("collector channel closed");
+    assert_eq!((cleared, helper_clear), (0, false));
+    assert!(
+        at_clear.duration_since(block_ended) <= Duration::from_millis(1500),
+        "clearing HostNotice took {:?}",
+        at_clear.duration_since(block_ended)
+    );
+    assert_eq!(state.snapshot().input_block, 0);
+
+    // Further accepted input across another tick must NOT send a duplicate (0, false) frame.
+    send_move();
+    tokio::time::sleep(Duration::from_millis(1200)).await;
+    assert!(
+        notice_rx.try_recv().is_err(),
+        "steady unblocked state must not repeat HostNotice(0, false)"
+    );
+
+    state.shutdown();
+    input_thread.join().unwrap();
+    let _ = tokio::time::timeout(Duration::from_secs(2), collector).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn input_block_resets_immediately_when_session_ends() {
+    let h = harness("block-disconnect", true).await;
+    let (phone, _) = h.connect().await.unwrap();
+    wait_for("the session", || h.state.sessions.is_active()).await;
+    let session = h.state.sessions.current().unwrap();
+    h.state.set_input_block(Some(&session), 2, false);
+    assert_eq!(h.state.snapshot().input_block, 2);
+
+    drop(session);
+    drop(phone);
+    wait_for("the session to end", || !h.state.sessions.is_active()).await;
+    let snap = h.state.snapshot();
+    assert!(snap.connected_peer.is_none());
+    assert_eq!(
+        snap.input_block, 0,
+        "input_block must reset immediately on disconnect"
+    );
+}
+
+#[test]
+fn window_visibility_predicate_requires_visible_and_not_minimized() {
+    let err = || Err(tauri::Error::WindowNotFound);
+    assert!(is_window_shown(&Ok(true), &Ok(false)));
+    assert!(!is_window_shown(&Ok(false), &Ok(false)), "hidden");
+    assert!(!is_window_shown(&Ok(true), &Ok(true)), "minimized");
+    assert!(!is_window_shown(&Ok(false), &Ok(true)), "hidden+minimized");
+    assert!(!is_window_shown(&err(), &Ok(false)), "visible query failed");
+    assert!(
+        !is_window_shown(&Ok(true), &err()),
+        "minimized query failed"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn network_five_second_refresh_runs_only_while_window_is_visible() {
+    use std::sync::OnceLock;
+
+    use super::network::NetworkFacts;
+
+    type AdapterSlot = StdMutex<Option<Box<dyn Fn() + Send + Sync>>>;
+    static ADAPTER_CB: OnceLock<AdapterSlot> = OnceLock::new();
+    fn capture_watch(cb: Box<dyn Fn() + Send + Sync>) -> bool {
+        *lock(ADAPTER_CB.get_or_init(|| StdMutex::new(None))) = Some(cb);
+        true
+    }
+
+    let dir = TempDir::new("network-visible-only");
+    let state = DaemonState::with_dirs(dir.0.join("data"), dir.0.join("downloads")).unwrap();
+    let reads = Arc::new(AtomicU64::new(0));
+    let counted = Arc::clone(&reads);
+    state.start_network_watch(
+        Arc::new(move || {
+            counted.fetch_add(1, Ordering::Relaxed);
+            NetworkFacts::default()
+        }),
+        Some(capture_watch),
+    );
+
+    // With the window closed at startup, no firewall/network read runs yet (facts are stale).
+    assert!(state.is_network_stale());
+    assert_eq!(reads.load(Ordering::Relaxed), 0);
+
+    let hk = tokio::spawn(server::run_housekeeping_every(
+        Arc::clone(&state),
+        false,
+        false,
+        Duration::from_millis(20),
+    ));
+
+    // Closed (override 0): >10 ticks -> no periodic refresh.
+    tokio::time::sleep(Duration::from_millis(260)).await;
+    assert_eq!(
+        reads.load(Ordering::Relaxed),
+        0,
+        "closed window must not poll"
+    );
+
+    // Created, but hidden or minimized (override 1): >10 ticks -> still no periodic refresh.
+    state.test_window_visible.store(1, Ordering::Relaxed);
+    tokio::time::sleep(Duration::from_millis(260)).await;
+    assert_eq!(
+        reads.load(Ordering::Relaxed),
+        0,
+        "hidden or minimized window must not poll"
+    );
+
+    // Visible and unminimized (override 2): refreshes immediately for stale facts, then periodically.
+    state.test_window_visible.store(2, Ordering::Relaxed);
+    wait_for("visible periodic read", || {
+        reads.load(Ordering::Relaxed) >= 2
+    })
+    .await;
+
+    // Minimized again: stops polling (after letting any in-flight tick finish).
+    state.test_window_visible.store(1, Ordering::Relaxed);
+    tokio::time::sleep(Duration::from_millis(60)).await;
+    let settled = reads.load(Ordering::Relaxed);
+    tokio::time::sleep(Duration::from_millis(260)).await;
+    assert_eq!(
+        reads.load(Ordering::Relaxed),
+        settled,
+        "polling stops once minimized or hidden"
+    );
+
+    // Adapter-change callback while hidden marks facts stale without reading.
+    lock(ADAPTER_CB.get().unwrap()).as_ref().unwrap()();
+    tokio::time::sleep(Duration::from_millis(80)).await;
+    assert!(state.is_network_stale());
+    assert_eq!(
+        reads.load(Ordering::Relaxed),
+        settled,
+        "adapter change while hidden must not read"
+    );
+
+    // Explicit refresh (window open) reads once and clears the stale flag.
+    state.refresh_network();
+    wait_for("explicit refresh", || {
+        reads.load(Ordering::Relaxed) == settled + 1
+    })
+    .await;
+    assert!(!state.is_network_stale());
+
+    hk.abort();
+}
+
+/// AC-16 (PCD-4 / PCD-5, INV-5): with the window closed, 10 interface-change events and a
+/// connected idle phone over 60 ticks (60 s on an injected clock) perform zero network/firewall
+/// reads and zero system looks; opening the window triggers one read.
+#[tokio::test(flavor = "multi_thread")]
+async fn idle_closed_window_does_zero_network_and_system_look_reads() {
+    use std::sync::OnceLock;
+
+    use super::blocked::SystemView;
+    use super::network::NetworkFacts;
+
+    type AdapterSlot = StdMutex<Option<Box<dyn Fn() + Send + Sync>>>;
+    static IDLE_ADAPTER_CB: OnceLock<AdapterSlot> = OnceLock::new();
+    fn capture_idle_watch(cb: Box<dyn Fn() + Send + Sync>) -> bool {
+        *lock(IDLE_ADAPTER_CB.get_or_init(|| StdMutex::new(None))) = Some(cb);
+        true
+    }
+
+    let h = harness("idle-closed", true).await;
+    let (_phone, _) = h.connect().await.unwrap();
+    wait_for("session active", || h.state.sessions.is_active()).await;
+
+    let net_reads = Arc::new(AtomicU64::new(0));
+    let net_counter = Arc::clone(&net_reads);
+    h.state.start_network_watch(
+        Arc::new(move || {
+            net_counter.fetch_add(1, Ordering::Relaxed);
+            NetworkFacts::default()
+        }),
+        Some(capture_idle_watch),
+    );
+
+    // 10 interface-change events while the window is closed.
+    for _ in 0..10 {
+        lock(IDLE_ADAPTER_CB.get().unwrap()).as_ref().unwrap()();
+    }
+
+    // Run 60 housekeeping ticks (60 s simulated) while the phone is connected and idle.
+    let base = Instant::now();
+    let clock_secs = Arc::new(AtomicU64::new(0));
+    let clock_ref = Arc::clone(&clock_secs);
+    let look_calls = Arc::new(AtomicU64::new(0));
+    let look_counter = Arc::clone(&look_calls);
+    let hk = tokio::spawn(server::run_housekeeping_with(
+        Arc::clone(&h.state),
+        false,
+        Duration::from_millis(5),
+        move || base + Duration::from_secs(clock_ref.fetch_add(1, Ordering::Relaxed)),
+        move || {
+            look_counter.fetch_add(1, Ordering::Relaxed);
+            SystemView::UNKNOWN
+        },
+    ));
+
+    wait_for("60 housekeeping ticks", || {
+        clock_secs.load(Ordering::Relaxed) >= 60
+    })
+    .await;
+    // Allow any mistakenly queued network read to land.
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert_eq!(
+        net_reads.load(Ordering::Relaxed),
+        0,
+        "window closed: zero firewall/network reads across 10 interface changes and 60 s idle"
+    );
+    assert_eq!(
+        look_calls.load(Ordering::Relaxed),
+        0,
+        "connected idle phone: zero system looks over 60 s"
+    );
+
+    // Positive control 1: opening the window triggers one read (from the stale flag / open).
+    hk.abort();
+    h.state.test_window_visible.store(2, Ordering::Relaxed);
+    h.state.refresh_network();
+    wait_for("one read when window opens", || {
+        net_reads.load(Ordering::Relaxed) == 1
+    })
+    .await;
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert_eq!(net_reads.load(Ordering::Relaxed), 1);
+
+    // Positive control 2: when input arrives, SystemLook runs.
+    let look_calls2 = Arc::new(AtomicU64::new(0));
+    let look_counter2 = Arc::clone(&look_calls2);
+    let hk2 = tokio::spawn(server::run_housekeeping_with(
+        Arc::clone(&h.state),
+        false,
+        Duration::from_millis(5),
+        Instant::now,
+        move || {
+            look_counter2.fetch_add(1, Ordering::Relaxed);
+            SystemView::UNKNOWN
+        },
+    ));
+    h.state.input.note_key();
+    wait_for("system look runs when input arrives", || {
+        look_calls2.load(Ordering::Relaxed) >= 1
+    })
+    .await;
+    hk2.abort();
+}
+
+#[test]
+fn settings_patch_updates_check_on_open_persists_without_clobbering_send_to_menu() {
+    let dir = TempDir::new("updates-prefs");
+    let data = dir.0.join("data");
+    let downloads = dir.0.join("downloads");
+
+    if crate::update::UPDATER_ENABLED {
+        let state = DaemonState::with_dirs(data.clone(), downloads.clone()).unwrap();
+        let initial_json = serde_json::to_value(state.snapshot()).unwrap();
+        assert_eq!(initial_json["config"]["updates"]["check_on_open"], true);
+
+        let patch: SettingsPatch =
+            serde_json::from_str(r#"{"updates":{"check_on_open":false}}"#).unwrap();
+        state.apply_settings_patch(&patch).unwrap();
+        assert!(!state.snapshot().config.updates.unwrap().check_on_open);
+
+        // Changing `send_to_menu` afterwards must preserve `updates.check_on_open = false`.
+        let send_to_patch: SettingsPatch =
+            serde_json::from_str(r#"{"send_to_menu":false}"#).unwrap();
+        state.apply_settings_patch(&send_to_patch).unwrap();
+
+        let reloaded = DaemonState::with_dirs(data, downloads).unwrap();
+        let reloaded_snap = reloaded.snapshot();
+        assert!(!reloaded_snap.config.files.send_to_menu);
+        assert!(!reloaded_snap.config.updates.unwrap().check_on_open);
+    } else {
+        let state = DaemonState::with_dirs(data, downloads).unwrap();
+        let initial_json = serde_json::to_value(state.snapshot()).unwrap();
+        assert!(initial_json["config"].get("updates").is_none());
+        assert!(initial_json["update"].is_null());
+    }
+}
+
+/// AC-43 (LOW-6): a dismiss reads the saved dismissed version under `settings_gate`, so a newer
+/// version saved while it waited for the gate is not overwritten by an older one.
+#[test]
+fn dismiss_keeps_a_newer_dismissed_version_saved_while_it_waited() {
+    if !crate::update::UPDATER_ENABLED {
+        return;
+    }
+    let dir = TempDir::new("dismiss-race");
+    let state = DaemonState::with_dirs(dir.0.join("data"), dir.0.join("downloads")).unwrap();
+    let gate = lock(&state.settings_gate);
+    let (tx, rx) = mpsc::channel();
+    let worker_state = Arc::clone(&state);
+    std::thread::spawn(move || tx.send(worker_state.dismiss_update("0.5.2")).unwrap());
+    // Long enough for the dismiss to read the saved version (if it reads before the gate).
+    std::thread::sleep(Duration::from_millis(300));
+    state
+        .write_prefs_locked(|p| p.updates.dismissed_version = Some("0.5.3".to_owned()))
+        .unwrap();
+    drop(gate);
+    rx.recv_timeout(Duration::from_secs(5))
+        .expect("dismiss must finish once the gate is free")
+        .unwrap();
+    assert_eq!(
+        lock(&state.prefs).updates.dismissed_version.as_deref(),
+        Some("0.5.3")
+    );
+    let saved = fs::read_to_string(dir.0.join("data").join(PREFS_FILE)).unwrap();
+    assert!(saved.contains("dismissed_version = \"0.5.3\""), "{saved}");
+}
+
+/// AC-39 (LIFECYCLE-5): an unreadable `windows.toml` is renamed to `windows.toml.bad`, update
+/// checks start OFF, one activity entry is added, and other settings default.
+#[test]
+fn unreadable_windows_toml_is_moved_to_bad_disables_updates_and_logs_activity() {
+    let dir = TempDir::new("bad-windows-toml");
+    let data = dir.0.join("data");
+    let downloads = dir.0.join("downloads");
+    fs::create_dir_all(&data).unwrap();
+    let corrupt = "send_to_menu = false\n[updates]\ncheck_on_open = \"no\"\n";
+    fs::write(data.join("windows.toml"), corrupt).unwrap();
+
+    let state = DaemonState::with_dirs(data.clone(), downloads.clone()).unwrap();
+    let snap = state.snapshot();
+    assert!(
+        data.join("windows.toml.bad").is_file(),
+        "unreadable windows.toml must be renamed to windows.toml.bad"
+    );
+    assert_eq!(
+        fs::read_to_string(data.join("windows.toml.bad")).unwrap(),
+        corrupt
+    );
+    assert!(
+        !data.join("windows.toml").exists(),
+        "original unreadable file must have been moved aside"
+    );
+    assert!(
+        snap.config.files.send_to_menu,
+        "other settings must fall back to defaults"
+    );
+    #[cfg(not(feature = "store"))]
+    assert!(
+        !snap.config.updates.as_ref().unwrap().check_on_open,
+        "update checks must start OFF after an unreadable windows.toml"
+    );
+    assert_eq!(
+        snap.recent_activity.len(),
+        1,
+        "exactly one activity entry must be recorded"
+    );
+
+    // Non-UTF-8 bytes are also unreadable and overwrite any prior .bad copy.
+    let raw_bad = [0xFFu8, 0xFE, 0x00, b'x'];
+    fs::write(data.join("windows.toml"), raw_bad).unwrap();
+    let state2 = DaemonState::with_dirs(data.clone(), downloads).unwrap();
+    let snap2 = state2.snapshot();
+    assert_eq!(fs::read(data.join("windows.toml.bad")).unwrap(), raw_bad);
+    #[cfg(not(feature = "store"))]
+    assert!(!snap2.config.updates.as_ref().unwrap().check_on_open);
+    assert!(snap2.config.files.send_to_menu);
+    assert_eq!(snap2.recent_activity.len(), 1);
+}
+
+/// AC-28 (FAILURE-1): tray Quit and `--quit` run `DaemonState::shutdown()`, which closes the live
+/// session orderly and waits boundedly so the phone receives TLS `close_notify` (`PeerEnded`,
+/// mapped by `synk-ffi` to `Disconnected.code = "host_closed"`).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn shutdown_closes_live_session_orderly_so_phone_sees_peer_ended() {
+    let h = harness("orderly-quit", true).await;
+    let (stream, _) = h.connect_raw(&h.phone, true).await.unwrap();
+    let (reader, writer) = stream.into_split();
+    let mut phone = Session::start(reader, writer);
+    wait_for("session live", || h.state.sessions.current().is_some()).await;
+
+    let state = Arc::clone(&h.state);
+    tokio::task::spawn_blocking(move || state.shutdown())
+        .await
+        .unwrap();
+
+    let end = tokio::time::timeout(Duration::from_secs(5), phone.closed.wait())
+        .await
+        .expect("phone session must end promptly");
+    assert!(
+        matches!(&*end, SessionEnd::PeerEnded),
+        "user quit / --quit must close orderly (PeerEnded -> host_closed), got {end:?}"
+    );
+
+    // Update hand-over marks abrupt shutdown so the phone sees an error and auto-reconnects.
+    let h2 = harness("abrupt-update-exit", true).await;
+    let (stream2, _) = h2.connect_raw(&h2.phone, true).await.unwrap();
+    let (r2, w2) = stream2.into_split();
+    let mut phone2 = Session::start(r2, w2);
+    wait_for("session live", || h2.state.sessions.current().is_some()).await;
+    h2.state.mark_abrupt_shutdown();
+    let state2 = Arc::clone(&h2.state);
+    tokio::task::spawn_blocking(move || state2.shutdown())
+        .await
+        .unwrap();
+    let end2 = tokio::time::timeout(Duration::from_secs(5), phone2.closed.wait())
+        .await
+        .expect("phone session must end promptly");
+    assert!(
+        !matches!(&*end2, SessionEnd::PeerEnded),
+        "updater exit must stay abrupt so phone reconnects, got {end2:?}"
+    );
+}
+
+/// AC-30 (FAILURE-3): a paired phone removed while its reconnect handshake is in flight never
+/// goes live, never publishes an input slot, and gets refused/closed by the PC.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn phone_removed_mid_reconnect_handshake_never_goes_live_and_is_refused() {
+    let h = harness("remove-mid-handshake", true).await;
+    let host_fp = h.state.identity.fingerprint_sha256;
+    let cfg =
+        build_client_config(&h.phone, PeerTrustMode::Pinned(HashSet::from([host_fp]))).unwrap();
+    // Gate 1: complete mTLS while the phone is still trusted, then hold before sending Hello.
+    let mut stream = connect_mtls(h.addr, cfg).await.unwrap();
+    tokio::time::sleep(Duration::from_millis(30)).await;
+
+    // User removes the phone on the PC while its reconnect handshake is parked awaiting Hello.
+    h.state.remove_peer("phone-1").unwrap();
+
+    // Release the handshake: the PC must refuse it and never make the session live. AC-47: the
+    // refusal is a clean close before any frame (no `Ping`), which the phone reads as a PC that no
+    // longer trusts it.
+    handshake(
+        &mut stream,
+        Role::Phone,
+        &local_info(),
+        true,
+        h.phone.fingerprint_sha256,
+        &Approve,
+    )
+    .await
+    .expect("the PC answers the Hello of a phone it trusted at TLS time");
+    let (mut reader, _writer) = stream.into_split();
+    let first = tokio::time::timeout(Duration::from_secs(3), reader.recv())
+        .await
+        .expect("the PC must end the connection");
+    assert!(
+        matches!(first, Err(SynkError::PeerClosed)) && reader.ended_cleanly(),
+        "expected a clean close before any frame, got {first:?}"
+    );
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert!(
+        h.state.sessions.current().is_none(),
+        "removed phone must never become the live session"
+    );
+    assert!(
+        !h.state.input.is_published(),
+        "removed phone must never publish an input slot"
+    );
+    assert!(
+        !h.state
+            .snapshot()
+            .recent_activity
+            .iter()
+            .any(|a| a.kind == "connect"),
+        "removed phone must not record a connect activity"
+    );
+}
+
+/// AC-32, AC-48 (HOSTILE-2, R2-10): an untrusted source that stalls across pre-SAS steps frees
+/// the single untrusted-handshake slot within the stated bound (12 s, at most 15 s). It waits 9 s
+/// before its Hello and then stalls on `PairCommit`, so the 10 s per-step limits alone would hold
+/// the slot 19 s: only the overall pre-prompt bound frees it in time.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn stalling_untrusted_source_frees_slot_within_bound() {
+    assert!(synk_core::session::PRE_PROMPT_TIMEOUT <= Duration::from_secs(15));
+    let h = harness("hostile2-slot", false).await;
+    h.state.pairing.open_mode();
+
+    let attacker = DeviceIdentity::generate("attacker").unwrap();
+    let cfg = build_client_config(&attacker, PeerTrustMode::PairingOnly).unwrap();
+    let mut stream = connect_mtls(h.addr, cfg).await.unwrap();
+    let start = Instant::now();
+    tokio::time::sleep(Duration::from_secs(9)).await;
+    stream
+        .send(&ControlFrame::Hello {
+            device_id: "attacker".into(),
+            device_name: "Attacker".into(),
+            udp_port: 0,
+            knows_peer: false,
+            app_version: synk_core::APP_VERSION.to_owned(),
+            features: 0,
+        })
+        .await
+        .unwrap();
+    let _host_hello = stream.recv().await.unwrap();
+    assert!(
+        h.state.pairing.try_begin_attempt().is_none(),
+        "the stalling source holds the slot"
+    );
+
+    while h.state.pairing.try_begin_attempt().is_none() {
+        assert!(
+            start.elapsed() < Duration::from_secs(15),
+            "slot held past the 15 s bound"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    drop(stream);
+}
+
+/// AC-36 (TRUTH-2, contract 7): `connected_peer.delay_ms` is absent before the first RTT sample,
+/// and equals half the smallest of the last 8 round-trip samples rounded to one decimal (e.g.
+/// samples 9, 4, 6 ms -> `delay_ms = 2.0`).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn connected_peer_delay_ms_is_half_of_min_rtt_and_absent_before_first_sample() {
+    let h = harness("delay-ms", true).await;
+    let (stream, _) = h.connect_raw(&h.phone, true).await.unwrap();
+    let (reader, writer) = stream.into_split();
+    let _phone = Session::start(reader, writer);
+    wait_for("session live", || h.state.sessions.current().is_some()).await;
+
+    let session = h.state.sessions.current().unwrap();
+    // Wait for the real loopback Ping/Pong to populate rtt_min_us, proving live wiring.
+    wait_for("live RTT sample populates delay_ms", || {
+        h.state
+            .snapshot()
+            .connected_peer
+            .and_then(|p| p.delay_ms)
+            .is_some()
+    })
+    .await;
+
+    // Pre-sample state: `delay_ms` is omitted from JSON when `rtt_min_us == 0`.
+    session.rtt_us.store(0, Ordering::Relaxed);
+    session.rtt_min_us.store(0, Ordering::Relaxed);
+    let snap_before = serde_json::to_value(h.state.snapshot()).unwrap();
+    assert!(
+        snap_before["connected_peer"].get("delay_ms").is_none(),
+        "delay_ms must be absent before the first RTT sample: {}",
+        snap_before["connected_peer"]
+    );
+
+    // RTT samples 9 ms, 4 ms, 6 ms (last = 6 ms, min of window = 4 ms -> delay = 2.0 ms).
+    let samples_us = [9_000u64, 4_000, 6_000];
+    let min_us = *samples_us.iter().min().unwrap();
+    session.rtt_us.store(6_000, Ordering::Relaxed);
+    session.rtt_min_us.store(min_us, Ordering::Relaxed);
+    let snap_after = serde_json::to_value(h.state.snapshot()).unwrap();
+    assert_eq!(
+        snap_after["connected_peer"]["delay_ms"],
+        serde_json::json!(2.0),
+        "delay_ms must be half of min(9, 4, 6) ms = 2.0: {}",
+        snap_after["connected_peer"]
+    );
+    // One-decimal rounding check: 2.8 ms RTT -> 1.4 ms, 3.333 ms RTT -> 1.7 ms.
+    assert_eq!(delay_ms_from_rtt_min_us(2_800), Some(1.4));
+    assert_eq!(delay_ms_from_rtt_min_us(3_333), Some(1.7));
+    assert_eq!(delay_ms_from_rtt_min_us(0), None);
+}
+
+/// AC-46 (R2-8): an automatic connect that loses the race to another phone hears `HostBusy`
+/// before anything else, never a `Ping` (which the phone reads as `Connected`) followed by
+/// `HostBusy`. Phone A's session start is parked in the input-sink factory, inside the window that
+/// used to lie between the busy check and the registration, while phone B connects and goes live.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_automatic_connect_that_loses_the_race_hears_host_busy_before_any_other_frame() {
+    let (parked_tx, parked_rx) = mpsc::channel::<()>();
+    let (release_tx, release_rx) = mpsc::channel::<()>();
+    let gate = StdMutex::new(Some((parked_tx, release_rx)));
+    let services = Services::isolated(move || {
+        let first = lock(&gate).take();
+        if let Some((parked, release)) = first {
+            parked.send(()).unwrap();
+            // Off the worker, so the tasks queued on it keep running.
+            tokio::task::block_in_place(|| release.recv_timeout(Duration::from_secs(10))).unwrap();
+        }
+        Box::new(RecordingSink::default())
+    });
+    let h = harness_with("race-busy", true, services).await;
+    let phone_b = DeviceIdentity::generate("phone-b").unwrap();
+    h.state
+        .pin_peer(
+            "phone-b".into(),
+            "Phone B".into(),
+            phone_b.fingerprint_sha256,
+        )
+        .unwrap();
+
+    // Phone A (automatic) finishes its handshake; its session start parks.
+    let (phone_a, _) = h.connect_raw(&h.phone, true).await.unwrap();
+    let (mut phone_a, _writer_a) = phone_a.into_split();
+    tokio::task::spawn_blocking(move || parked_rx.recv_timeout(Duration::from_secs(10)))
+        .await
+        .unwrap()
+        .expect("phone A's session start parks");
+
+    // Phone B (automatic) connects and goes live meanwhile.
+    let (_phone_b, _) = h.connect_raw(&phone_b, true).await.unwrap();
+    wait_for("phone B live", || {
+        h.state
+            .sessions
+            .current()
+            .is_some_and(|s| s.peer_fp == phone_b.fingerprint_sha256)
+    })
+    .await;
+    release_tx.send(()).unwrap();
+
+    let first = tokio::time::timeout(Duration::from_secs(5), phone_a.recv())
+        .await
+        .expect("phone A hears from the PC");
+    assert!(
+        matches!(first, Ok(ControlFrame::HostBusy { .. })),
+        "phone A's first frame: {first:?}"
+    );
+    assert!(h
+        .state
+        .sessions
+        .current()
+        .is_some_and(|s| s.peer_fp == phone_b.fingerprint_sha256));
+}
+
+/// AC-35 (TRUTH-10, contract 7): turning remote input off with a phone connected sends
+/// `HostNotice { input_block: 4 }` once, and turning it back on sends `HostNotice { input_block: 0 }`.
+/// AC-45: the session is past its start-up check (a key it got was injected) before input turns
+/// off, so only the settings path can send the 4.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn toggling_remote_input_sends_host_notice_4_once_then_0() {
+    let sink = RecordingSink::default();
+    let h = harness_with("remote-input-notice", true, isolated(&sink)).await;
+    let (stream, _) = h.connect_raw(&h.phone, true).await.unwrap();
+    let (reader, writer) = stream.into_split();
+    let mut phone = Session::start(reader, writer);
+    phone
+        .hi
+        .send(ControlFrame::KeyEvent(KeyEventFrame {
+            text: "a".into(),
+            virtual_key: 0,
+            is_down: true,
+        }))
+        .await
+        .unwrap();
+    // Keys are handled in the session's frame loop, which starts after its own input check.
+    wait_for("the key to be injected", || {
+        sink.0.load(Ordering::Relaxed) > 0
+    })
+    .await;
+
+    let off = SettingsPatch {
+        remote_input_enabled: Some(false),
+        ..Default::default()
+    };
+    h.state.apply_settings_patch(&off).unwrap();
+    // Repeating "off" must not send a duplicate notice.
+    h.state.apply_settings_patch(&off).unwrap();
+
+    let first = tokio::time::timeout(Duration::from_secs(2), phone.incoming.recv())
+        .await
+        .expect("HostNotice(4) must arrive when remote input turns off")
+        .expect("stream open");
+    assert_eq!(
+        first,
+        ControlFrame::HostNotice {
+            input_block: 4,
+            helper_on: false,
+        }
+    );
+    assert_eq!(h.state.snapshot().input_block, 4);
+
+    // Turning remote input back on sends HostNotice(0) once (no second 4 in between).
+    let on = SettingsPatch {
+        remote_input_enabled: Some(true),
+        ..Default::default()
+    };
+    h.state.apply_settings_patch(&on).unwrap();
+    let second = tokio::time::timeout(Duration::from_secs(2), phone.incoming.recv())
+        .await
+        .expect("HostNotice(0) must arrive when remote input turns back on")
+        .expect("stream open");
+    assert_eq!(
+        second,
+        ControlFrame::HostNotice {
+            input_block: 0,
+            helper_on: false,
+        }
+    );
+    assert_eq!(h.state.snapshot().input_block, 0);
+}
+
+/// AC-34 (TRUTH-7, contract 7): while phone A is live, the PC keeps beaconing; phone B connecting
+/// with features bit 0 clear gets `HostBusy{A's name}` and is closed while A stays untouched; then
+/// B connecting with bit 0 set takes over and A receives `HostBusy{B's name}` + orderly close.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn busy_host_rejects_automatic_second_phone_and_lets_user_initiated_take_over() {
+    let h = harness("host-busy-takeover", true).await;
+    let phone_b = DeviceIdentity::generate("phone-b").unwrap();
+    h.state
+        .pin_peer(
+            "phone-b".into(),
+            "Phone B".into(),
+            phone_b.fingerprint_sha256,
+        )
+        .unwrap();
+
+    // Phone A connects and goes live.
+    let (mut phone_a, _) = h.connect().await.unwrap();
+    wait_for("phone A live", || {
+        h.state
+            .sessions
+            .current()
+            .is_some_and(|s| s.peer_fp == h.phone.fingerprint_sha256)
+    })
+    .await;
+
+    // The PC keeps beaconing throughout the live session (TRUTH-7).
+    let beacon = server::build_beacon(&h.state).expect("PC must beacon while a session is live");
+    assert_eq!(beacon.device_id, read_lock(&h.state.config).device.id);
+
+    // Phone B connects automatically (features bit 0 clear): PC sends HostBusy{A's name}, closes
+    // B, and leaves Phone A untouched.
+    let info_b_auto = LocalInfo {
+        device_id: "phone-b".into(),
+        device_name: "Phone B".into(),
+        udp_port: 0,
+        features: 0,
+    };
+    let (stream_b1, _) = connect_as_info(
+        h.addr,
+        h.state.identity.fingerprint_sha256,
+        &phone_b,
+        true,
+        &info_b_auto,
+    )
+    .await
+    .unwrap();
+    let (mut reader_b1, _writer_b1) = stream_b1.into_split();
+    let frame_b1 = tokio::time::timeout(Duration::from_secs(2), reader_b1.recv())
+        .await
+        .expect("HostBusy frame must arrive")
+        .expect("frame decoded");
+    assert_eq!(
+        frame_b1,
+        ControlFrame::HostBusy {
+            peer_name: "Test Phone".into(),
+        }
+    );
+    let closed_b1 = tokio::time::timeout(Duration::from_secs(2), reader_b1.recv())
+        .await
+        .expect("PC must close B after HostBusy");
+    assert!(
+        matches!(closed_b1, Err(SynkError::PeerClosed)) && reader_b1.ended_cleanly(),
+        "expected orderly close after HostBusy, got {closed_b1:?}"
+    );
+    assert_eq!(
+        h.state.sessions.current().map(|s| s.peer_fp),
+        Some(h.phone.fingerprint_sha256),
+        "Phone A must remain live and untouched"
+    );
+
+    // Phone B connects user-initiated (features bit 0 set): B takes over and A is told it was
+    // replaced (`HostBusy{Phone B}` + orderly close -> `Disconnected.code = "replaced"`).
+    let info_b_user = LocalInfo {
+        device_id: "phone-b".into(),
+        device_name: "Phone B".into(),
+        udp_port: 0,
+        features: FEATURE_USER_INITIATED,
+    };
+    let (stream_b2, _) = connect_as_info(
+        h.addr,
+        h.state.identity.fingerprint_sha256,
+        &phone_b,
+        true,
+        &info_b_user,
+    )
+    .await
+    .unwrap();
+    let (reader_b2, writer_b2) = stream_b2.into_split();
+    let _session_b = Session::start(reader_b2, writer_b2);
+    wait_for("phone B takes over", || {
+        h.state
+            .sessions
+            .current()
+            .is_some_and(|s| s.peer_fp == phone_b.fingerprint_sha256)
+    })
+    .await;
+
+    let frame_a = tokio::time::timeout(Duration::from_secs(2), phone_a.incoming.recv())
+        .await
+        .expect("Phone A must receive HostBusy before close")
+        .expect("HostBusy frame on Phone A");
+    assert_eq!(
+        frame_a,
+        ControlFrame::HostBusy {
+            peer_name: "Phone B".into(),
+        }
+    );
+    let end_a = tokio::time::timeout(Duration::from_secs(2), phone_a.closed.wait())
+        .await
+        .expect("Phone A must close");
+    assert!(
+        matches!(*end_a, SessionEnd::PeerEnded),
+        "expected orderly close on Phone A, got {end_a:?}"
+    );
+}
+
+/// AC-38 (ENVIRONMENT-1, contract 7): Ethernet (Public) + Wi-Fi (Private); while a loopback
+/// session is connected on Wi-Fi's local address, snapshot reports `category = "private"` and
+/// `public_networks = ["Ethernet"]`; after disconnect, `category = "public"` and `fixable` stays
+/// true if Private is missing an allow rule (and `fix_firewall` succeeds).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn live_session_reports_its_own_network_category_and_public_networks() {
+    use super::network::{Category, Firewall, FirewallRule, LanNetwork, NetworkFacts};
+    use crate::firewall::{Elevated, PROFILE_PRIVATE_AND_DOMAIN};
+
+    let h = harness("env1-session-net", true).await;
+    let wifi_ip = h.addr.ip().to_canonical();
+    let eth_ip: IpAddr = "10.64.3.9".parse().unwrap();
+    let rules = Arc::new(StdMutex::new(Vec::<FirewallRule>::new()));
+    let rules_r = Arc::clone(&rules);
+    h.state.start_network_watch(
+        Arc::new(move || NetworkFacts {
+            networks: Some(vec![
+                LanNetwork {
+                    name: "Ethernet".into(),
+                    category: Category::Public,
+                    addrs: vec![eth_ip],
+                },
+                LanNetwork {
+                    name: "Wi-Fi".into(),
+                    category: Category::Private,
+                    addrs: vec![wifi_ip],
+                },
+            ]),
+            firewall: Some(Firewall {
+                rules: lock(&rules_r).clone(),
+                on_profiles: 7,
+                block_all_profiles: 0,
+                managed: false,
+            }),
+            firewall_product: None,
+            vpn: None,
+        }),
+        None,
+    );
+    h.state.reload_network();
+
+    // Disconnected: most restrictive ("public"), Ethernet listed, fixable=true for Private.
+    let before = h.state.snapshot().network;
+    assert_eq!(before.category, "public");
+    assert_eq!(before.public_networks, vec!["Ethernet".to_owned()]);
+    assert!(before.fixable);
+
+    // Connected over Wi-Fi (Private): category switches to "private", public_networks keeps Ethernet.
+    let (phone, _) = h.connect().await.unwrap();
+    wait_for("session live", || h.state.sessions.is_active()).await;
+    let connected = h.state.snapshot().network;
+    assert_eq!(connected.category, "private");
+    assert_eq!(connected.public_networks, vec!["Ethernet".to_owned()]);
+    assert!(connected.fixable);
+
+    // Disconnected again: back to "public", fixable still true, and fix_firewall succeeds.
+    phone.closed.close_orderly();
+    wait_for("session gone", || !h.state.sessions.is_active()).await;
+    let after_disc = h.state.snapshot().network;
+    assert_eq!(after_disc.category, "public");
+    assert_eq!(after_disc.public_networks, vec!["Ethernet".to_owned()]);
+    assert!(after_disc.fixable);
+
+    let exe = Path::new(r"C:\Program Files\Synk\synk-windows.exe");
+    let fixed = h
+        .state
+        .fix_firewall(exe, |_, _| {
+            lock(&rules).push(FirewallRule {
+                enabled: true,
+                allow: true,
+                profiles: PROFILE_PRIVATE_AND_DOMAIN,
+            });
+            Elevated::Exited(0)
+        })
+        .unwrap();
+    assert_eq!(fixed.network.category, "public");
+    assert!(!fixed.network.fixable);
 }
 
 mod delete;

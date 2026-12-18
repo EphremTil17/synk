@@ -1,9 +1,11 @@
 //! Background daemon state, filesystem layout, pairing coordination, and telemetry.
 
+mod blocked;
 mod foreground;
 pub(crate) mod hub;
 pub(crate) mod input;
 mod net;
+pub(crate) mod network;
 pub(crate) mod pairing;
 pub(crate) mod server;
 pub(crate) mod sessions;
@@ -11,13 +13,14 @@ mod transfers;
 pub(crate) mod trust_store;
 mod wifi;
 
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 use std::ffi::OsString;
 use std::fs;
 use std::io;
+use std::net::IpAddr;
 use std::os::windows::ffi::OsStringExt;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering};
 use std::sync::{
     mpsc, Arc, Mutex, MutexGuard, OnceLock, PoisonError, RwLock, RwLockReadGuard, RwLockWriteGuard,
 };
@@ -40,16 +43,21 @@ use windows_sys::Win32::UI::Shell::{
 };
 
 use crate::clipboard::WindowsClipboard;
+use crate::crash::{self, AppIdentity};
 use crate::files::{current_root, sweep_partials, SaveRoot, PARTIAL_MAX_AGE};
 use crate::notify::{Notifier, Silent};
 use crate::shell;
 use hub::{Book, Launch, TransferRow, TRANSFERS_FILE};
 use input::InputHub;
+use network::{network_view_for, NetworkFacts, NetworkView};
 use pairing::{Pairing, PendingPairingView, PAIRING_MODE_WINDOW, PROMPT_WINDOW};
 use sessions::SessionRegistry;
 use trust_store::{TrustStore, TrustedPeer};
 
 const MAX_RECENT_EVENTS: usize = 20;
+
+/// Maximum time `DaemonState::shutdown` waits for TLS `close_notify` on a user quit / `--quit`.
+const ORDERLY_SHUTDOWN_WAIT: Duration = Duration::from_millis(1500);
 
 /// A kind of report about unauthenticated or refused peers is shown (activity entry and warn line)
 /// at most once per this long, so such a peer cannot flood the log or the activity list.
@@ -58,14 +66,41 @@ const NOTICE_EVERY: Duration = Duration::from_secs(10);
 /// What a rate-limited report is about; each kind has its own clock.
 #[derive(Debug, Clone, Copy)]
 enum Notice {
-    UntrustedDevice,
     PairingFailed,
     IncompatibleVersion,
     HandshakeCapacity,
     PairingBusy,
 }
 
-const NOTICE_KINDS: usize = 5;
+const NOTICE_KINDS: usize = 4;
+
+/// A device the TLS verifier refused (not paired, and pairing mode off) is reported at most once
+/// per this long per source address: a phone retries quietly every 2 s for up to 2 minutes.
+const REFUSAL_EVERY: Duration = Duration::from_secs(120);
+
+/// How many refusing addresses are remembered at once; beyond that, new ones go unreported until
+/// old ones age out.
+const MAX_REFUSING_SOURCES: usize = 64;
+
+/// When each refused source address was last reported.
+#[derive(Default)]
+pub(crate) struct RefusalNotices {
+    last: HashMap<IpAddr, Instant>,
+}
+
+impl RefusalNotices {
+    /// Whether a refusal from `ip` at `now` deserves an activity entry.
+    pub(crate) fn due(&mut self, ip: IpAddr, now: Instant) -> bool {
+        let ip = ip.to_canonical();
+        self.last
+            .retain(|_, at| now.saturating_duration_since(*at) < REFUSAL_EVERY);
+        if self.last.contains_key(&ip) || self.last.len() >= MAX_REFUSING_SOURCES {
+            return false;
+        }
+        self.last.insert(ip, now);
+        true
+    }
+}
 
 /// Locks here never leave data half-updated across a panic, so a poisoned lock is still usable.
 pub(crate) fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -95,6 +130,26 @@ pub(crate) struct ConnectedPeerView {
     pub udp_packets_received: u64,
     pub udp_packets_lost: u64,
     pub last_rtt_us: u64,
+    /// Half of the smallest of the last 8 round trips, in milliseconds (one decimal); absent
+    /// before the first RTT sample.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub delay_ms: Option<f64>,
+    /// The phone's app version.
+    pub app_version: String,
+}
+
+/// Half of `rtt_min_us` in milliseconds, rounded to one decimal place; `None` before the first
+/// round-trip sample (`0`).
+pub(crate) fn delay_ms_from_rtt_min_us(rtt_min_us: u64) -> Option<f64> {
+    if rtt_min_us == 0 {
+        return None;
+    }
+    #[expect(
+        clippy::cast_precision_loss,
+        reason = "RTT in microseconds is far below 2^53"
+    )]
+    let half_ms = (rtt_min_us as f64) / 2000.0;
+    Some((half_ms * 10.0).round() / 10.0)
 }
 
 /// A paired device, and whether its session is the live one.
@@ -117,6 +172,14 @@ pub(crate) struct FilesView {
     pub send_to_menu: bool,
 }
 
+/// Updater setting as the UI sees it (`snapshot.config.updates`). Omitted in Store builds.
+#[derive(Debug, Clone, Serialize)]
+pub(crate) struct UpdatesView {
+    pub check_on_open: bool,
+}
+
+pub(crate) type SnapshotUpdate = crate::update::UpdateView;
+
 /// The settings as the UI sees them: the stored config, with the files section widened by what
 /// only this PC knows.
 #[derive(Debug, Clone, Serialize)]
@@ -127,6 +190,8 @@ pub(crate) struct ConfigView {
     pub input: InputConfig,
     pub files: FilesView,
     pub logging: LogConfig,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub updates: Option<UpdatesView>,
 }
 
 /// Complete read-only UI state snapshot returned to the minimal frontend via Tauri IPC.
@@ -144,6 +209,36 @@ pub(crate) struct DaemonSnapshot {
     pub config: ConfigView,
     /// Newest first, at most `hub::MAX_ROWS`.
     pub transfers: Vec<TransferRow>,
+    pub app: AppIdentity,
+    /// What stands between a phone and this PC on the network (`network.rs`).
+    pub network: NetworkView,
+    /// Why the current session's input does not reach Windows (0 flows, 1 an administrator
+    /// window is in front, 2 a UAC prompt is up, 3 the PC is locked); 0 without a session.
+    pub input_block: u8,
+    /// An available, downloading, ready, or failed Windows update; always `None` in Store builds.
+    pub update: Option<SnapshotUpdate>,
+    /// A panic was logged during the previous run and the notice has not been dismissed.
+    pub crashed_last_run: bool,
+}
+
+/// Persisted Windows update preferences in `windows.toml`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub(crate) struct UpdatePrefs {
+    pub check_on_open: bool,
+    pub last_checked_unix: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub dismissed_version: Option<String>,
+}
+
+impl Default for UpdatePrefs {
+    fn default() -> Self {
+        Self {
+            check_on_open: true,
+            last_checked_unix: 0,
+            dismissed_version: None,
+        }
+    }
 }
 
 /// Settings only this PC has, kept next to the shared config.
@@ -151,15 +246,66 @@ pub(crate) struct DaemonSnapshot {
 #[serde(default)]
 pub(crate) struct Prefs {
     pub send_to_menu: bool,
+    pub updates: UpdatePrefs,
 }
 
 impl Default for Prefs {
     fn default() -> Self {
-        Self { send_to_menu: true }
+        Self {
+            send_to_menu: true,
+            updates: UpdatePrefs::default(),
+        }
     }
 }
 
 const PREFS_FILE: &str = "windows.toml";
+const BAD_PREFS_FILE: &str = "windows.toml.bad";
+
+/// Read `windows.toml`. A missing file starts with defaults; an unreadable or unparseable file is
+/// renamed to `windows.toml.bad`, starts with update checks OFF (and all other settings at their
+/// defaults), and returns an activity summary for the user.
+fn load_prefs(path: &Path) -> (Prefs, Option<String>) {
+    let reason = match fs::read_to_string(path) {
+        Ok(text) => match toml::from_str::<Prefs>(&text) {
+            Ok(prefs) => return (prefs, None),
+            Err(err) => err.to_string(),
+        },
+        Err(err) if err.kind() == io::ErrorKind::NotFound => return (Prefs::default(), None),
+        Err(err) => err.to_string(),
+    };
+    let bad = path.with_file_name(BAD_PREFS_FILE);
+    match fs::rename(path, &bad) {
+        Ok(()) => warn!(
+            path = %path.display(),
+            aside = %bad.display(),
+            error = %reason,
+            "windows.toml could not be read; moved aside and turned update checks off"
+        ),
+        Err(rename_err) => warn!(
+            path = %path.display(),
+            error = %reason,
+            rename_error = %rename_err,
+            "windows.toml could not be read or moved aside; turned update checks off"
+        ),
+    }
+    let prefs = Prefs {
+        updates: UpdatePrefs {
+            check_on_open: false,
+            ..UpdatePrefs::default()
+        },
+        ..Prefs::default()
+    };
+    (
+        prefs,
+        Some("Windows settings could not be read; moved to windows.toml.bad and update checks turned off".into()),
+    )
+}
+
+/// Subset of Windows updater settings pushed from the Settings UI (`patch.updates`).
+#[derive(Debug, Clone, Default, Deserialize)]
+pub(crate) struct UpdatesPatch {
+    pub check_on_open: Option<bool>,
+}
 
 /// Subset of user-editable settings pushed from the Settings UI.
 #[derive(Debug, Clone, Default, Deserialize)]
@@ -173,6 +319,24 @@ pub(crate) struct SettingsPatch {
     pub files_receive_enabled: Option<bool>,
     pub send_to_menu: Option<bool>,
     pub log_level: Option<String>,
+    pub updates: Option<UpdatesPatch>,
+}
+
+/// Reads the network facts (`network::read_system`, or fakes in tests).
+pub(crate) type NetworkReader = Arc<dyn Fn() -> NetworkFacts + Send + Sync>;
+
+/// Why the network reader thread was woken.
+enum NetworkRefresh {
+    /// Explicit open, user fix, or visible periodic poll.
+    Explicit,
+    /// OS interface-change notification: skip when the window is not visible and mark stale.
+    AdapterChange,
+}
+
+struct NetworkSource {
+    read: NetworkReader,
+    /// Wakes the thread that reads the facts.
+    refresh: mpsc::Sender<NetworkRefresh>,
 }
 
 const LOG_LEVELS: [&str; 5] = ["trace", "debug", "info", "warn", "error"];
@@ -195,6 +359,8 @@ pub(crate) struct DaemonState {
     pub clipboard: WindowsClipboard,
     pub config: RwLock<SynkConfig>,
     pub trust_store: RwLock<TrustStore>,
+    /// Serializes trust-store disk writes without holding `trust_store` across I/O.
+    trust_write_gate: Mutex<()>,
     pub pairing: Pairing,
     pub input: Arc<InputHub>,
     pub sessions: SessionRegistry,
@@ -209,6 +375,8 @@ pub(crate) struct DaemonState {
     listen_error: Mutex<Option<String>>,
     /// When each kind of rate-limited report was last shown.
     notices: Mutex<[Option<Instant>; NOTICE_KINDS]>,
+    /// When each refused source address was last reported.
+    refusals: Mutex<RefusalNotices>,
     /// The transfer list and its send jobs.
     transfers: Mutex<Book>,
     /// Held while the list is written.
@@ -224,12 +392,31 @@ pub(crate) struct DaemonState {
     prefs: Mutex<Prefs>,
     /// Explorer's per-user Send to folder, once `main` has looked it up (tests: a temp folder).
     send_to_dir: OnceLock<PathBuf>,
+    /// The marker a panic leaves next to the log (`crash::install`).
+    crash_marker: PathBuf,
+    crashed_last_run: AtomicBool,
+    /// The current session's `input_block` value.
+    input_block: AtomicU8,
+    /// The raw network facts last read; `snapshot()` computes `NetworkView` for the live session.
+    network_facts: Mutex<NetworkFacts>,
+    /// True until network facts are read after startup or after an interface change while hidden.
+    network_stale: AtomicBool,
+    /// Where the network facts come from and how to ask for a fresh read; set when the daemon's
+    /// loops start.
+    network_source: OnceLock<NetworkSource>,
+    /// True when exiting for an update hand-over so the phone auto-reconnects after restart.
+    abrupt_shutdown: AtomicBool,
+    /// Check-on-open Ed25519-verified Windows updater (no-op stub in Store builds).
+    updater: crate::update::UpdateManager,
     /// How many times the UI was asked to refresh, window or not.
     #[cfg(test)]
     ui_refreshes: AtomicU64,
     /// Every row event and when it went out, window or not.
     #[cfg(test)]
     pub emitted: Mutex<Vec<(Instant, TransferRow)>>,
+    /// Test-only window visibility override: 0 = real check, 1 = created/hidden, 2 = visible.
+    #[cfg(test)]
+    pub(super) test_window_visible: AtomicU8,
 }
 
 /// Where the daemon keeps its files.
@@ -286,15 +473,32 @@ impl Dirs {
     }
 
     pub(crate) fn log_file(&self) -> PathBuf {
-        self.log_dir().join("synk.log")
+        log_file_in(&self.data)
     }
+}
+
+/// `synk.log` under the data folder `data`.
+fn log_file_in(data: &Path) -> PathBuf {
+    data.join("logs").join("synk.log")
 }
 
 impl DaemonState {
     /// State rooted in the given folders. The autostart flag starts false and the registry is not
     /// read (`main` fills the flag in), so tests that call this never touch real system state.
+    #[cfg(test)]
     pub(crate) fn with_dirs(data_dir: PathBuf, save_root: PathBuf) -> SynkResult<Arc<Self>> {
+        Self::with_dirs_and_failed_update(data_dir, save_root, None)
+    }
+
+    /// Same as [`Self::with_dirs`], forwarding an optional `--update-failed[=<version>]` restart
+    /// marker directly to the updater.
+    pub(crate) fn with_dirs_and_failed_update(
+        data_dir: PathBuf,
+        save_root: PathBuf,
+        failed_update: Option<&str>,
+    ) -> SynkResult<Arc<Self>> {
         let config_path = data_dir.join("config.toml");
+        let crash_marker = crash::marker_for(&log_file_in(&data_dir));
         let trust_path = data_dir.join("trusted_peers.toml");
 
         let config = store::load_or_create(&config_path)?;
@@ -307,12 +511,11 @@ impl DaemonState {
         ));
         let files_receive_enabled = Arc::new(AtomicBool::new(config.files.receive_enabled));
         let transfers = Book::load(&data_dir.join(TRANSFERS_FILE));
-        let prefs = fs::read_to_string(data_dir.join(PREFS_FILE))
-            .ok()
-            .and_then(|text| toml::from_str(&text).ok())
-            .unwrap_or_default();
+        let (prefs, prefs_note) = load_prefs(&data_dir.join(PREFS_FILE));
 
-        Ok(Arc::new(Self {
+        let updater = crate::update::UpdateManager::production(&data_dir, failed_update);
+
+        let state = Arc::new(Self {
             data_dir,
             config_path,
             save_root: Arc::new(RwLock::new(save_root.clone())),
@@ -321,6 +524,7 @@ impl DaemonState {
             clipboard: WindowsClipboard::new(),
             config: RwLock::new(config),
             trust_store: RwLock::new(trust_store),
+            trust_write_gate: Mutex::new(()),
             pairing: Pairing::new(PAIRING_MODE_WINDOW, PROMPT_WINDOW),
             input,
             sessions: SessionRegistry::default(),
@@ -333,6 +537,7 @@ impl DaemonState {
             next_transfer_id: AtomicU64::new(first_transfer_id()),
             listen_error: Mutex::new(None),
             notices: Mutex::new([None; NOTICE_KINDS]),
+            refusals: Mutex::new(RefusalNotices::default()),
             transfers: Mutex::new(transfers),
             saving: Mutex::new(()),
             deleting: Mutex::new(()),
@@ -341,11 +546,25 @@ impl DaemonState {
             notifier: RwLock::new(Arc::new(Silent)),
             prefs: Mutex::new(prefs),
             send_to_dir: OnceLock::new(),
+            crashed_last_run: AtomicBool::new(crash::crashed_last_run(&crash_marker)),
+            crash_marker,
+            input_block: AtomicU8::new(0),
+            network_facts: Mutex::new(NetworkFacts::default()),
+            network_stale: AtomicBool::new(true),
+            network_source: OnceLock::new(),
+            abrupt_shutdown: AtomicBool::new(false),
+            updater,
             #[cfg(test)]
             ui_refreshes: AtomicU64::new(0),
             #[cfg(test)]
             emitted: Mutex::new(Vec::new()),
-        }))
+            #[cfg(test)]
+            test_window_visible: AtomicU8::new(0),
+        });
+        if let Some(note) = prefs_note {
+            state.push_activity("error", note);
+        }
+        Ok(state)
     }
 
     /// Attach the Tauri `AppHandle` once at startup so backend state transitions push directly to the UI.
@@ -464,27 +683,38 @@ impl DaemonState {
             .collect();
         let recent: Vec<ActivityItem> = lock(&self.recent_activity).iter().cloned().collect();
         let save_dir = self.current_save_root();
+        let prefs = lock(&self.prefs).clone();
         let config = ConfigView {
             files: FilesView {
                 receive_enabled: cfg.files.receive_enabled,
                 save_dir_default: save_dir == self.default_save_root,
                 save_dir: save_dir.to_string_lossy().into_owned(),
-                send_to_menu: lock(&self.prefs).send_to_menu,
+                send_to_menu: prefs.send_to_menu,
             },
             device: cfg.device,
             network: cfg.network,
             clipboard: cfg.clipboard,
             input: cfg.input,
             logging: cfg.logging,
+            updates: crate::update::UPDATER_ENABLED.then_some(UpdatesView {
+                check_on_open: prefs.updates.check_on_open,
+            }),
         };
-        let connected_peer = session.map(|s| ConnectedPeerView {
+        let connected_peer = session.as_ref().map(|s| ConnectedPeerView {
             device_id: s.device_id.clone(),
             device_name: s.device_name.clone(),
             ip: s.ip.to_string(),
             udp_packets_received: self.input.packets(),
             udp_packets_lost: self.input.lost(),
             last_rtt_us: s.rtt_us.load(Ordering::Relaxed),
+            delay_ms: delay_ms_from_rtt_min_us(s.rtt_min_us.load(Ordering::Relaxed)),
+            app_version: s.app_version.clone(),
         });
+
+        let network = network_view_for(
+            &lock(&self.network_facts),
+            session.as_ref().and_then(|s| s.local_ip),
+        );
 
         DaemonSnapshot {
             listen_error: lock(&self.listen_error).clone(),
@@ -497,7 +727,204 @@ impl DaemonState {
             recent_activity: recent,
             config,
             transfers: self.transfer_rows(),
+            app: crash::app_identity(),
+            input_block: self.input_block.load(Ordering::Relaxed),
+            network,
+            update: self.updater.snapshot_view(),
+            crashed_last_run: self.crashed_last_run.load(Ordering::Relaxed),
         }
+    }
+
+    /// Read the network facts with `read` on a thread of its own: whenever `refresh_network`
+    /// asks, and whenever `watch_adapters` reports a changed network interface while the window
+    /// is visible. While the window is closed or hidden, interface changes only mark the facts
+    /// stale so they are read once when it opens.
+    pub(crate) fn start_network_watch(
+        self: &Arc<Self>,
+        read: NetworkReader,
+        watch_adapters: Option<network::AdapterWatch>,
+    ) {
+        let (refresh, asked) = mpsc::channel::<NetworkRefresh>();
+        if self
+            .network_source
+            .set(NetworkSource { read, refresh })
+            .is_err()
+        {
+            return;
+        }
+        let state = Arc::downgrade(self);
+        let spawned = std::thread::Builder::new()
+            .name("synk-network".into())
+            .spawn(move || {
+                while let Ok(first) = asked.recv() {
+                    let mut explicit = matches!(first, NetworkRefresh::Explicit);
+                    while let Ok(next) = asked.try_recv() {
+                        explicit |= matches!(next, NetworkRefresh::Explicit);
+                    }
+                    let Some(state) = state.upgrade() else {
+                        return;
+                    };
+                    if !explicit && !state.window_visible() {
+                        state.network_stale.store(true, Ordering::Release);
+                        continue;
+                    }
+                    state.reload_network();
+                }
+            });
+        if let Err(err) = spawned {
+            warn!(error = %err, "could not start the network thread; network facts stay unknown");
+            return;
+        }
+        if let Some(watch) = watch_adapters {
+            let state = Arc::downgrade(self);
+            let watching = watch(Box::new(move || {
+                let Some(state) = state.upgrade() else {
+                    return;
+                };
+                state.on_network_interface_change();
+            }));
+            if !watching {
+                warn!("Windows would not report network changes");
+            }
+        }
+        if self.window_open() {
+            self.refresh_network();
+        }
+    }
+
+    fn on_network_interface_change(&self) {
+        self.network_stale.store(true, Ordering::Release);
+        if !self.window_open() {
+            return;
+        }
+        if let Some(source) = self.network_source.get() {
+            let _ = source.refresh.send(NetworkRefresh::AdapterChange);
+        }
+    }
+
+    /// True when the facts have not been read yet or an interface changed while the window was
+    /// not visible.
+    pub(crate) fn is_network_stale(&self) -> bool {
+        self.network_stale.load(Ordering::Acquire)
+    }
+
+    /// Ask for a fresh read of the network facts; the window hears of a change.
+    pub(crate) fn refresh_network(&self) {
+        if let Some(source) = self.network_source.get() {
+            let _ = source.refresh.send(NetworkRefresh::Explicit);
+        }
+    }
+
+    /// Read the network facts now, on this thread; the window hears of a change.
+    pub(crate) fn reload_network(&self) {
+        let Some(source) = self.network_source.get() else {
+            return;
+        };
+        self.network_stale.store(false, Ordering::Release);
+        let facts = (source.read)();
+        let local_ip = self.sessions.current().and_then(|s| s.local_ip);
+        let changed = {
+            let mut current = lock(&self.network_facts);
+            let old_view = network_view_for(&current, local_ip);
+            let new_view = network_view_for(&facts, local_ip);
+            *current = facts;
+            drop(current);
+            old_view != new_view
+        };
+        if changed {
+            self.notify_ui();
+        }
+    }
+
+    /// Make Synk allowed through `elevate` on the one Private or Domain profile that needs it
+    /// (`network::fix_target`, else the current category), refusing Public networks and
+    /// block-all mode before any elevation runs, then re-read network facts and return the fresh
+    /// snapshot.
+    pub(crate) fn fix_firewall(
+        &self,
+        exe: &Path,
+        elevate: impl FnOnce(&Path, &str) -> crate::firewall::Elevated,
+    ) -> Result<DaemonSnapshot, String> {
+        self.reload_network();
+        let local_ip = self.sessions.current().and_then(|s| s.local_ip);
+        let (target, view) = {
+            let facts = lock(&self.network_facts);
+            (
+                network::fix_target(&facts, local_ip),
+                network_view_for(&facts, local_ip),
+            )
+        };
+        let target = match target {
+            Some(target) => target,
+            None => crate::firewall::target_for_network(view.category, view.block_all)?,
+        };
+        crate::firewall::fix_rule(exe, target, elevate)?;
+        self.reload_network();
+        Ok(self.snapshot())
+    }
+
+    /// Whether the main window currently exists in Tauri (not destroyed to tray).
+    pub(crate) fn window_open(&self) -> bool {
+        #[cfg(test)]
+        if self.test_window_visible.load(Ordering::Relaxed) != 0 {
+            return true;
+        }
+        read_lock(&self.ui_handle)
+            .as_ref()
+            .is_some_and(|app| app.get_webview_window("main").is_some())
+    }
+
+    /// Whether the main window exists, is visible, and is not minimized. Calls into Tauri's
+    /// window message loop (`is_visible`, `is_minimized`), so never hold daemon locks or run on
+    /// an async worker thread.
+    pub(crate) fn window_visible(&self) -> bool {
+        #[cfg(test)]
+        match self.test_window_visible.load(Ordering::Relaxed) {
+            1 => return false,
+            2 => return true,
+            _ => {}
+        }
+        let Some(app) = read_lock(&self.ui_handle).clone() else {
+            return false;
+        };
+        let Some(window) = app.get_webview_window("main") else {
+            return false;
+        };
+        is_window_shown(&window.is_visible(), &window.is_minimized())
+    }
+
+    /// Record the current session's blocked-input value: the phone is told (`HostNotice`, sent
+    /// only when it or `helper_on` changed) and the window hears of a change.
+    pub(crate) fn set_input_block(
+        &self,
+        session: Option<&sessions::ActiveSession>,
+        value: u8,
+        helper_on: bool,
+    ) {
+        if let Some(session) = session {
+            session.notify_host(value, helper_on);
+        }
+        if self.input_block.swap(value, Ordering::Relaxed) != value {
+            self.notify_ui();
+        }
+    }
+
+    /// Clear `input_block` when the active session tears down, before notifying the UI.
+    pub(super) fn clear_input_block(&self) {
+        self.input_block.store(blocked::FLOWS, Ordering::Relaxed);
+    }
+
+    /// Forget the last run's crash: the notice goes away and its marker is removed.
+    pub(crate) fn dismiss_crash_notice(&self) -> io::Result<()> {
+        crash::dismiss(&self.crash_marker)?;
+        self.crashed_last_run.store(false, Ordering::Relaxed);
+        self.notify_ui();
+        Ok(())
+    }
+
+    /// Path of the crash marker next to `synk.log`.
+    pub(crate) fn crash_marker(&self) -> &Path {
+        &self.crash_marker
     }
 
     pub(crate) fn push_activity(&self, kind: &str, summary: impl Into<String>) {
@@ -515,6 +942,18 @@ impl DaemonState {
             });
         }
         self.notify_ui();
+    }
+
+    /// Empty "Other activity"; nothing else changes.
+    pub(crate) fn clear_activity(&self) {
+        lock(&self.recent_activity).clear();
+        self.notify_ui();
+    }
+
+    /// Whether a TLS refusal of `ip` deserves an activity entry now (once per address per
+    /// `REFUSAL_EVERY`).
+    pub(crate) fn refusal_due(&self, ip: IpAddr) -> bool {
+        lock(&self.refusals).due(ip, Instant::now())
     }
 
     /// Turn pairing mode on (it closes itself after two minutes) or off. Turning it off also turns
@@ -562,7 +1001,8 @@ impl DaemonState {
         Ok(config)
     }
 
-    /// Pin the peer a handshake just paired with, and close pairing mode.
+    /// Pin the peer a handshake just paired with, and close pairing mode. Never holds
+    /// `trust_store` across disk I/O.
     pub(crate) fn pin_peer(
         &self,
         device_id: String,
@@ -570,26 +1010,65 @@ impl DaemonState {
         fp: [u8; 32],
     ) -> SynkResult<()> {
         let activity = format!("Paired with {device_name}");
-        write_lock(&self.trust_store).pin_peer(device_id, device_name, fp)?;
+        let gate = lock(&self.trust_write_gate);
+        let (write, previous) =
+            write_lock(&self.trust_store).prepare_pin(device_id, device_name, fp)?;
+        if let Err(err) = write.persist() {
+            write_lock(&self.trust_store).restore_peers(previous);
+            return Err(err);
+        }
+        drop(gate);
         self.pairing.close_mode();
         self.push_activity("pair", activity);
         Ok(())
     }
 
-    /// Forget a paired device and end its live session, if any.
-    pub(crate) fn remove_peer(&self, device_id: &str) -> SynkResult<()> {
-        let removed = write_lock(&self.trust_store).remove_by_id(device_id)?;
-        if let Some(peer) = removed {
-            if let Some(fp) = peer.fingerprint() {
-                self.sessions.close_peer(&fp);
-            }
-            self.push_activity("forget", format!("Removed {}", peer.device_name));
+    /// Record when the phone pinned with `fp` established a session. Never holds `trust_store`
+    /// across disk I/O.
+    pub(crate) fn note_peer_connected(&self, fp: &[u8; 32]) -> SynkResult<()> {
+        let _gate = lock(&self.trust_write_gate);
+        let Some((write, fp_hex, before)) =
+            write_lock(&self.trust_store).prepare_note_connected(fp)?
+        else {
+            return Ok(());
+        };
+        if let Err(err) = write.persist() {
+            write_lock(&self.trust_store).restore_last_connected(&fp_hex, before);
+            return Err(err);
         }
         Ok(())
     }
 
+    /// Forget a paired device and end its live session, if any. Never holds `trust_store` across
+    /// disk I/O.
+    pub(crate) fn remove_peer(&self, device_id: &str) -> SynkResult<()> {
+        let gate = lock(&self.trust_write_gate);
+        let removed = write_lock(&self.trust_store).prepare_remove_by_id(device_id)?;
+        let Some((peer, write, previous)) = removed else {
+            return Ok(());
+        };
+        if let Err(err) = write.persist() {
+            write_lock(&self.trust_store).restore_peers(previous);
+            return Err(err);
+        }
+        drop(gate);
+        if let Some(fp) = peer.fingerprint() {
+            self.sessions.close_peer(&fp);
+        }
+        self.push_activity("forget", format!("Removed {}", peer.device_name));
+        Ok(())
+    }
+
+    /// Ask `shutdown` to drop any live session abruptly (used by the updater hand-over so the
+    /// phone reconnects once the updated PC starts again).
+    pub(crate) fn mark_abrupt_shutdown(&self) {
+        self.abrupt_shutdown.store(true, Ordering::Release);
+    }
+
     /// Called as the app exits: end the live session, let go of any input it holds down and stop
-    /// the input thread.
+    /// the input thread. User quits (tray Quit and `--quit`) close the session orderly and wait
+    /// boundedly so TLS `close_notify` reaches the phone (`Disconnected.code = "host_closed"`);
+    /// updater exits keep the abrupt close so the phone reconnects automatically.
     pub(crate) fn shutdown(&self) {
         if let Err(err) = self.save_transfers() {
             warn!(error = %err, "could not save the transfer list");
@@ -597,7 +1076,30 @@ impl DaemonState {
         self.input.stop();
         if let Some(session) = self.sessions.current() {
             lock(&session.processor).release_all();
-            session.closed.close();
+            if self.abrupt_shutdown.load(Ordering::Acquire) {
+                session.closed.close();
+            } else {
+                session.closed.close_orderly();
+                let mut closed = session.closed.clone();
+                let wait = async move {
+                    let _ = tokio::time::timeout(ORDERLY_SHUTDOWN_WAIT, closed.wait()).await;
+                };
+                match tokio::runtime::Handle::try_current() {
+                    Ok(handle)
+                        if handle.runtime_flavor()
+                            == tokio::runtime::RuntimeFlavor::MultiThread =>
+                    {
+                        tokio::task::block_in_place(|| handle.block_on(wait));
+                    }
+                    Ok(_) => {
+                        let deadline = Instant::now() + ORDERLY_SHUTDOWN_WAIT;
+                        while !session.closed.is_closed() && Instant::now() < deadline {
+                            std::thread::sleep(Duration::from_millis(5));
+                        }
+                    }
+                    Err(_) => tauri::async_runtime::block_on(wait),
+                }
+            }
         }
     }
 
@@ -631,10 +1133,12 @@ impl DaemonState {
         if let Some(on) = patch.send_to_menu {
             // The entry first: a switch that could not be turned on is not saved as on.
             self.set_send_to_entry(on)?;
-            let prefs = Prefs { send_to_menu: on };
-            let text = toml::to_string(&prefs).map_err(|err| SynkError::Config(err.to_string()))?;
-            write_atomic(&self.data_dir.join(PREFS_FILE), text.as_bytes())?;
-            *lock(&self.prefs) = prefs;
+            self.write_prefs_locked(|prefs| prefs.send_to_menu = on)?;
+        }
+        if crate::update::UPDATER_ENABLED {
+            if let Some(check_on_open) = patch.updates.as_ref().and_then(|u| u.check_on_open) {
+                self.write_prefs_locked(|prefs| prefs.updates.check_on_open = check_on_open)?;
+            }
         }
         let current = self.config_snapshot();
         let next = store::update(&self.config_path, &current, |cfg| {
@@ -666,6 +1170,15 @@ impl DaemonState {
 
         *write_lock(&self.config) = next.clone();
         self.input.set_enabled(next.input.remote_input_enabled);
+        if patch.remote_input_enabled.is_some() {
+            if let Some(session) = self.sessions.current() {
+                if !next.input.remote_input_enabled {
+                    self.set_input_block(Some(&session), blocked::REMOTE_INPUT_OFF, false);
+                } else if self.input_block.load(Ordering::Relaxed) == blocked::REMOTE_INPUT_OFF {
+                    self.set_input_block(Some(&session), blocked::FLOWS, false);
+                }
+            }
+        }
         self.input.set_sensitivity(next.input.pointer_sensitivity);
         self.files_receive_enabled
             .store(next.files.receive_enabled, Ordering::Relaxed);
@@ -673,6 +1186,126 @@ impl DaemonState {
             synk_core::logging::set_runtime_level(&next.logging.level);
         }
         Ok(next)
+    }
+
+    /// Persist `windows.toml` atomically while the caller holds `settings_gate`.
+    fn write_prefs_locked(&self, mutate: impl FnOnce(&mut Prefs)) -> SynkResult<()> {
+        let mut guard = lock(&self.prefs);
+        let mut next = guard.clone();
+        mutate(&mut next);
+        let text = toml::to_string(&next).map_err(|err| SynkError::Config(err.to_string()))?;
+        write_atomic(&self.data_dir.join(PREFS_FILE), text.as_bytes())?;
+        *guard = next;
+        drop(guard);
+        Ok(())
+    }
+
+    /// Offered update version for `open_link("release_notes")`, if any.
+    pub(crate) fn update_version(&self) -> Option<String> {
+        self.updater.offered_version()
+    }
+
+    /// Run a check-on-open release lookup in the background when enabled and due.
+    pub(crate) fn maybe_check_update_on_open(self: &Arc<Self>) {
+        {
+            let prefs = lock(&self.prefs);
+            if !self
+                .updater
+                .should_check_on_open(prefs.updates.check_on_open, prefs.updates.last_checked_unix)
+            {
+                return;
+            }
+        }
+        let state = Arc::clone(self);
+        if let Err(err) = std::thread::Builder::new()
+            .name("synk-update-check".into())
+            .spawn(move || {
+                if let Err(err) = state.check_update_with(&state.updater) {
+                    tracing::debug!(error = %err, "automatic update check did not complete");
+                }
+            })
+        {
+            warn!(error = %err, "could not start update check thread");
+        }
+    }
+
+    pub(crate) fn check_update_with(
+        &self,
+        mgr: &crate::update::UpdateManager,
+    ) -> Result<bool, String> {
+        let policy = {
+            let prefs = lock(&self.prefs);
+            crate::update::UpdatePolicy {
+                check_on_open: prefs.updates.check_on_open,
+                last_checked_unix: prefs.updates.last_checked_unix,
+                dismissed_version: prefs.updates.dismissed_version.clone(),
+            }
+        };
+        let changed = mgr.check_on_open_if_due(&self.data_dir, &policy, |now_unix| {
+            let _one_at_a_time = lock(&self.settings_gate);
+            if let Err(err) = self.write_prefs_locked(|p| p.updates.last_checked_unix = now_unix) {
+                warn!(error = %err, "could not save update check timestamp");
+            }
+        })?;
+        if changed {
+            self.notify_ui();
+        }
+        Ok(changed)
+    }
+
+    pub(crate) fn dismiss_update(&self, version: &str) -> Result<(), String> {
+        self.dismiss_update_with(&self.updater, version)
+    }
+
+    pub(crate) fn dismiss_update_with(
+        &self,
+        mgr: &crate::update::UpdateManager,
+        version: &str,
+    ) -> Result<(), String> {
+        let cleared = mgr.dismiss(version)?;
+        {
+            let _one_at_a_time = lock(&self.settings_gate);
+            let next_dismissed = {
+                let prefs = lock(&self.prefs);
+                crate::update::merge_dismissed_version(
+                    prefs.updates.dismissed_version.as_deref(),
+                    version,
+                )?
+            };
+            if let Some(next_version) = next_dismissed {
+                self.write_prefs_locked(|p| p.updates.dismissed_version = Some(next_version))
+                    .map_err(|err| err.to_string())?;
+            }
+        }
+        if cleared {
+            self.notify_ui();
+        }
+        Ok(())
+    }
+
+    pub(crate) fn start_update_install(self: &Arc<Self>, app: AppHandle) -> Result<(), String> {
+        let Some(release) = self.updater.begin_install()? else {
+            return Ok(());
+        };
+        self.notify_ui();
+        let state = Arc::clone(self);
+        let worker_notify = Arc::clone(self);
+        let exit_state = Arc::clone(self);
+        std::thread::Builder::new()
+            .name("synk-update-install".into())
+            .spawn(move || {
+                let _ = state.updater.run_install(
+                    &state.data_dir,
+                    &release,
+                    move || worker_notify.notify_ui(),
+                    move || {
+                        exit_state.mark_abrupt_shutdown();
+                        app.exit(0);
+                    },
+                );
+            })
+            .map_err(|err| format!("could not start update download thread: {err}"))?;
+        Ok(())
     }
 }
 
@@ -789,6 +1422,15 @@ fn copy_dir(from: &Path, to: &Path) -> io::Result<()> {
         }
     }
     Ok(())
+}
+
+/// Whether a window is actually shown to the user (visible and not minimized). Any Tauri query
+/// failure (such as a window closing concurrently) counts as not shown.
+pub(crate) const fn is_window_shown(
+    visible: &tauri::Result<bool>,
+    minimized: &tauri::Result<bool>,
+) -> bool {
+    matches!(visible, Ok(true)) && matches!(minimized, Ok(false))
 }
 
 #[cfg(test)]

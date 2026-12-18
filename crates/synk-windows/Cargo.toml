@@ -8,31 +8,45 @@ build = "build.rs"
 [lints]
 workspace = true
 
+[features]
+# Store builds (e.g. Microsoft Store / MSIX) omit the self-updater completely.
+store = []
+
+# A panic on a real main thread (libtest runs tests on threads of their own).
+[[test]]
+name = "crash_main"
+harness = false
+
 [dependencies]
 synk-core = { path = "../synk-core" }
 serde.workspace = true
+serde_json = "1"
 toml.workspace = true
 tokio.workspace = true
 tracing.workspace = true
+ring.workspace = true
 rustls.workspace = true
 image.workspace = true
 tauri = { version = "2", features = ["tray-icon"] }
 
 [dev-dependencies]
 tracing-subscriber.workspace = true
-# Already built for Tauri; the contract test checks the rows' JSON the way the UI receives it.
-serde_json = "1"
 
 [build-dependencies]
 tauri-build = { version = "2", features = [] }
 
 [target.'cfg(windows)'.dependencies]
-# COM for the Send to shortcut, the native pickers and the Recycle Bin; the version Tauri already
-# uses.
+# COM for the Send to shortcut, the native pickers, the Recycle Bin and the network facts
+# (firewall, network list, Windows Security); the version Tauri already uses.
 windows = { version = "0.62", features = [
     "Win32_Foundation",
+    "Win32_NetworkManagement_WindowsFirewall",
+    "Win32_Networking_NetworkListManager",
     "Win32_Storage_FileSystem",
     "Win32_System_Com",
+    "Win32_System_Ole",
+    "Win32_System_SecurityCenter",
+    "Win32_System_Variant",
     "Win32_UI_Shell",
 ] }
 # The `windows` crate's own core, already in the build: its `#[implement]` (the Recycle Bin's
@@ -40,24 +54,30 @@ windows = { version = "0.62", features = [
 windows-core = "0.62"
 windows-sys = { workspace = true, features = [
     "Win32_Foundation",
-    "Win32_Graphics_Gdi",
+    "Win32_Globalization",
     "Win32_NetworkManagement_IpHelper",
     "Win32_NetworkManagement_Ndis",
     "Win32_NetworkManagement_WiFi",
+    "Win32_Networking_WinHttp",
     "Win32_Networking_WinSock",
     "Win32_Security",
     "Win32_Security_Authorization",
     "Win32_Storage_FileSystem",
     "Win32_System_Com",
     "Win32_System_DataExchange",
+    "Win32_System_Diagnostics_Debug",
+    "Win32_System_Diagnostics_ToolHelp",
     "Win32_System_IO",
     "Win32_System_LibraryLoader",
     "Win32_System_Memory",
     "Win32_System_Pipes",
     "Win32_System_Registry",
     "Win32_System_RemoteDesktop",
+    "Win32_System_StationsAndDesktops",
+    "Win32_System_SystemInformation",
     "Win32_System_Threading",
     "Win32_System_WindowsProgramming",
+    "Win32_UI_HiDpi",
     "Win32_UI_Shell",
     "Win32_UI_WindowsAndMessaging",
 ] }

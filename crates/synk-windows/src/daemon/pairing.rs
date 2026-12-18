@@ -77,14 +77,13 @@ impl Pairing {
         }
     }
 
-    /// Claim the one handshake an untrusted device may run at a time. A device that sees the code
-    /// and walks away has used its guess for the window: the others queued behind it in the same
-    /// window must not get a guess of their own.
+    /// Claim the one handshake an untrusted device may run at a time. A stalling one holds it at
+    /// most the handshake's pre-prompt bound.
     pub(crate) fn try_begin_attempt(&self) -> Option<PairingAttempt<'_>> {
         self.attempt_running
             .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
             .is_ok()
-            .then_some(PairingAttempt { pairing: self })
+            .then(|| PairingAttempt { pairing: self })
     }
 
     pub(crate) fn open_mode(&self) {
@@ -317,6 +316,10 @@ mod tests {
         let p = pairing();
         let first = p.try_begin_attempt().expect("the first attempt");
         assert!(p.try_begin_attempt().is_none());
+        assert!(
+            p.try_begin_attempt().is_none(),
+            "a refused try_begin_attempt must not release the running attempt's slot"
+        );
         drop(first);
         assert!(p.try_begin_attempt().is_some());
     }

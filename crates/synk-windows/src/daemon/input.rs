@@ -35,8 +35,13 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
 
 use super::lock;
 
-/// How long the thread blocks in `recv` before it looks at the stop flag and the session generation.
+/// How long the thread blocks in `recv` while idle before it looks at the stop flag and the
+/// session generation.
 const RECV_TIMEOUT: Duration = Duration::from_millis(250);
+
+/// Shorter `recv` timeout used only while a pinch is active, so its Ctrl hold ends within 100 ms
+/// of `PINCH_CTRL_HOLD` when the final clear packet is lost.
+const PINCH_RECV_TIMEOUT: Duration = Duration::from_millis(100);
 
 /// How often the input thread rereads the Windows pointer settings while a session runs.
 const POINTER_SETTINGS_INTERVAL: Duration = Duration::from_secs(1);
@@ -44,6 +49,9 @@ const POINTER_SETTINGS_INTERVAL: Duration = Duration::from_secs(1);
 /// Datagrams taken from the socket queue after the one that woke the thread, per burst. Bounds how
 /// long one burst can hold the thread before it injects.
 const MAX_BURST: usize = 64;
+
+/// Maximum ended session processors kept waiting to retry refused teardown releases.
+const MAX_OWED_PROCESSORS: usize = 8;
 
 #[expect(
     clippy::cast_possible_truncation,
@@ -61,10 +69,18 @@ const PROCESS_STATE_SIZE: u32 = size_of::<PROCESS_POWER_THROTTLING_STATE>() as u
 pub(crate) struct InputHub {
     enabled: AtomicBool,
     sensitivity_bits: AtomicU32,
+    next_generation: AtomicU64,
     generation: AtomicU64,
+    /// The newest generation ever published; read and written only under `slot`. `generation`
+    /// cannot serve here, because `unpublish` moves it past reservations still waiting to publish.
+    published: AtomicU64,
     /// The UDP port the input socket is bound to; 0 while it is not bound.
     port: AtomicU16,
     slot: Mutex<Option<Active>>,
+    /// Ended session processors whose `release_all` was refused and must be retried by the input thread.
+    owed: Mutex<Vec<Arc<Mutex<HostInputProcessor>>>>,
+    /// Fast lock-free flag telling the input thread whether `owed` has entries to adopt.
+    has_owed: AtomicBool,
     packets: AtomicU64,
     lost: AtomicU64,
     /// Datagrams dropped before they reached a session: oversized, from another source, or failing
@@ -89,9 +105,13 @@ impl InputHub {
         Self {
             enabled: AtomicBool::new(enabled),
             sensitivity_bits: AtomicU32::new(sensitivity.to_bits()),
+            next_generation: AtomicU64::new(0),
             generation: AtomicU64::new(0),
+            published: AtomicU64::new(0),
             port: AtomicU16::new(0),
             slot: Mutex::new(None),
+            owed: Mutex::new(Vec::new()),
+            has_owed: AtomicBool::new(false),
             packets: AtomicU64::new(0),
             lost: AtomicU64::new(0),
             rejected: AtomicU64::new(0),
@@ -170,19 +190,29 @@ impl InputHub {
         )
     }
 
-    /// Make a session current: from now on datagrams from `peer_ip` that open under `udp_key` are
-    /// injected through `processor`. Replaces any previous session and returns the new generation.
+    /// Allocate a monotonically increasing session generation without publishing an input slot yet.
+    pub(crate) fn reserve_generation(&self) -> u64 {
+        self.next_generation.fetch_add(1, Ordering::AcqRel) + 1
+    }
+
+    /// Publish an input slot for a previously reserved `generation`, unless a newer generation was
+    /// already published. Returns true if this generation became active.
     #[expect(
         clippy::significant_drop_tightening,
-        reason = "the generation bump stays under the slot lock, so a reader never pairs a new slot with the old generation"
+        reason = "the generation store stays under the slot lock, so a reader never pairs a new slot with an old generation"
     )]
-    pub(crate) fn publish(
+    pub(crate) fn publish_for(
         &self,
+        generation: u64,
         peer_ip: IpAddr,
         udp_key: &[u8; 32],
         processor: Arc<Mutex<HostInputProcessor>>,
-    ) -> u64 {
+    ) -> bool {
         let mut slot = lock(&self.slot);
+        if self.published.load(Ordering::Relaxed) >= generation {
+            return false;
+        }
+        self.published.store(generation, Ordering::Relaxed);
         *slot = Some(Active {
             opener: UdpOpener::new(udp_key),
             peer_ip: peer_ip.to_canonical(),
@@ -192,7 +222,22 @@ impl InputHub {
         self.lost.store(0, Ordering::Relaxed);
         self.last_packet_ms.store(0, Ordering::Relaxed);
         self.last_key_ms.store(0, Ordering::Relaxed);
-        self.generation.fetch_add(1, Ordering::AcqRel) + 1
+        self.generation.store(generation, Ordering::Release);
+        true
+    }
+
+    /// Make a session current: from now on datagrams from `peer_ip` that open under `udp_key` are
+    /// injected through `processor`. Replaces any previous session and returns the new generation.
+    #[cfg(test)]
+    pub(crate) fn publish(
+        &self,
+        peer_ip: IpAddr,
+        udp_key: &[u8; 32],
+        processor: Arc<Mutex<HostInputProcessor>>,
+    ) -> u64 {
+        let generation = self.reserve_generation();
+        self.publish_for(generation, peer_ip, udp_key, processor);
+        generation
     }
 
     #[cfg(test)]
@@ -209,8 +254,27 @@ impl InputHub {
         let mut slot = lock(&self.slot);
         if self.generation.load(Ordering::Acquire) == generation {
             *slot = None;
-            self.generation.fetch_add(1, Ordering::AcqRel);
+            let cleared = self.reserve_generation();
+            self.generation.store(cleared, Ordering::Release);
         }
+    }
+
+    /// Hand an ended processor whose `release_all` was refused to the input thread so it keeps
+    /// retrying until Windows accepts the releases.
+    pub(crate) fn defer_owed(&self, processor: Arc<Mutex<HostInputProcessor>>) {
+        let mut owed = lock(&self.owed);
+        if owed
+            .iter()
+            .any(|existing| Arc::ptr_eq(existing, &processor))
+        {
+            return;
+        }
+        if owed.len() >= MAX_OWED_PROCESSORS {
+            owed.remove(0);
+        }
+        owed.push(processor);
+        drop(owed);
+        self.has_owed.store(true, Ordering::Release);
     }
 
     /// Ask the input thread to exit (it notices within `RECV_TIMEOUT`).
@@ -342,6 +406,7 @@ struct Worker {
     hub: Arc<InputHub>,
     generation: u64,
     local: Option<Local>,
+    owed: Vec<Arc<Mutex<HostInputProcessor>>>,
     os_scale: OsPointerScale,
     read_settings: PointerSettings,
 }
@@ -352,9 +417,47 @@ impl Worker {
             hub,
             generation: 0,
             local: None,
+            owed: Vec::new(),
             os_scale: OsPointerScale::new(),
             read_settings,
         }
+    }
+
+    fn retain_owed(&mut self, processor: Arc<Mutex<HostInputProcessor>>) {
+        if self
+            .owed
+            .iter()
+            .any(|existing| Arc::ptr_eq(existing, &processor))
+        {
+            return;
+        }
+        if self.owed.len() >= MAX_OWED_PROCESSORS {
+            self.owed.remove(0);
+        }
+        self.owed.push(processor);
+    }
+
+    fn drain_hub_owed(&mut self) {
+        if !self.hub.has_owed.swap(false, Ordering::AcqRel) {
+            return;
+        }
+        let incoming: Vec<_> = lock(&self.hub.owed).drain(..).collect();
+        for proc in incoming {
+            self.retain_owed(proc);
+        }
+    }
+
+    fn flush_owed(&mut self, now: Instant) {
+        self.drain_hub_owed();
+        self.owed.retain(|proc| {
+            let mut guard = lock(proc);
+            guard.tick(now);
+            guard.has_owed_releases()
+        });
+    }
+
+    fn has_owed_releases(&self) -> bool {
+        !self.owed.is_empty() || self.hub.has_owed.load(Ordering::Acquire)
     }
 
     /// Follow a generation change: release whatever the old session still holds down and adopt
@@ -369,7 +472,14 @@ impl Worker {
             slot.take()
         };
         if let Some(old) = self.local.take() {
-            lock(&old.processor).release_all();
+            let still_owed = {
+                let mut proc = lock(&old.processor);
+                proc.release_all();
+                proc.has_owed_releases()
+            };
+            if still_owed {
+                self.retain_owed(old.processor);
+            }
         }
         self.local = adopted.map(|a| Local {
             opener: a.opener,
@@ -390,8 +500,12 @@ impl Worker {
         buf: &mut [u8; 64],
         first: (usize, IpAddr),
         mut next: impl FnMut(&mut [u8; 64]) -> Option<(usize, IpAddr)>,
+        now: Instant,
     ) {
         self.sync_generation();
+        if self.has_owed_releases() {
+            self.flush_owed(now);
+        }
         let enabled = self.hub.enabled();
         let Some(local) = self.local.as_mut() else {
             return;
@@ -411,7 +525,7 @@ impl Worker {
                 if let Ok((seq, pkt)) = local.opener.open(&buf[..len]) {
                     accepted += 1;
                     local.seqs.observe(seq, &self.hub.lost);
-                    processor.apply(seq, &pkt, sensitivity, enabled);
+                    processor.apply_at(seq, &pkt, sensitivity, enabled, now);
                 } else {
                     rejected += 1;
                 }
@@ -425,6 +539,7 @@ impl Worker {
                 None
             };
         }
+        processor.tick(now);
         processor.flush();
         drop(processor);
         if rejected > 0 {
@@ -438,9 +553,30 @@ impl Worker {
         }
     }
 
+    /// True while the current session holds an active pinch state.
+    fn has_active_pinch(&self) -> bool {
+        self.local
+            .as_ref()
+            .is_some_and(|local| lock(&local.processor).has_active_pinch())
+    }
+
+    /// Release a pinch's Ctrl whose hold ran out while no datagram came, and retry any owed
+    /// teardown releases from ended sessions.
+    fn tick(&mut self, now: Instant) {
+        if self.has_owed_releases() {
+            self.flush_owed(now);
+        }
+        if let Some(local) = self.local.as_ref() {
+            lock(&local.processor).tick(now);
+        }
+    }
+
     fn release_everything(&mut self) {
         if let Some(local) = self.local.take() {
             lock(&local.processor).release_all();
+        }
+        if self.has_owed_releases() {
+            self.flush_owed(Instant::now());
         }
     }
 }
@@ -523,8 +659,18 @@ fn prefer_speed() {
 }
 
 fn run(receiver: &UdpInputReceiver, hub: &Arc<InputHub>, read_settings: PointerSettings) {
+    run_with_clock(receiver, hub, read_settings, Instant::now);
+}
+
+fn run_with_clock(
+    receiver: &UdpInputReceiver,
+    hub: &Arc<InputHub>,
+    read_settings: PointerSettings,
+    clock: impl Fn() -> Instant,
+) {
     prefer_speed();
-    if let Err(err) = receiver.set_read_timeout(Some(RECV_TIMEOUT)) {
+    let mut current_timeout = RECV_TIMEOUT;
+    if let Err(err) = receiver.set_read_timeout(Some(current_timeout)) {
         warn!(error = %err, "could not set the input socket timeout");
     }
 
@@ -533,11 +679,14 @@ fn run(receiver: &UdpInputReceiver, hub: &Arc<InputHub>, read_settings: PointerS
     while !hub.stop.load(Ordering::Relaxed) {
         match receiver.recv_raw(&mut buf) {
             Ok((len, from)) => {
-                worker.burst(&mut buf, (len, from.ip()), next_queued(receiver, hub));
+                worker.burst(
+                    &mut buf,
+                    (len, from.ip()),
+                    next_queued(receiver, hub),
+                    clock(),
+                );
             }
-            Err(err) if matches!(err.kind(), ErrorKind::TimedOut | ErrorKind::WouldBlock) => {
-                worker.sync_generation();
-            }
+            Err(err) if matches!(err.kind(), ErrorKind::TimedOut | ErrorKind::WouldBlock) => {}
             // The datagram is already gone: count it and read on, with no pause.
             Err(err) if err.kind() == ErrorKind::InvalidData => {
                 hub.rejected.fetch_add(1, Ordering::Relaxed);
@@ -545,6 +694,19 @@ fn run(receiver: &UdpInputReceiver, hub: &Arc<InputHub>, read_settings: PointerS
             Err(err) => {
                 debug!(error = %err, "UDP input receive error");
                 thread::sleep(Duration::from_millis(10));
+            }
+        }
+        worker.sync_generation();
+        worker.tick(clock());
+        let desired = if worker.has_active_pinch() || worker.has_owed_releases() {
+            PINCH_RECV_TIMEOUT
+        } else {
+            RECV_TIMEOUT
+        };
+        if desired != current_timeout {
+            match receiver.set_read_timeout(Some(desired)) {
+                Ok(()) => current_timeout = desired,
+                Err(err) => warn!(error = %err, "could not update the input socket timeout"),
             }
         }
     }
@@ -559,11 +721,12 @@ mod tests {
     use std::net::{Ipv4Addr, SocketAddr, UdpSocket};
     use std::sync::atomic::AtomicUsize;
 
-    use synk_core::host_input::InputSink;
-    use synk_core::protocol::InputState;
+    use synk_core::host_input::{InputSink, PINCH_CTRL_HOLD};
+    use synk_core::protocol::{InputState, MODIFIER_CTRL};
     use synk_core::transport::UdpInputSender;
     use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
-        INPUT, MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP,
+        INPUT, INPUT_KEYBOARD, INPUT_MOUSE, KEYEVENTF_KEYUP, MOUSEEVENTF_LEFTDOWN,
+        MOUSEEVENTF_LEFTUP, MOUSEEVENTF_WHEEL, VK_CONTROL,
     };
 
     use super::*;
@@ -823,6 +986,27 @@ mod tests {
     }
 
     #[test]
+    fn a_teardown_between_reserve_and_publish_never_refuses_the_new_session() {
+        let hub = InputHub::new(true, 1.0);
+        let a = hub.publish(LOCALHOST, &KEY, processor_with(Probe::default()));
+        let b = hub.reserve_generation();
+        hub.unpublish(a);
+        assert!(
+            hub.publish_for(b, LOCALHOST, &KEY, processor_with(Probe::default())),
+            "the new session's input slot was refused"
+        );
+        assert!(hub.is_published());
+
+        // An older reservation still never replaces a newer published session.
+        let stale = hub.reserve_generation();
+        let newer = hub.reserve_generation();
+        assert!(hub.publish_for(newer, LOCALHOST, &KEY, processor_with(Probe::default())));
+        hub.unpublish(newer);
+        assert!(!hub.publish_for(stale, LOCALHOST, &KEY, processor_with(Probe::default())));
+        assert!(!hub.is_published());
+    }
+
+    #[test]
     fn oversized_datagrams_are_counted_without_the_ten_millisecond_pause() {
         const JUNK: usize = 200;
         let rx = UdpInputReceiver::bind("127.0.0.1:0".parse().unwrap()).unwrap();
@@ -896,12 +1080,17 @@ mod tests {
         let mut queue = order[1..].iter();
         let mut buf = wires[order[0]];
         let mut last = None;
-        worker.burst(&mut buf, (38, LOCALHOST), |buf| {
-            let wire = queue.next()?;
-            *buf = wires[*wire];
-            last = Some(*wire);
-            Some((38, LOCALHOST))
-        });
+        worker.burst(
+            &mut buf,
+            (38, LOCALHOST),
+            |buf| {
+                let wire = queue.next()?;
+                *buf = wires[*wire];
+                last = Some(*wire);
+                Some((38, LOCALHOST))
+            },
+            Instant::now(),
+        );
         assert_eq!(hub.packets(), 5);
         assert_eq!(hub.lost(), 1);
         assert_eq!(last, Some(3));
@@ -950,6 +1139,7 @@ mod tests {
         let wires = sealed(PACKETS, |i| InputState {
             buttons: u8::try_from(i / 3 % 2).unwrap(),
             press: [u8::try_from(i / 6 % 256).unwrap(), 0, 0],
+            modifiers: 0,
             dx: i16::try_from(i % 17).unwrap() - 8,
             dy: i16::try_from(i % 5).unwrap(),
             wheel_y: if i % 50 == 0 { 120 } else { 0 },
@@ -961,10 +1151,15 @@ mod tests {
         for burst in wires.chunks(BURST) {
             let mut rest = burst[1..].iter();
             let mut buf = burst[0];
-            worker.burst(&mut buf, (38, LOCALHOST), |buf| {
-                *buf = *rest.next()?;
-                Some((38, LOCALHOST))
-            });
+            worker.burst(
+                &mut buf,
+                (38, LOCALHOST),
+                |buf| {
+                    *buf = *rest.next()?;
+                    Some((38, LOCALHOST))
+                },
+                Instant::now(),
+            );
         }
         let allocated = allocations() - before;
 
@@ -979,5 +1174,303 @@ mod tests {
             allocated, 0,
             "the per-packet path allocated {allocated} times"
         );
+    }
+
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    enum PinchEv {
+        Ctrl { up: bool },
+        Wheel(i32),
+    }
+
+    #[derive(Clone, Default)]
+    struct PinchProbe(Arc<Mutex<Vec<PinchEv>>>);
+
+    impl InputSink for PinchProbe {
+        fn inject(&mut self, inputs: &[INPUT]) -> u32 {
+            let mut out = lock(&self.0);
+            for input in inputs {
+                match input.r#type {
+                    t if t == INPUT_KEYBOARD => {
+                        // SAFETY: `r#type == INPUT_KEYBOARD` selects the `ki` union field.
+                        let ki = unsafe { input.Anonymous.ki };
+                        if ki.wVk == VK_CONTROL {
+                            out.push(PinchEv::Ctrl {
+                                up: ki.dwFlags & KEYEVENTF_KEYUP != 0,
+                            });
+                        }
+                    }
+                    t if t == INPUT_MOUSE => {
+                        // SAFETY: `r#type == INPUT_MOUSE` selects the `mi` union field.
+                        let mi = unsafe { input.Anonymous.mi };
+                        if mi.dwFlags & MOUSEEVENTF_WHEEL != 0 {
+                            out.push(PinchEv::Wheel(mi.mouseData.cast_signed()));
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            drop(out);
+            u32::try_from(inputs.len()).unwrap()
+        }
+    }
+
+    #[test]
+    fn worker_tick_releases_an_expired_pinch_ctrl() {
+        let hub = Arc::new(InputHub::new(true, 1.0));
+        let probe = PinchProbe::default();
+        hub.publish(LOCALHOST, &KEY, processor_with(probe.clone()));
+        let mut worker = Worker::new(Arc::clone(&hub), untouched_settings);
+        let wire = sealed(1, |_| InputState {
+            modifiers: MODIFIER_CTRL,
+            wheel_y: 30,
+            ..Default::default()
+        })[0];
+
+        let mut buf = wire;
+        worker.burst(&mut buf, (38, LOCALHOST), |_| None, Instant::now());
+        assert!(worker.has_active_pinch());
+        assert_eq!(
+            *lock(&probe.0),
+            [PinchEv::Ctrl { up: false }, PinchEv::Wheel(30)]
+        );
+
+        worker.tick(Instant::now());
+        assert!(worker.has_active_pinch());
+
+        thread::sleep(PINCH_CTRL_HOLD + Duration::from_millis(20));
+        worker.tick(Instant::now());
+        assert!(!worker.has_active_pinch());
+        assert_eq!(
+            *lock(&probe.0),
+            [
+                PinchEv::Ctrl { up: false },
+                PinchEv::Wheel(30),
+                PinchEv::Ctrl { up: true },
+            ]
+        );
+    }
+
+    #[test]
+    fn a_lost_clear_packet_releases_pinch_ctrl_via_the_input_thread_timeout() {
+        let rx = UdpInputReceiver::bind("127.0.0.1:0".parse().unwrap()).unwrap();
+        let port = rx.local_addr().unwrap().port();
+        let hub = Arc::new(InputHub::new(true, 1.0));
+        let probe = PinchProbe::default();
+        hub.publish(LOCALHOST, &KEY, processor_with(probe.clone()));
+        let thread = spawn_input_thread(rx, Arc::clone(&hub), untouched_settings).unwrap();
+
+        let sender = UdpInputSender::connect(SocketAddr::new(LOCALHOST, port), &KEY).unwrap();
+        sender
+            .send(&InputState {
+                modifiers: MODIFIER_CTRL,
+                wheel_y: 30,
+                ..Default::default()
+            })
+            .unwrap();
+        wait_for("pinch Ctrl down and wheel", || lock(&probe.0).len() == 2);
+
+        // Never send a clear packet: the input thread's PINCH_RECV_TIMEOUT + Worker::tick must
+        // inject Ctrl up shortly after PINCH_CTRL_HOLD.
+        wait_for("pinch Ctrl release via timeout", || {
+            lock(&probe.0).len() == 3
+        });
+        assert_eq!(
+            *lock(&probe.0),
+            [
+                PinchEv::Ctrl { up: false },
+                PinchEv::Wheel(30),
+                PinchEv::Ctrl { up: true },
+            ]
+        );
+
+        hub.stop();
+        thread.join().unwrap();
+    }
+
+    #[test]
+    fn oversized_datagram_stream_never_delays_pinch_ctrl_release() {
+        let rx = UdpInputReceiver::bind("127.0.0.1:0".parse().unwrap()).unwrap();
+        let addr = rx.local_addr().unwrap();
+        let hub = Arc::new(InputHub::new(true, 1.0));
+        let probe = PinchProbe::default();
+        hub.publish(LOCALHOST, &KEY, processor_with(probe.clone()));
+
+        let base = Instant::now();
+        let clock_ms = Arc::new(AtomicU64::new(0));
+        let clock_ref = Arc::clone(&clock_ms);
+        let hub_ref = Arc::clone(&hub);
+        let thread = thread::spawn(move || {
+            run_with_clock(&rx, &hub_ref, untouched_settings, move || {
+                base + Duration::from_millis(clock_ref.load(Ordering::Acquire))
+            });
+        });
+
+        let sender = UdpInputSender::connect(addr, &KEY).unwrap();
+        sender
+            .send(&InputState {
+                modifiers: MODIFIER_CTRL,
+                wheel_y: 30,
+                ..Default::default()
+            })
+            .unwrap();
+        wait_for("pinch Ctrl down and wheel", || lock(&probe.0).len() == 2);
+
+        // Stream 200-byte datagrams, one every 50 ms on the injected clock for 1 s (20 steps).
+        let junk = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let mut released_at_ms = None;
+        for step in 1..=20u64 {
+            let now_ms = step * 50;
+            clock_ms.store(now_ms, Ordering::Release);
+            junk.send_to(&[0xAA; 200], addr).unwrap();
+            wait_for("oversized datagram counted", || hub.rejected() >= step);
+            if released_at_ms.is_none() && lock(&probe.0).len() >= 3 {
+                released_at_ms = Some(now_ms);
+            }
+        }
+
+        hub.stop();
+        thread.join().unwrap();
+
+        assert_eq!(
+            *lock(&probe.0),
+            [
+                PinchEv::Ctrl { up: false },
+                PinchEv::Wheel(30),
+                PinchEv::Ctrl { up: true },
+            ],
+            "oversized datagram stream must not keep Ctrl held"
+        );
+        let at = released_at_ms.expect("Ctrl up must be injected during the stream");
+        assert!(
+            (300..=400).contains(&at),
+            "Ctrl released at {at} ms, expected 300-400 ms"
+        );
+    }
+
+    /// AC-29 (FAILURE-2): a session that ends while `SendInput` refuses (lock screen / UAC) with a
+    /// key and button held keeps those releases pending in the input worker and injects them on the
+    /// next accepted tick or the next session's accepted flush.
+    #[test]
+    fn owed_releases_from_ended_session_inject_on_later_tick_and_later_session() {
+        const VK_SHIFT: u16 = 0x10;
+
+        #[derive(Clone, Default)]
+        struct SwitchSink {
+            refuse: Arc<AtomicBool>,
+            accepted: Arc<Mutex<Vec<(u32, u32)>>>,
+        }
+
+        impl InputSink for SwitchSink {
+            fn inject(&mut self, inputs: &[INPUT]) -> u32 {
+                if self.refuse.load(Ordering::Acquire) {
+                    return 0;
+                }
+                let mut out = lock(&self.accepted);
+                for input in inputs {
+                    // SAFETY: `r#type` identifies the active union member.
+                    unsafe {
+                        if input.r#type == INPUT_MOUSE {
+                            out.push((INPUT_MOUSE, input.Anonymous.mi.dwFlags));
+                        } else if input.r#type == INPUT_KEYBOARD {
+                            out.push((
+                                INPUT_KEYBOARD,
+                                u32::from(input.Anonymous.ki.wVk)
+                                    | (input.Anonymous.ki.dwFlags << 16),
+                            ));
+                        }
+                    }
+                }
+                drop(out);
+                u32::try_from(inputs.len()).unwrap()
+            }
+        }
+
+        // Case 1: session ends under refusal, no new session; next accepted tick injects releases.
+        let sink = SwitchSink::default();
+        let hub = Arc::new(InputHub::new(true, 1.0));
+        let proc1 = Arc::new(Mutex::new(HostInputProcessor::new(Box::new(sink.clone()))));
+        let gen1 = hub.publish(LOCALHOST, &KEY, Arc::clone(&proc1));
+        let mut worker = Worker::new(Arc::clone(&hub), untouched_settings);
+        worker.sync_generation();
+        {
+            let mut p = lock(&proc1);
+            p.apply(
+                1,
+                &InputState {
+                    buttons: 1,
+                    press: [1, 0, 0],
+                    ..Default::default()
+                },
+                1.0,
+                true,
+            );
+            p.flush();
+            p.key_event("", VK_SHIFT, true, true);
+        }
+        lock(&sink.accepted).clear();
+
+        sink.refuse.store(true, Ordering::Release);
+        hub.unpublish(gen1);
+        worker.sync_generation();
+        assert!(worker.has_owed_releases());
+        assert!(lock(&sink.accepted).is_empty());
+
+        sink.refuse.store(false, Ordering::Release);
+        worker.tick(Instant::now());
+        assert!(!worker.has_owed_releases());
+        let events = lock(&sink.accepted).clone();
+        assert!(events.contains(&(INPUT_MOUSE, MOUSEEVENTF_LEFTUP)));
+        assert!(events.contains(&(
+            INPUT_KEYBOARD,
+            u32::from(VK_SHIFT) | (KEYEVENTF_KEYUP << 16)
+        )));
+
+        // Case 2: session ends under refusal and a new session's burst arrives once unlocked.
+        lock(&sink.accepted).clear();
+        let proc2 = Arc::new(Mutex::new(HostInputProcessor::new(Box::new(sink.clone()))));
+        let _gen2 = hub.publish(LOCALHOST, &KEY, Arc::clone(&proc2));
+        worker.sync_generation();
+        {
+            let mut p = lock(&proc2);
+            p.apply(
+                1,
+                &InputState {
+                    buttons: 1,
+                    press: [1, 0, 0],
+                    ..Default::default()
+                },
+                1.0,
+                true,
+            );
+            p.flush();
+            p.key_event("", VK_SHIFT, true, true);
+        }
+        lock(&sink.accepted).clear();
+
+        sink.refuse.store(true, Ordering::Release);
+        let proc3 = Arc::new(Mutex::new(HostInputProcessor::new(Box::new(sink.clone()))));
+        let _gen3 = hub.publish(LOCALHOST, &KEY, Arc::clone(&proc3));
+        worker.sync_generation();
+        assert!(worker.has_owed_releases());
+
+        // Unlocked: new session sends a motion packet; its burst flushes the owed releases too.
+        sink.refuse.store(false, Ordering::Release);
+        let rx = UdpInputReceiver::bind("127.0.0.1:0".parse().unwrap()).unwrap();
+        let tx = UdpInputSender::connect(rx.local_addr().unwrap(), &KEY).unwrap();
+        tx.send(&InputState {
+            dx: 8,
+            ..Default::default()
+        })
+        .unwrap();
+        let mut buf = [0u8; 64];
+        let (len, from) = rx.recv_raw(&mut buf).unwrap();
+        worker.burst(&mut buf, (len, from.ip()), |_| None, Instant::now());
+        assert!(!worker.has_owed_releases());
+        let events2 = lock(&sink.accepted).clone();
+        assert!(events2.contains(&(INPUT_MOUSE, MOUSEEVENTF_LEFTUP)));
+        assert!(events2.contains(&(
+            INPUT_KEYBOARD,
+            u32::from(VK_SHIFT) | (KEYEVENTF_KEYUP << 16)
+        )));
     }
 }

@@ -15,8 +15,8 @@ use std::time::{Duration, Instant};
 
 use windows_sys::Win32::Foundation::{
     CloseHandle, GetLastError, LocalFree, ERROR_ACCESS_DENIED, ERROR_ALREADY_EXISTS,
-    ERROR_PIPE_BUSY, ERROR_PIPE_CONNECTED, GENERIC_READ, GENERIC_WRITE, HANDLE,
-    INVALID_HANDLE_VALUE,
+    ERROR_IO_PENDING, ERROR_PIPE_BUSY, ERROR_PIPE_CONNECTED, GENERIC_READ, GENERIC_WRITE, HANDLE,
+    INVALID_HANDLE_VALUE, WAIT_OBJECT_0,
 };
 use windows_sys::Win32::Security::Authorization::{
     ConvertSidToStringSidW, ConvertStringSecurityDescriptorToSecurityDescriptorW, GetSecurityInfo,
@@ -28,8 +28,11 @@ use windows_sys::Win32::Security::{
 };
 use windows_sys::Win32::Storage::FileSystem::{
     CreateFileW, FlushFileBuffers, GetLongPathNameW, ReadFile, WriteFile,
-    FILE_FLAG_FIRST_PIPE_INSTANCE, OPEN_EXISTING, PIPE_ACCESS_DUPLEX, SECURITY_IDENTIFICATION,
-    SECURITY_SQOS_PRESENT,
+    FILE_FLAG_FIRST_PIPE_INSTANCE, FILE_FLAG_OVERLAPPED, OPEN_EXISTING, PIPE_ACCESS_DUPLEX,
+    SECURITY_IDENTIFICATION, SECURITY_SQOS_PRESENT, SYNCHRONIZE,
+};
+use windows_sys::Win32::System::Diagnostics::ToolHelp::{
+    CreateToolhelp32Snapshot, Process32FirstW, Process32NextW, PROCESSENTRY32W, TH32CS_SNAPPROCESS,
 };
 use windows_sys::Win32::System::Pipes::{
     ConnectNamedPipe, CreateNamedPipeW, DisconnectNamedPipe, GetNamedPipeServerProcessId,
@@ -38,9 +41,11 @@ use windows_sys::Win32::System::Pipes::{
 };
 use windows_sys::Win32::System::RemoteDesktop::ProcessIdToSessionId;
 use windows_sys::Win32::System::Threading::{
-    CreateMutexW, GetCurrentProcess, GetCurrentProcessId, OpenProcess, OpenProcessToken,
+    CreateEventW, CreateMutexW, GetCurrentProcess, GetCurrentProcessId, OpenMutexW, OpenProcess,
+    OpenProcessToken, QueryFullProcessImageNameW, ResetEvent, WaitForSingleObject,
     PROCESS_QUERY_LIMITED_INFORMATION,
 };
+use windows_sys::Win32::System::IO::{CancelIoEx, GetOverlappedResult, OVERLAPPED};
 use windows_sys::Win32::UI::WindowsAndMessaging::{MessageBoxW, MB_ICONINFORMATION, MB_OK};
 
 const MUTEX_NAME: &str = "Local\\SynkWindowsDaemon_SingleInstance_v1";
@@ -49,10 +54,16 @@ const MUTEX_NAME: &str = "Local\\SynkWindowsDaemon_SingleInstance_v1";
 /// be slow).
 const DELIVER_WAIT: Duration = Duration::from_secs(10);
 
+/// Total deadline for `--quit` across connect, write, and ack read (at most 5 s per AC-27).
+/// 0.4.0 serves the same `SYNK1` pipe and drops unknown request kinds without answering, so a
+/// bounded wait lets setup move on to forced termination.
+const QUIT_WAIT: Duration = Duration::from_secs(2);
+
 /// Every request starts with this, then a kind byte.
 const MAGIC: &[u8; 5] = b"SYNK1";
 const KIND_SHOW: u8 = 1;
 const KIND_SEND: u8 = 2;
+const KIND_QUIT: u8 = 3;
 
 /// The longest request accepted: far above the 32,767-character command line Explorer can pass.
 const MAX_REQUEST: usize = 4 << 20;
@@ -64,6 +75,8 @@ pub(crate) enum Request {
     Show,
     /// Send these files and folders to the phone.
     Send(Vec<PathBuf>),
+    /// Exit cleanly (used by setup and uninstall before replacing or removing files).
+    Quit,
 }
 
 impl Request {
@@ -80,6 +93,7 @@ impl Request {
                     out.extend(units.iter().flat_map(|u| u.to_le_bytes()));
                 }
             }
+            Self::Quit => out.push(KIND_QUIT),
         }
         out
     }
@@ -93,6 +107,7 @@ impl Request {
         }
         match head[5] {
             KIND_SHOW => Some(Self::Show),
+            KIND_QUIT => Some(Self::Quit),
             KIND_SEND => {
                 let mut word = [0u8; 4];
                 read(&mut word).ok()?;
@@ -129,7 +144,137 @@ impl Request {
         match self {
             Self::Send(paths) => Self::Send(paths.into_iter().filter(|p| sendable(p)).collect()),
             Self::Show => Self::Show,
+            Self::Quit => Self::Quit,
         }
+    }
+}
+
+/// Result of asking a running Synk to quit (`--quit`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum QuitOutcome {
+    /// No Synk instance was holding the single-instance mutex.
+    NotRunning,
+    /// The running instance received and acknowledged the quit request.
+    Delivered,
+    /// An instance held the mutex, but did not answer within the deadline (for example 0.4.0,
+    /// which serves the `SYNK1` pipe and drops unknown kinds, or a suspended process).
+    NoAnswer,
+}
+
+/// Write the deduplicated executable paths of all other `synk-windows.exe` processes owned by
+/// the current Windows user (one UTF-8 path per line) to `dest`. Used by setup (`--quit
+/// --write-paths=<file>`) so interactive install can warn about older copies outside `{app}`.
+pub(crate) fn write_running_synk_paths(dest: &Path) {
+    let paths = find_user_processes_named("synk-windows.exe", std::process::id());
+    let mut out = String::new();
+    for path in paths {
+        out.push_str(&path.to_string_lossy());
+        out.push('\n');
+    }
+    if let Err(err) = std::fs::write(dest, out.as_bytes()) {
+        tracing::debug!(path = %dest.display(), error = %err, "could not write running Synk paths");
+    }
+}
+
+/// Return full executable paths of all processes matching `image_name` (case-insensitive) that
+/// belong to the current Windows user, excluding `exclude_pid`.
+fn find_user_processes_named(image_name: &str, exclude_pid: u32) -> Vec<PathBuf> {
+    let Ok(me) = user_sid() else {
+        return Vec::new();
+    };
+    // SAFETY: snapshot of all processes; closed before returning.
+    let snapshot = unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) };
+    if snapshot == INVALID_HANDLE_VALUE {
+        return Vec::new();
+    }
+    let mut paths: Vec<PathBuf> = Vec::new();
+    // SAFETY: zero-initialized Win32 struct with `dwSize` set before calling `Process32FirstW`.
+    let mut entry: PROCESSENTRY32W = unsafe { std::mem::zeroed() };
+    entry.dwSize = len_u32(size_of::<PROCESSENTRY32W>());
+    // SAFETY: `snapshot` is valid and `entry.dwSize` is initialized.
+    let mut has_row = unsafe { Process32FirstW(snapshot, &raw mut entry) } != 0;
+    while has_row {
+        let pid = entry.th32ProcessID;
+        if pid != 0 && pid != exclude_pid {
+            let nul = entry
+                .szExeFile
+                .iter()
+                .position(|&u| u == 0)
+                .unwrap_or(entry.szExeFile.len());
+            let name = String::from_utf16_lossy(&entry.szExeFile[..nul]);
+            if name.eq_ignore_ascii_case(image_name) {
+                if let Some(path) = query_user_process_path(pid, &me) {
+                    if !paths
+                        .iter()
+                        .any(|p| p.as_os_str().eq_ignore_ascii_case(path.as_os_str()))
+                    {
+                        paths.push(path);
+                    }
+                }
+            }
+        }
+        // SAFETY: `snapshot` is valid and `entry.dwSize` remains initialized.
+        has_row = unsafe { Process32NextW(snapshot, &raw mut entry) } != 0;
+    }
+    close(snapshot);
+    paths
+}
+
+fn query_user_process_path(pid: u32, expected_sid: &str) -> Option<PathBuf> {
+    // SAFETY: plain query open; closed before returning.
+    let proc = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) };
+    if proc.is_null() {
+        return None;
+    }
+    let matches_user = process_user(proc).is_ok_and(|sid| sid == expected_sid);
+    let path = if matches_user {
+        let mut buf = vec![0u16; 32_768];
+        let mut len = len_u32(buf.len());
+        // SAFETY: `proc` is open with `PROCESS_QUERY_LIMITED_INFORMATION` and `buf` holds `len` units.
+        let ok = unsafe { QueryFullProcessImageNameW(proc, 0, buf.as_mut_ptr(), &raw mut len) };
+        if ok != 0 && len > 0 && (len as usize) < buf.len() {
+            Some(PathBuf::from(OsString::from_wide(&buf[..len as usize])))
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+    close(proc);
+    path
+}
+
+/// Ask any running Synk in this user session to exit cleanly over the single-instance pipe.
+///
+/// Returns at once when no Synk is running and never shows a dialog or starts a new daemon.
+pub(crate) fn request_quit() -> QuitOutcome {
+    let pipe = pipe_name().unwrap_or_default();
+    request_quit_named(MUTEX_NAME, &pipe, QUIT_WAIT)
+}
+
+pub(crate) fn request_quit_named(mutex_name: &str, pipe: &str, wait: Duration) -> QuitOutcome {
+    let wide = to_wide_null(mutex_name);
+    // SAFETY: `wide` is a NUL-terminated UTF-16 string that outlives the call.
+    let existing = unsafe { OpenMutexW(SYNCHRONIZE, 0, wide.as_ptr()) };
+    if existing.is_null() {
+        // SAFETY: reads the calling thread's last error, set by `OpenMutexW`.
+        let err = unsafe { GetLastError() };
+        if err != ERROR_ACCESS_DENIED {
+            return QuitOutcome::NotRunning;
+        }
+    } else {
+        close(existing);
+    }
+    if pipe.is_empty() {
+        return QuitOutcome::NoAnswer;
+    }
+    let delivered = user_sid()
+        .and_then(|me| deliver(pipe, &Request::Quit, wait, &me))
+        .is_ok();
+    if delivered {
+        QuitOutcome::Delivered
+    } else {
+        QuitOutcome::NoAnswer
     }
 }
 
@@ -476,39 +621,64 @@ fn answer(pipe: HANDLE, on_request: &dyn Fn(Request)) {
     }
 }
 
-/// Hand `request` to the Synk serving `name`, waiting up to `wait` for it to start listening.
-/// Nothing is written unless the pipe is owned and served by the user `me`.
+/// Hand `request` to the Synk serving `name`, bounding connect, write, and ack read under one
+/// deadline `wait`. Nothing is written unless the pipe is owned and served by the user `me`.
 fn deliver(name: &str, request: &Request, wait: Duration, me: &str) -> io::Result<()> {
-    let pipe = connect(name, wait)?;
-    let sent = pipe_users(pipe).and_then(|(owner, server)| {
-        if owner == me && server == me {
-            Ok(())
-        } else {
-            Err(io::Error::new(
-                io::ErrorKind::PermissionDenied,
-                format!("the hand-off pipe belongs to {owner}, served as {server}"),
-            ))
-        }
+    let deadline = Instant::now() + wait;
+    let pipe = connect(name, deadline)?;
+    let event = create_manual_event();
+    let sent = event.and_then(|event| {
+        let res = pipe_users(pipe)
+            .and_then(|(owner, server)| {
+                if owner == me && server == me {
+                    Ok(())
+                } else {
+                    Err(io::Error::new(
+                        io::ErrorKind::PermissionDenied,
+                        format!("the hand-off pipe belongs to {owner}, served as {server}"),
+                    ))
+                }
+            })
+            .and_then(|()| write_all_until(pipe, &request.encode(), event, deadline))
+            .and_then(|()| {
+                let mut ack = [0u8];
+                read_exact_until(pipe, &mut ack, event, deadline)?;
+                if ack[0] == 1 {
+                    Ok(())
+                } else {
+                    Err(io::Error::other("the running Synk refused the request"))
+                }
+            });
+        close(event);
+        res
     });
-    let sent = sent
-        .and_then(|()| write_all(pipe, &request.encode()))
-        .and_then(|()| {
-            let mut ack = [0u8];
-            read_exact(pipe, &mut ack)?;
-            if ack[0] == 1 {
-                Ok(())
-            } else {
-                Err(io::Error::other("the running Synk refused the request"))
-            }
-        });
     close(pipe);
     sent
 }
 
-/// A client handle on the pipe `name`; retries while it does not exist yet or is busy.
-fn connect(name: &str, wait: Duration) -> io::Result<HANDLE> {
+fn create_manual_event() -> io::Result<HANDLE> {
+    // SAFETY: manual-reset, initially non-signaled, unnamed event; caller closes handle.
+    let event = unsafe { CreateEventW(null(), 1, 0, null()) };
+    if event.is_null() {
+        Err(io::Error::last_os_error())
+    } else {
+        Ok(event)
+    }
+}
+
+fn remaining_ms(deadline: Instant) -> Option<u32> {
+    let rem = deadline.checked_duration_since(Instant::now())?;
+    if rem.is_zero() {
+        return None;
+    }
+    let ms = rem.as_millis().clamp(1, u128::from(u32::MAX - 1));
+    u32::try_from(ms).ok()
+}
+
+/// An overlapped client handle on the pipe `name`; retries until `deadline` while it does not
+/// exist yet or is busy.
+fn connect(name: &str, deadline: Instant) -> io::Result<HANDLE> {
     let wide_name = to_wide_null(name);
-    let deadline = Instant::now() + wait;
     loop {
         // SAFETY: `wide_name` is NUL-terminated; the server may only identify, not impersonate.
         let pipe = unsafe {
@@ -518,7 +688,7 @@ fn connect(name: &str, wait: Duration) -> io::Result<HANDLE> {
                 0,
                 null(),
                 OPEN_EXISTING,
-                SECURITY_SQOS_PRESENT | SECURITY_IDENTIFICATION,
+                FILE_FLAG_OVERLAPPED | SECURITY_SQOS_PRESENT | SECURITY_IDENTIFICATION,
                 null_mut(),
             )
         };
@@ -526,16 +696,150 @@ fn connect(name: &str, wait: Duration) -> io::Result<HANDLE> {
             return Ok(pipe);
         }
         let err = io::Error::last_os_error();
-        if Instant::now() >= deadline {
+        let Some(rem_ms) = remaining_ms(deadline) else {
             return Err(err);
-        }
+        };
         if err.raw_os_error() == i32::try_from(ERROR_PIPE_BUSY).ok() {
             // SAFETY: as above.
-            unsafe { WaitNamedPipeW(wide_name.as_ptr(), 200) };
+            unsafe { WaitNamedPipeW(wide_name.as_ptr(), rem_ms.min(200)) };
         } else {
-            std::thread::sleep(Duration::from_millis(50));
+            std::thread::sleep(Duration::from_millis(u64::from(rem_ms.min(50))));
         }
     }
+}
+
+fn wait_overlapped(pipe: HANDLE, ov: &mut OVERLAPPED, deadline: Instant) -> io::Result<u32> {
+    let mut transferred = 0u32;
+    let Some(rem_ms) = remaining_ms(deadline) else {
+        // SAFETY: `pipe` and `ov` are live for this pending I/O; wait for cancellation to complete
+        // before returning so the kernel cannot touch `ov` or caller buffers after stack unwind.
+        unsafe {
+            CancelIoEx(pipe, &raw const *ov);
+            GetOverlappedResult(pipe, &raw const *ov, &raw mut transferred, 1);
+        }
+        return Err(io::Error::new(
+            io::ErrorKind::TimedOut,
+            "hand-off pipe timed out",
+        ));
+    };
+    // SAFETY: `ov.hEvent` is a live manual-reset event created by `create_manual_event`.
+    let waited = unsafe { WaitForSingleObject(ov.hEvent, rem_ms) };
+    if waited == WAIT_OBJECT_0 {
+        // SAFETY: the overlapped operation has completed because its event is signaled.
+        let ok = unsafe { GetOverlappedResult(pipe, &raw const *ov, &raw mut transferred, 0) };
+        if ok == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        return Ok(transferred);
+    }
+    // SAFETY: cancel the pending I/O and block until the kernel completes cancellation so `ov`
+    // and caller buffers remain valid until the kernel is done with them.
+    unsafe {
+        CancelIoEx(pipe, &raw const *ov);
+        GetOverlappedResult(pipe, &raw const *ov, &raw mut transferred, 1);
+    }
+    Err(io::Error::new(
+        io::ErrorKind::TimedOut,
+        "hand-off pipe timed out",
+    ))
+}
+
+fn read_exact_until(
+    pipe: HANDLE,
+    mut buf: &mut [u8],
+    event: HANDLE,
+    deadline: Instant,
+) -> io::Result<()> {
+    while !buf.is_empty() {
+        if remaining_ms(deadline).is_none() {
+            return Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                "hand-off pipe timed out",
+            ));
+        }
+        // SAFETY: `event` is a live manual-reset event.
+        unsafe { ResetEvent(event) };
+        // SAFETY: zero-initialized OVERLAPPED with valid manual-reset event.
+        let mut ov: OVERLAPPED = unsafe { std::mem::zeroed() };
+        ov.hEvent = event;
+        let want = len_u32(buf.len().min(1 << 20));
+        // SAFETY: `buf` stays alive until `GetOverlappedResult` completes (or cancellation finishes).
+        let ok = unsafe { ReadFile(pipe, buf.as_mut_ptr(), want, null_mut(), &raw mut ov) };
+        let read = if ok != 0 {
+            let mut n = 0u32;
+            // SAFETY: operation completed synchronously; read byte count from `ov`.
+            if unsafe { GetOverlappedResult(pipe, &raw const ov, &raw mut n, 0) } == 0 {
+                return Err(io::Error::last_os_error());
+            }
+            n
+        } else {
+            // SAFETY: reads last error from `ReadFile`.
+            let err = unsafe { GetLastError() };
+            if err != ERROR_IO_PENDING {
+                return Err(io::Error::from_raw_os_error(
+                    i32::try_from(err).unwrap_or(i32::MAX),
+                ));
+            }
+            wait_overlapped(pipe, &mut ov, deadline)?
+        };
+        if read == 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::UnexpectedEof,
+                "hand-off pipe closed before reply",
+            ));
+        }
+        buf = &mut buf[read as usize..];
+    }
+    Ok(())
+}
+
+fn write_all_until(
+    pipe: HANDLE,
+    mut buf: &[u8],
+    event: HANDLE,
+    deadline: Instant,
+) -> io::Result<()> {
+    while !buf.is_empty() {
+        if remaining_ms(deadline).is_none() {
+            return Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                "hand-off pipe timed out",
+            ));
+        }
+        // SAFETY: `event` is a live manual-reset event.
+        unsafe { ResetEvent(event) };
+        // SAFETY: zero-initialized OVERLAPPED with valid manual-reset event.
+        let mut ov: OVERLAPPED = unsafe { std::mem::zeroed() };
+        ov.hEvent = event;
+        let want = len_u32(buf.len().min(1 << 20));
+        // SAFETY: `buf` stays alive until `GetOverlappedResult` completes (or cancellation finishes).
+        let ok = unsafe { WriteFile(pipe, buf.as_ptr(), want, null_mut(), &raw mut ov) };
+        let written = if ok != 0 {
+            let mut n = 0u32;
+            // SAFETY: operation completed synchronously; read byte count from `ov`.
+            if unsafe { GetOverlappedResult(pipe, &raw const ov, &raw mut n, 0) } == 0 {
+                return Err(io::Error::last_os_error());
+            }
+            n
+        } else {
+            // SAFETY: reads last error from `WriteFile`.
+            let err = unsafe { GetLastError() };
+            if err != ERROR_IO_PENDING {
+                return Err(io::Error::from_raw_os_error(
+                    i32::try_from(err).unwrap_or(i32::MAX),
+                ));
+            }
+            wait_overlapped(pipe, &mut ov, deadline)?
+        };
+        if written == 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::WriteZero,
+                "hand-off pipe accepted zero bytes",
+            ));
+        }
+        buf = &buf[written as usize..];
+    }
+    Ok(())
 }
 
 fn read_exact(pipe: HANDLE, mut buf: &mut [u8]) -> io::Result<()> {

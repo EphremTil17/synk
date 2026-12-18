@@ -307,6 +307,7 @@ async fn a_newer_phone_taking_over_is_in_recent_activity() {
         device_id: "phone-2".into(),
         device_name: "Other Phone".into(),
         udp_port: 0,
+        features: FEATURE_USER_INITIATED,
     };
     handshake(
         &mut stream,
@@ -1230,6 +1231,7 @@ fn phone_sender(phone: SessionHandles) -> (TransferSender, Arc<PhoneSends>, Sess
         bulk,
         mut incoming,
         rtt_us,
+        rtt_min_us,
         closed,
     } = phone;
     let (keep_tx, keep_rx) = mpsc::channel(1);
@@ -1257,6 +1259,7 @@ fn phone_sender(phone: SessionHandles) -> (TransferSender, Arc<PhoneSends>, Sess
         bulk,
         incoming: keep_rx,
         rtt_us,
+        rtt_min_us,
         closed,
     };
     (sender, seen, rest)

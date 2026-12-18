@@ -17,6 +17,9 @@ pub(crate) struct TrustedPeer {
     pub device_name: String,
     pub fingerprint_hex: String,
     pub paired_at_unix: u64,
+    /// When this phone's last session started; 0 when it has not connected since 0.5.0.
+    #[serde(default)]
+    pub last_connected_unix: u64,
 }
 
 impl TrustedPeer {
@@ -32,16 +35,39 @@ struct TrustFile {
     peers: Vec<TrustedPeer>,
 }
 
+#[cfg(test)]
+pub(crate) type TrustWriter =
+    std::sync::Arc<dyn Fn(&Path, &[u8]) -> std::io::Result<()> + Send + Sync>;
+
+/// Serialized trust file ready to be written to disk without holding the `TrustStore` lock.
+pub(crate) struct TrustWrite {
+    path: PathBuf,
+    body: String,
+    #[cfg(test)]
+    writer: Option<TrustWriter>,
+}
+
+impl TrustWrite {
+    pub(crate) fn persist(self) -> SynkResult<()> {
+        #[cfg(test)]
+        if let Some(writer) = self.writer {
+            return Ok(writer(&self.path, self.body.as_bytes())?);
+        }
+        Ok(write_atomic(&self.path, self.body.as_bytes())?)
+    }
+}
+
 /// Persistent TOFU certificate pin store saved as human-readable TOML.
 ///
 /// The set of pinned fingerprints is parsed once per change and cached, and `revision` changes
 /// whenever it does, so callers can tell whether anything derived from it (a TLS config) is stale.
-#[derive(Debug)]
 pub(crate) struct TrustStore {
     path: PathBuf,
     peers: Vec<TrustedPeer>,
     fingerprints: HashSet<[u8; 32]>,
     revision: u64,
+    #[cfg(test)]
+    writer: Option<TrustWriter>,
 }
 
 impl TrustStore {
@@ -64,9 +90,16 @@ impl TrustStore {
             peers,
             fingerprints: HashSet::new(),
             revision: 0,
+            #[cfg(test)]
+            writer: None,
         };
         store.refresh();
         Ok(store)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_writer(&mut self, writer: TrustWriter) {
+        self.writer = Some(writer);
     }
 
     pub(crate) fn list(&self) -> Vec<TrustedPeer> {
@@ -86,12 +119,14 @@ impl TrustStore {
         self.revision
     }
 
-    pub(crate) fn pin_peer(
+    /// Update in-memory pins for a newly paired peer and return the serialized file to persist
+    /// after releasing the store lock, along with the previous list for rollback on write failure.
+    pub(crate) fn prepare_pin(
         &mut self,
         device_id: String,
         device_name: String,
         fp: [u8; 32],
-    ) -> SynkResult<()> {
+    ) -> SynkResult<(TrustWrite, Vec<TrustedPeer>)> {
         let fp_hex = to_hex(&fp);
         let previous = self.peers.clone();
         self.peers
@@ -101,33 +136,125 @@ impl TrustStore {
             device_name,
             fingerprint_hex: fp_hex,
             paired_at_unix: now_unix_secs(),
+            last_connected_unix: 0,
         });
-        self.commit(previous)
+        let write = match self.snapshot_write() {
+            Ok(write) => write,
+            Err(err) => {
+                self.peers = previous;
+                return Err(err);
+            }
+        };
+        self.refresh();
+        Ok((write, previous))
     }
 
-    /// Remove the peer with `device_id`, returning it when it was pinned.
-    pub(crate) fn remove_by_id(&mut self, device_id: &str) -> SynkResult<Option<TrustedPeer>> {
+    /// Update `last_connected_unix` in memory and return the serialized file to persist after
+    /// releasing the store lock, along with `(fp_hex, previous_timestamp)` for rollback on error.
+    pub(crate) fn prepare_note_connected(
+        &mut self,
+        fp: &[u8; 32],
+    ) -> SynkResult<Option<(TrustWrite, String, u64)>> {
+        let fp_hex = to_hex(fp);
+        let Some(peer) = self.peers.iter_mut().find(|p| p.fingerprint_hex == fp_hex) else {
+            return Ok(None);
+        };
+        let before = peer.last_connected_unix;
+        peer.last_connected_unix = now_unix_secs();
+        match self.snapshot_write() {
+            Ok(write) => Ok(Some((write, fp_hex, before))),
+            Err(err) => {
+                self.restore_last_connected(&fp_hex, before);
+                Err(err)
+            }
+        }
+    }
+
+    /// Remove `device_id` in memory and return the removed peer, serialized file to persist after
+    /// releasing the store lock, and previous list for rollback on error.
+    pub(crate) fn prepare_remove_by_id(
+        &mut self,
+        device_id: &str,
+    ) -> SynkResult<Option<(TrustedPeer, TrustWrite, Vec<TrustedPeer>)>> {
         let Some(index) = self.peers.iter().position(|p| p.device_id == device_id) else {
             return Ok(None);
         };
         let previous = self.peers.clone();
         let removed = self.peers.remove(index);
-        self.commit(previous)?;
+        let write = match self.snapshot_write() {
+            Ok(write) => write,
+            Err(err) => {
+                self.peers = previous;
+                return Err(err);
+            }
+        };
+        self.refresh();
+        Ok(Some((removed, write, previous)))
+    }
+
+    /// Roll back a `prepare_pin` or `prepare_remove_by_id` whose disk write failed.
+    pub(crate) fn restore_peers(&mut self, previous: Vec<TrustedPeer>) {
+        self.peers = previous;
+        self.refresh();
+    }
+
+    /// Roll back a `prepare_note_connected` whose disk write failed.
+    pub(crate) fn restore_last_connected(&mut self, fp_hex: &str, before: u64) {
+        if let Some(peer) = self.peers.iter_mut().find(|p| p.fingerprint_hex == fp_hex) {
+            peer.last_connected_unix = before;
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn pin_peer(
+        &mut self,
+        device_id: String,
+        device_name: String,
+        fp: [u8; 32],
+    ) -> SynkResult<()> {
+        let (write, previous) = self.prepare_pin(device_id, device_name, fp)?;
+        let saved = write.persist();
+        if saved.is_err() {
+            self.restore_peers(previous);
+        }
+        saved
+    }
+
+    #[cfg(test)]
+    pub(crate) fn note_connected(&mut self, fp: &[u8; 32]) -> SynkResult<()> {
+        let Some((write, fp_hex, before)) = self.prepare_note_connected(fp)? else {
+            return Ok(());
+        };
+        let saved = write.persist();
+        if saved.is_err() {
+            self.restore_last_connected(&fp_hex, before);
+        }
+        saved
+    }
+
+    #[cfg(test)]
+    pub(crate) fn remove_by_id(&mut self, device_id: &str) -> SynkResult<Option<TrustedPeer>> {
+        let Some((removed, write, previous)) = self.prepare_remove_by_id(device_id)? else {
+            return Ok(None);
+        };
+        if let Err(err) = write.persist() {
+            self.restore_peers(previous);
+            return Err(err);
+        }
         Ok(Some(removed))
     }
 
-    /// Persist the new peer list; on failure the previous list stays in effect.
-    fn commit(&mut self, previous: Vec<TrustedPeer>) -> SynkResult<()> {
-        let saved = toml::to_string_pretty(&TrustFile {
+    fn snapshot_write(&self) -> SynkResult<TrustWrite> {
+        let body = toml::to_string_pretty(&TrustFile {
             peers: self.peers.clone(),
         })
-        .map_err(|err| SynkError::Config(format!("failed to serialize trust store: {err}")))
-        .and_then(|body| Ok(write_atomic(&self.path, body.as_bytes())?));
-        if saved.is_err() {
-            self.peers = previous;
-        }
-        self.refresh();
-        saved
+        .map_err(|err| SynkError::Config(format!("failed to serialize trust store: {err}")))?;
+        Ok(TrustWrite {
+            path: self.path.clone(),
+            body,
+            #[cfg(test)]
+            writer: self.writer.clone(),
+        })
     }
 
     fn refresh(&mut self) {
@@ -222,6 +349,31 @@ mod tests {
             .unwrap()
             .fingerprints()
             .is_empty());
+        let _ = fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    #[test]
+    fn the_last_connection_is_kept_and_an_old_file_loads() {
+        let path = temp_path("last-connected");
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let fp = "07".repeat(32);
+        fs::write(
+            &path,
+            format!(
+                "[[peers]]\ndevice_id = \"phone-1\"\ndevice_name = \"Pixel\"\n\
+                 fingerprint_hex = \"{fp}\"\npaired_at_unix = 5\n"
+            ),
+        )
+        .unwrap();
+        let mut store = TrustStore::load_or_create(path.clone()).unwrap();
+        assert_eq!(store.list()[0].last_connected_unix, 0, "a 0.4.0 file");
+        let revision = store.revision();
+        store.note_connected(&[7; 32]).unwrap();
+        store.note_connected(&[9; 32]).unwrap();
+        assert_eq!(store.revision(), revision, "the pins did not change");
+        let reloaded = TrustStore::load_or_create(path.clone()).unwrap();
+        assert!(reloaded.list()[0].last_connected_unix >= 1_700_000_000);
+        assert_eq!(reloaded.list()[0].paired_at_unix, 5);
         let _ = fs::remove_dir_all(path.parent().unwrap());
     }
 

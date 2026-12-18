@@ -64,20 +64,31 @@ pub(super) fn broadcast_targets(port: u16) -> Vec<SocketAddr> {
     targets
 }
 
+fn ipv4_addresses() -> Vec<(Ipv4Addr, u8)> {
+    let flags = GAA_FLAG_SKIP_ANYCAST | GAA_FLAG_SKIP_MULTICAST | GAA_FLAG_SKIP_DNS_SERVER;
+    adapter_list(flags).map_or_else(Vec::new, |storage| read_adapters(storage.as_ptr().cast()))
+}
+
+/// The IPv4 adapter list `GetAdaptersAddresses` fills in with `flags`, in 8-byte aligned storage
+/// (it is a chain of structs holding pointers): the first `IP_ADAPTER_ADDRESSES_LH` is at its
+/// start. `None` when the adapters cannot be listed.
+pub(super) fn adapter_list(flags: u32) -> Option<Vec<u64>> {
+    adapter_list_family(u32::from(AF_INET), flags)
+}
+
+/// Like [`adapter_list`], for an explicit address family (`AF_INET`, `AF_UNSPEC`, etc.).
 #[expect(
     clippy::cast_possible_truncation,
     reason = "the buffer is a few kilobytes, far below the 4 GiB a u32 holds"
 )]
-fn ipv4_addresses() -> Vec<(Ipv4Addr, u8)> {
-    let flags = GAA_FLAG_SKIP_ANYCAST | GAA_FLAG_SKIP_MULTICAST | GAA_FLAG_SKIP_DNS_SERVER;
-    // 8-byte aligned storage: the adapter list is a chain of structs holding pointers.
+pub(super) fn adapter_list_family(family: u32, flags: u32) -> Option<Vec<u64>> {
     let mut storage: Vec<u64> = vec![0; 4096 / 8];
     for _ in 0..3 {
         let mut size = (storage.len() * 8) as u32;
         // SAFETY: `storage` is at least `size` bytes and 8-byte aligned.
         let status = unsafe {
             GetAdaptersAddresses(
-                u32::from(AF_INET),
+                family,
                 flags,
                 null_mut(),
                 storage.as_mut_ptr().cast::<IP_ADAPTER_ADDRESSES_LH>(),
@@ -85,12 +96,12 @@ fn ipv4_addresses() -> Vec<(Ipv4Addr, u8)> {
             )
         };
         match status {
-            0 => return read_adapters(storage.as_ptr().cast()),
+            0 => return Some(storage),
             ERROR_BUFFER_OVERFLOW => storage.resize((size as usize).div_ceil(8), 0),
-            _ => return Vec::new(),
+            _ => return None,
         }
     }
-    Vec::new()
+    None
 }
 
 #[expect(

@@ -105,7 +105,7 @@ fn a_send_of_168_long_paths_arrives_unchanged() {
 )]
 fn the_pipe_admits_only_the_current_user() {
     let (_first, _mutex, pipe, _rx) = running("dacl");
-    let client = connect(&pipe, DELIVER_WAIT).unwrap();
+    let client = connect(&pipe, Instant::now() + DELIVER_WAIT).unwrap();
     let mut descriptor = null_mut();
     // SAFETY: `client` is an open pipe handle; the descriptor is freed below.
     let status = unsafe {
@@ -189,7 +189,7 @@ fn canonical(sddl: &str) -> String {
 fn a_client_through_the_network_is_refused() {
     let (_first, _mutex, pipe, rx) = running("remote");
     let remote = pipe.replacen(r"\\.\", r"\\127.0.0.1\", 1);
-    let err = connect(&remote, Duration::ZERO).expect_err("a remote client must be refused");
+    let err = connect(&remote, Instant::now()).expect_err("a remote client must be refused");
     assert_eq!(
         err.raw_os_error(),
         i32::try_from(ERROR_ACCESS_DENIED).ok(),
@@ -197,7 +197,7 @@ fn a_client_through_the_network_is_refused() {
     );
     assert!(rx.recv_timeout(Duration::from_millis(200)).is_err());
     // The same pipe, by its local name, is open to this user.
-    close(connect(&pipe, DELIVER_WAIT).unwrap());
+    close(connect(&pipe, Instant::now() + DELIVER_WAIT).unwrap());
 }
 
 /// W10b: a launch hands nothing to a pipe that is not owned and served by its own user. Another
@@ -206,7 +206,7 @@ fn a_client_through_the_network_is_refused() {
 fn a_pipe_of_another_user_gets_nothing() {
     let (_first, _mutex, pipe, rx) = running("owner");
     let me = user_sid().unwrap();
-    let pipe_handle = connect(&pipe, DELIVER_WAIT).unwrap();
+    let pipe_handle = connect(&pipe, Instant::now() + DELIVER_WAIT).unwrap();
     assert_eq!(pipe_users(pipe_handle).unwrap(), (me.clone(), me.clone()));
     close(pipe_handle);
 
@@ -256,10 +256,16 @@ fn relative_and_device_paths_from_a_launch_are_dropped() {
 #[test]
 fn a_malformed_request_is_ignored_and_the_pipe_keeps_serving() {
     let (_first, mutex, pipe, rx) = running("junk");
-    let client = connect(&pipe, DELIVER_WAIT).unwrap();
-    write_all(client, b"hello, not a request").unwrap();
+    let deadline = Instant::now() + DELIVER_WAIT;
+    let client = connect(&pipe, deadline).unwrap();
+    let ev = create_manual_event().unwrap();
+    write_all_until(client, b"hello, not a request", ev, deadline).unwrap();
     let mut ack = [0u8];
-    assert!(read_exact(client, &mut ack).is_err(), "no acknowledgement");
+    assert!(
+        read_exact_until(client, &mut ack, ev, deadline).is_err(),
+        "no acknowledgement"
+    );
+    close(ev);
     close(client);
     let launch =
         SingleInstanceGuard::acquire_named(&mutex, &pipe, Some(&Request::Show), DELIVER_WAIT);
@@ -332,6 +338,7 @@ fn the_mutex_is_released_when_the_guard_drops() {
 fn requests_survive_encoding_and_junk_is_refused() {
     for request in [
         Request::Show,
+        Request::Quit,
         Request::Send(Vec::new()),
         Request::Send(vec![
             PathBuf::from(r"C:\a b\c.txt"),
@@ -374,4 +381,175 @@ fn short_names_are_made_long_and_missing_paths_are_kept() {
     assert_eq!(long_path(&missing), missing);
     let here = std::env::temp_dir();
     assert!(long_path(&here).exists());
+}
+
+#[test]
+fn quit_request_reaches_running_instance_and_exits_at_once_when_none_runs() {
+    // AC-13 / UPD-2: with a running instance, --quit delivers Request::Quit over the pipe so the
+    // instance exits its loop; with no instance running, it returns NotRunning immediately.
+    let (_first, mutex, pipe, rx) = running("quit");
+    let (done_tx, done_rx) = mpsc::channel();
+    let worker = std::thread::spawn(move || {
+        while let Ok(req) = rx.recv_timeout(Duration::from_secs(2)) {
+            if req == Request::Quit {
+                let _ = done_tx.send(true);
+                return;
+            }
+        }
+        let _ = done_tx.send(false);
+    });
+    let outcome = request_quit_named(&mutex, &pipe, DELIVER_WAIT);
+    assert_eq!(outcome, QuitOutcome::Delivered);
+    assert!(
+        done_rx.recv_timeout(Duration::from_secs(2)).unwrap(),
+        "instance loop must exit upon receiving Request::Quit"
+    );
+    worker.join().unwrap();
+
+    // No instance running: must return NotRunning at once (without sleeping for the wait window).
+    let (idle_mutex, idle_pipe) = names("quit_idle");
+    let started = Instant::now();
+    let idle = request_quit_named(&idle_mutex, &idle_pipe, Duration::from_secs(5));
+    assert_eq!(idle, QuitOutcome::NotRunning);
+    assert!(
+        started.elapsed() < Duration::from_secs(1),
+        "idle --quit must exit at once, took {:?}",
+        started.elapsed()
+    );
+
+    // A mutex holder with no listening pipe returns NoAnswer within the bounded wait.
+    // (0.4.0 serves the SYNK1 pipe and drops unknown kinds without answering; the next test
+    // covers a live pipe that does not answer.)
+    let (old_mutex_name, old_pipe) = names("quit_old");
+    // SAFETY: NUL-terminated UTF-16 string; null attributes.
+    let old_mutex = unsafe { CreateMutexW(null(), 0, to_wide_null(&old_mutex_name).as_ptr()) };
+    assert!(!old_mutex.is_null());
+    let old = request_quit_named(&old_mutex_name, &old_pipe, Duration::from_millis(150));
+    assert_eq!(old, QuitOutcome::NoAnswer);
+    close(old_mutex);
+}
+
+#[test]
+fn quit_request_enforces_same_user_and_local_pipe_acl() {
+    // AC-14 / UPD-2: a second user or remote client cannot send Request::Quit over the pipe.
+    let (_first, _mutex, pipe, rx) = running("quit_acl");
+
+    // 1. Remote client via SMB loopback is refused with ERROR_ACCESS_DENIED.
+    let remote = pipe.replacen(r"\\.\", r"\\127.0.0.1\", 1);
+    let err = connect(&remote, Instant::now()).expect_err("remote quit client must be refused");
+    assert_eq!(
+        err.raw_os_error(),
+        i32::try_from(ERROR_ACCESS_DENIED).ok(),
+        "remote client refused: {err}"
+    );
+
+    // 2. Client-side owner check refuses to send Request::Quit when the pipe owner/server SID
+    // does not match the caller (server-side ACL refusal for another user cannot be executed
+    // without a second account; the live DACL is checked in `the_pipe_admits_only_the_current_user`).
+    let err = deliver(&pipe, &Request::Quit, DELIVER_WAIT, "S-1-5-18").unwrap_err();
+    assert_eq!(err.kind(), io::ErrorKind::PermissionDenied);
+
+    // 3. Unknown kind byte on the pipe is ignored and never triggers Quit.
+    let deadline = Instant::now() + DELIVER_WAIT;
+    let client = connect(&pipe, deadline).unwrap();
+    let ev = create_manual_event().unwrap();
+    let mut bad = MAGIC.to_vec();
+    bad.push(99);
+    write_all_until(client, &bad, ev, deadline).unwrap();
+    let mut ack = [0u8];
+    assert!(read_exact_until(client, &mut ack, ev, deadline).is_err());
+    close(ev);
+    close(client);
+
+    assert!(
+        rx.recv_timeout(Duration::from_millis(200)).is_err(),
+        "no unauthorized quit request may arrive"
+    );
+}
+
+#[test]
+fn quit_returns_no_answer_within_bound_when_server_accepts_and_never_answers() {
+    // AC-27 (LOW-2): a pipe server that accepts the connection (e.g. a suspended Synk or a hung
+    // handler) and never sends an ack must NOT block --quit past its stated deadline.
+    // Run under a bounded wait so a regression fails cleanly instead of hanging.
+    let (mutex_name, pipe_name) = names("quit_silent_server");
+    // SAFETY: NUL-terminated UTF-16 string; null attributes.
+    let mutex_handle = unsafe { CreateMutexW(null(), 0, to_wide_null(&mutex_name).as_ptr()) };
+    assert!(!mutex_handle.is_null());
+
+    let wide_pipe = to_wide_null(&pipe_name);
+    let security = UserOnly::new().unwrap();
+    let server_pipe = create_instance(&wide_pipe, true, &security).unwrap() as usize;
+
+    let (accepted_tx, accepted_rx) = mpsc::channel();
+    let (release_tx, release_rx) = mpsc::channel();
+    let server = std::thread::spawn(move || {
+        let pipe = server_pipe as HANDLE;
+        // SAFETY: `pipe` is a valid server instance owned by this thread.
+        let connected = unsafe { ConnectNamedPipe(pipe, null_mut()) } != 0
+            || unsafe { GetLastError() } == ERROR_PIPE_CONNECTED;
+        assert!(connected, "positive control: client must actually connect");
+        // Read the 6-byte request so the client reaches the ack-read phase, then never answer.
+        let mut req = [0u8; 6];
+        let _ = read_exact(pipe, &mut req);
+        let _ = accepted_tx.send(req);
+        // Hold the pipe open without answering until the test tells us to clean up.
+        let _ = release_rx.recv_timeout(Duration::from_secs(5));
+        // SAFETY: `pipe` is our server handle; disconnect and close cleanly.
+        unsafe { DisconnectNamedPipe(pipe) };
+        close(pipe);
+    });
+
+    let (done_tx, done_rx) = mpsc::channel();
+    let started = Instant::now();
+    let client = std::thread::spawn(move || {
+        let outcome = request_quit_named(&mutex_name, &pipe_name, Duration::from_millis(300));
+        let _ = done_tx.send((outcome, started.elapsed()));
+    });
+
+    // Positive control: prove the client actually connected and sent the Quit frame.
+    let received = accepted_rx
+        .recv_timeout(Duration::from_secs(2))
+        .expect("server must accept the client and receive the 6-byte quit frame");
+    assert_eq!(&received[..5], MAGIC);
+    assert_eq!(received[5], KIND_QUIT);
+
+    let result = done_rx.recv_timeout(Duration::from_millis(1500));
+    let _ = release_tx.send(());
+    let _ = server.join();
+    let _ = client.join();
+    close(mutex_handle);
+
+    let (outcome, elapsed) =
+        result.expect("request_quit_named hung instead of returning within its bounded wait");
+    assert_eq!(outcome, QuitOutcome::NoAnswer);
+    assert!(
+        elapsed < Duration::from_millis(1500),
+        "expected bounded return well under 1.5s, took {elapsed:?}"
+    );
+}
+
+#[test]
+fn find_user_processes_named_finds_current_process_and_excludes_self() {
+    // AC-35 (LIFECYCLE-2): enumerating current-user processes by image name returns full paths
+    // (positive control: finds this test process when exclude_pid = 0) and skips excluded PID.
+    let current = std::env::current_exe().unwrap();
+    let name = current.file_name().unwrap().to_str().unwrap();
+
+    let with_self = find_user_processes_named(name, 0);
+    assert!(
+        with_self
+            .iter()
+            .any(|p| p.as_os_str().eq_ignore_ascii_case(current.as_os_str())),
+        "expected current exe {} in {with_self:?}",
+        current.display()
+    );
+
+    let without_self = find_user_processes_named(name, std::process::id());
+    assert!(
+        !without_self
+            .iter()
+            .any(|p| p.as_os_str().eq_ignore_ascii_case(current.as_os_str())),
+        "excluded self PID must not appear in {without_self:?}"
+    );
 }

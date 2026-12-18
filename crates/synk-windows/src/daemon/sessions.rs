@@ -2,10 +2,10 @@
 
 use std::net::IpAddr;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, MutexGuard};
 
 use synk_core::host_input::HostInputProcessor;
-use synk_core::session::{BulkItem, SessionClosed};
+use synk_core::session::{BulkItem, HostNotifier, SessionClosed};
 use synk_core::transfer::TransferSender;
 use tokio::sync::{mpsc, watch, Notify};
 
@@ -18,7 +18,12 @@ pub(crate) struct ActiveSession {
     pub generation: u64,
     pub device_id: String,
     pub device_name: String,
+    /// The phone's app version, from its Hello.
+    pub app_version: String,
     pub ip: IpAddr,
+    /// Local interface address carrying this session's TCP control socket (for per-session network
+    /// category reporting).
+    pub local_ip: Option<IpAddr>,
     pub peer_fp: [u8; 32],
     pub closed: SessionClosed,
     pub bulk: mpsc::Sender<BulkItem>,
@@ -29,8 +34,20 @@ pub(crate) struct ActiveSession {
     /// Stops and requests from this side for that lane.
     pub files_control: LaneControl,
     pub rtt_us: Arc<AtomicU64>,
+    pub rtt_min_us: Arc<AtomicU64>,
     pub processor: Arc<Mutex<HostInputProcessor>>,
     pub images: Arc<ImageOutbox>,
+    /// `HostNotice` frames to the phone, on the interactive lane.
+    pub notices: HostNotifier,
+}
+
+impl ActiveSession {
+    /// Tell the phone whether Windows lets its input through (`input_block`, 0-3 as in
+    /// `HostNotice`) and whether the admin helper is on. Repeats of what it was last told send
+    /// nothing; never waits.
+    pub(crate) fn notify_host(&self, input_block: u8, helper_on: bool) {
+        self.notices.notify(input_block, helper_on);
+    }
 }
 
 #[derive(Default)]
@@ -142,19 +159,64 @@ pub(crate) struct SessionRegistry {
     current: Mutex<Option<Arc<ActiveSession>>>,
 }
 
-impl SessionRegistry {
+/// Why `SessionRegistry::admit` turned a session away.
+pub(crate) enum Refusal {
+    /// The caller's check failed: the peer was removed while its handshake was in flight.
+    Removed,
+    /// Another phone owns the PC and the new connection was not user-initiated: its name.
+    Busy(String),
+}
+
+/// The registry, locked for one admitted session: no other session registers until `install`.
+pub(crate) struct Admission<'a>(MutexGuard<'a, Option<Arc<ActiveSession>>>);
+
+impl Admission<'_> {
     /// Make `session` the current one unless a newer session (higher generation) already is.
     /// Returns the session that lost its place, which the caller must close: the one replaced, or
     /// `session` itself when a newer one registered first.
-    pub(crate) fn register(&self, session: Arc<ActiveSession>) -> Option<Arc<ActiveSession>> {
-        let mut current = lock(&self.current);
-        if current
+    pub(crate) fn install(mut self, session: Arc<ActiveSession>) -> Option<Arc<ActiveSession>> {
+        if self
+            .0
             .as_ref()
             .is_some_and(|existing| existing.generation > session.generation)
         {
             return Some(session);
         }
-        current.replace(session)
+        self.0.replace(session)
+    }
+}
+
+impl SessionRegistry {
+    /// Lock the registry for a session of the device `peer_fp`, unless `allow` returns false (the
+    /// peer was removed during its handshake) or another phone is live and `allow_replace_other`
+    /// is false. The caller builds the session and installs it while it holds the admission, so
+    /// the checks and the registration are one step and a refused phone is answered before its
+    /// session (and its first `Ping`) exists.
+    pub(crate) fn admit(
+        &self,
+        peer_fp: &[u8; 32],
+        allow_replace_other: bool,
+        allow: impl FnOnce() -> bool,
+    ) -> Result<Admission<'_>, Refusal> {
+        let current = lock(&self.current);
+        if !allow() {
+            return Err(Refusal::Removed);
+        }
+        if !allow_replace_other {
+            if let Some(existing) = current.as_ref().filter(|e| e.peer_fp != *peer_fp) {
+                return Err(Refusal::Busy(existing.device_name.clone()));
+            }
+        }
+        Ok(Admission(current))
+    }
+
+    /// Make `session` the current one unless a newer session (higher generation) already is.
+    /// Returns the session that lost its place, which the caller must close: the one replaced, or
+    /// `session` itself when a newer one registered first.
+    #[cfg(test)]
+    pub(crate) fn register(&self, session: Arc<ActiveSession>) -> Option<Arc<ActiveSession>> {
+        let admission = self.admit(&session.peer_fp, true, || true).ok()?;
+        admission.install(session)
     }
 
     /// Forget session `generation` if it is still the current one; true when it was.
@@ -191,6 +253,7 @@ mod tests {
 
     use synk_core::crypto::random_bytes;
     use synk_core::host_input::InputSink;
+    use synk_core::protocol::ControlFrame;
     use synk_core::session::{Session, SessionHandles};
     use synk_core::transport::{FrameReader, FrameWriter};
     use windows_sys::Win32::UI::Input::KeyboardAndMouse::INPUT;
@@ -217,8 +280,10 @@ mod tests {
         let (ours, theirs) = tokio::io::duplex(1024);
         let (reader, writer) = tokio::io::split(ours);
         let SessionHandles {
+            hi,
             bulk,
             rtt_us,
+            rtt_min_us,
             closed,
             ..
         } = Session::start(FrameReader::new(reader), FrameWriter::new(writer));
@@ -226,7 +291,9 @@ mod tests {
             generation,
             device_id: "phone".into(),
             device_name: "Phone".into(),
+            app_version: "0.5.0".into(),
             ip: LOCALHOST,
+            local_ip: Some(LOCALHOST),
             peer_fp: [0; 32],
             closed,
             transfers: TransferSender::start(bulk.clone(), Arc::new(|_| {})),
@@ -234,10 +301,44 @@ mod tests {
             files_control: LaneControl::new(mpsc::channel(1).0).0,
             bulk,
             rtt_us,
+            rtt_min_us,
             processor,
             images: Arc::default(),
+            notices: HostNotifier::new(hi),
         });
         (session, theirs)
+    }
+
+    #[tokio::test]
+    async fn notify_host_sends_one_host_notice_per_change() {
+        let processor = Arc::new(Mutex::new(HostInputProcessor::new(Box::new(NoSink))));
+        let (session, theirs) = session(1, processor);
+        session.notify_host(0, false);
+        session.notify_host(1, false);
+        session.notify_host(1, false);
+        session.notify_host(3, false);
+        let mut reader = FrameReader::new(theirs);
+        let mut notices = Vec::new();
+        while notices.len() < 2 {
+            let frame = tokio::time::timeout(std::time::Duration::from_secs(5), reader.recv())
+                .await
+                .unwrap()
+                .unwrap();
+            if let ControlFrame::HostNotice { input_block, .. } = frame {
+                notices.push(input_block);
+            }
+        }
+        assert_eq!(notices, [1, 3]);
+        session.notify_host(3, false);
+        session.closed.close();
+        while let Ok(Ok(frame)) =
+            tokio::time::timeout(std::time::Duration::from_secs(5), reader.recv()).await
+        {
+            assert!(
+                !matches!(frame, ControlFrame::HostNotice { .. }),
+                "a repeat was sent"
+            );
+        }
     }
 
     #[tokio::test]

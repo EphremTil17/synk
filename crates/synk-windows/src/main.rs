@@ -5,12 +5,15 @@
 mod autostart;
 mod clipboard;
 mod commands;
+mod crash;
 mod daemon;
 mod files;
+mod firewall;
 mod notify;
 mod shell;
 mod single_instance;
 mod tray;
+mod update;
 
 use std::ffi::OsString;
 use std::fmt::Write;
@@ -27,7 +30,7 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{MessageBoxW, MB_ICONERROR, MB_
 use daemon::server::spawn_daemon_loops;
 use daemon::{DaemonState, Dirs};
 use notify::NativeNotifier;
-use single_instance::{long_path, Request, SingleInstanceGuard};
+use single_instance::{long_path, QuitOutcome, Request, SingleInstanceGuard};
 
 /// What the error box says when Synk cannot start.
 fn startup_failure_text(problem: &str, log_dir: Option<&Path>) -> String {
@@ -56,12 +59,20 @@ fn startup_failed(problem: &str, log_dir: Option<&Path>) -> ! {
     std::process::exit(1)
 }
 
-/// What Synk was started with: `--minimized` (the login start), `--send <paths...>` (Explorer's
-/// Send to, which appends the selected paths). Relative paths are made absolute here, against this
-/// launch's working directory, before they go to a Synk that may run elsewhere.
+/// What Synk was started with: `--minimized` (the login start), `--quit` (ask any running Synk to
+/// exit cleanly and exit at once), `--update-failed[=<version>]` (restarted by a failed silent
+/// installer so the update banner reports `failed`), `--send <paths...>` (Explorer's Send to,
+/// which appends the selected paths). Relative paths are made absolute here, against this launch's
+/// working directory, before they go to a Synk that may run elsewhere.
 #[derive(Debug, Default, PartialEq, Eq)]
 struct Args {
     minimized: bool,
+    quit: bool,
+    /// Optional output path for `--quit --write-paths=<file>` used by setup to list running copies.
+    write_paths: Option<PathBuf>,
+    /// `Some(version)` when started with `--update-failed=<version>`, or `Some("")` for bare
+    /// `--update-failed`.
+    update_failed: Option<String>,
     send: Option<Vec<PathBuf>>,
 }
 
@@ -72,6 +83,19 @@ impl Args {
         while let Some(arg) = args.next() {
             if arg == "--minimized" {
                 parsed.minimized = true;
+            } else if arg == "--quit" {
+                parsed.quit = true;
+            } else if let Some(path) = arg.to_str().and_then(|s| s.strip_prefix("--write-paths=")) {
+                if !path.is_empty() {
+                    parsed.write_paths = Some(PathBuf::from(path));
+                }
+            } else if arg == "--update-failed" {
+                parsed.update_failed = Some(String::new());
+            } else if let Some(ver) = arg
+                .to_str()
+                .and_then(|s| s.strip_prefix("--update-failed="))
+            {
+                parsed.update_failed = Some(ver.to_owned());
             } else if arg == shell::SEND_ARG {
                 parsed.send = Some(
                     args.by_ref()
@@ -83,9 +107,12 @@ impl Args {
         parsed
     }
 
-    /// What a running Synk is asked to do: send the paths, show the window, or (the silent login
-    /// start) nothing.
+    /// What a running Synk is asked to do: quit, send the paths, show the window, or (the silent
+    /// login start) nothing.
     fn request(&self) -> Option<Request> {
+        if self.quit {
+            return Some(Request::Quit);
+        }
         match &self.send {
             Some(paths) => Some(Request::Send(paths.clone())),
             None if self.minimized => None,
@@ -94,8 +121,31 @@ impl Args {
     }
 }
 
+/// Exit code for `synk-windows.exe --quit`: 0 when no Synk ran or the running instance
+/// acknowledged the quit request; non-zero when a running instance did not answer in time.
+const fn quit_exit_code(outcome: QuitOutcome) -> i32 {
+    match outcome {
+        QuitOutcome::NotRunning | QuitOutcome::Delivered => 0,
+        QuitOutcome::NoAnswer => 1,
+    }
+}
+
 fn main() {
-    let args = Args::parse(std::env::args_os().skip(1));
+    let raw_args: Vec<OsString> = std::env::args_os().skip(1).collect();
+    if let Some(code) = firewall::maybe_run_elevated(&raw_args) {
+        std::process::exit(code);
+    }
+    let args = Args::parse(raw_args);
+    if args.quit {
+        if let Some(dest) = &args.write_paths {
+            single_instance::write_running_synk_paths(dest);
+        }
+        let code = quit_exit_code(single_instance::request_quit());
+        if code != 0 {
+            std::process::exit(code);
+        }
+        return;
+    }
     // A Send to launch that becomes Synk itself starts in the tray; notifications tell the rest.
     let start_minimized = args.minimized || args.send.is_some();
 
@@ -114,9 +164,15 @@ fn main() {
     // store set aside are logged too. The logger starts at the default level.
     let legacy_move = dirs.migrate_legacy();
     init_logging_with_file(&LogConfig::default(), Some(dirs.log_file()));
+    crash::install(dirs.log_file());
     legacy_move.log();
     let send_to = dirs.send_to.clone();
-    let state = DaemonState::with_dirs(dirs.data, dirs.save_root).unwrap_or_else(|err| {
+    let state = DaemonState::with_dirs_and_failed_update(
+        dirs.data,
+        dirs.save_root,
+        args.update_failed.as_deref(),
+    )
+    .unwrap_or_else(|err| {
         error!(error = %err, "could not load the Synk data");
         startup_failed(
             &format!("Its data could not be loaded: {err}"),
@@ -155,8 +211,33 @@ fn main() {
     let initial_send = args.send.unwrap_or_default();
     let pipe = instance_guard.pipe().to_owned();
 
-    let app = tauri::Builder::default()
+    let builder = tauri::Builder::default()
         .manage(state)
+        .invoke_handler(tauri::generate_handler![
+            commands::get_snapshot,
+            commands::update_settings,
+            commands::set_pairing_mode,
+            commands::respond_pairing,
+            commands::remove_peer,
+            commands::set_autostart,
+            commands::open_downloads_folder,
+            commands::export_bug_report,
+            commands::send_paths,
+            commands::pick_and_send,
+            commands::transfer_action,
+            commands::delete_transfers,
+            commands::clear_transfers,
+            commands::clear_activity,
+            commands::dismiss_crash_notice,
+            commands::fix_firewall_rule,
+            commands::open_network_settings,
+            commands::open_link,
+            commands::pick_save_dir,
+            commands::reset_save_dir,
+            commands::update_install,
+            commands::update_dismiss,
+        ]);
+    let app = builder
         .setup(move |app| {
             daemon_state.attach_app_handle(app.handle().clone());
             // Before anything can send: a hand-off's "Will send ..." must be shown too.
@@ -183,6 +264,11 @@ fn main() {
                         warn!(error = %err, "could not send what Explorer passed");
                     }
                 }
+                Request::Quit => {
+                    info!("received --quit hand-off request; exiting");
+                    let app = handle.clone();
+                    let _ = handle.run_on_main_thread(move || app.exit(0));
+                }
             });
             if let Err(err) = served {
                 warn!(error = %err, "could not open the hand-off pipe; later launches cannot reach Synk");
@@ -195,23 +281,6 @@ fn main() {
             }
             Ok(())
         })
-        .invoke_handler(tauri::generate_handler![
-            commands::get_snapshot,
-            commands::update_settings,
-            commands::set_pairing_mode,
-            commands::respond_pairing,
-            commands::remove_peer,
-            commands::set_autostart,
-            commands::open_downloads_folder,
-            commands::export_bug_report,
-            commands::send_paths,
-            commands::pick_and_send,
-            commands::transfer_action,
-            commands::delete_transfers,
-            commands::clear_transfers,
-            commands::pick_save_dir,
-            commands::reset_save_dir,
-        ])
         .build(tauri::generate_context!())
         .unwrap_or_else(|err| {
             error!(error = %err, "could not build the Synk application");
@@ -241,6 +310,20 @@ mod tests {
         let parse = |args: &[&str]| Args::parse(args.iter().map(OsString::from));
         assert_eq!(parse(&[]).request(), Some(Request::Show));
         assert_eq!(parse(&["--minimized"]).request(), None);
+        assert_eq!(parse(&["--quit"]).request(), Some(Request::Quit));
+        assert!(parse(&["--quit"]).quit);
+        assert_eq!(
+            parse(&["--quit", r"--write-paths=C:\tmp\paths.txt"]).write_paths,
+            Some(PathBuf::from(r"C:\tmp\paths.txt"))
+        );
+        assert_eq!(
+            parse(&["--update-failed=0.5.1"]).update_failed,
+            Some("0.5.1".to_owned())
+        );
+        assert_eq!(
+            parse(&["--update-failed"]).update_failed,
+            Some(String::new())
+        );
         let missing = r"C:\not here\a b.txt";
         let args = parse(&["--send", missing, r"D:\x", r"not here\rel.txt"]);
         let here = std::env::current_dir().unwrap();
@@ -259,11 +342,53 @@ mod tests {
     }
 
     #[test]
+    fn quit_exit_code_is_zero_when_idle_or_delivered_and_nonzero_on_no_answer() {
+        assert_eq!(quit_exit_code(QuitOutcome::NotRunning), 0);
+        assert_eq!(quit_exit_code(QuitOutcome::Delivered), 0);
+        assert_ne!(quit_exit_code(QuitOutcome::NoAnswer), 0);
+    }
+
+    #[test]
     fn the_startup_error_names_the_problem_and_the_log_folder() {
         let text =
             startup_failure_text("Its data could not be loaded.", Some(Path::new("C:\\logs")));
         assert!(text.contains("Its data could not be loaded."));
         assert!(text.contains("C:\\logs"));
         assert!(!startup_failure_text("No folder.", None).contains("log folder"));
+    }
+
+    #[test]
+    fn elevated_firewall_mode_short_circuits_before_daemon_startup() {
+        let mut ran = None;
+        assert_eq!(
+            firewall::dispatch_elevated(
+                &[
+                    OsString::from("--fix-firewall"),
+                    OsString::from("allow-private")
+                ],
+                |action| {
+                    ran = Some(action);
+                    Ok(())
+                }
+            ),
+            Some(0)
+        );
+        assert_eq!(
+            ran,
+            Some(firewall::ElevatedAction::Allow(
+                firewall::TargetProfile::Private
+            ))
+        );
+        assert_eq!(
+            firewall::dispatch_elevated(
+                &[OsString::from("--fix-firewall"), OsString::from("bad")],
+                |_| unreachable!("invalid arguments must not run"),
+            ),
+            Some(2)
+        );
+        assert_eq!(
+            firewall::dispatch_elevated(&[OsString::from("--minimized")], |_| unreachable!()),
+            None
+        );
     }
 }

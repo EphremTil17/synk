@@ -10,9 +10,10 @@ use std::time::{Duration, Instant};
 use synk_core::crypto::random_bytes;
 use synk_core::discovery::{DiscoveryBeacon, DiscoverySocket};
 use synk_core::host_input::{HostInputProcessor, InputSink, SendInputSink};
-use synk_core::protocol::{ClipboardTextFrame, ControlFrame, TransferKind};
+use synk_core::protocol::{ClipboardTextFrame, ControlFrame, TransferKind, FEATURE_USER_INITIATED};
 use synk_core::session::{
-    handshake, BulkItem, HandshakeOutcome, LocalInfo, Role, Session, SessionEnd, SessionHandles,
+    handshake, BulkItem, HandshakeOutcome, HostNotifier, LocalInfo, Role, Session, SessionEnd,
+    SessionHandles,
 };
 use synk_core::transfer::{
     for_receiver, for_sender, OnEvent, OutgoingFile, TransferEvent, TransferSender, TransferState,
@@ -25,15 +26,16 @@ use tokio::sync::{mpsc, OwnedSemaphorePermit, Semaphore};
 use tokio::time::{interval, interval_at, MissedTickBehavior};
 use tracing::{debug, error, info, warn};
 
-use super::foreground::{foreground_window, window_is_elevated, ElevatedNotice, ForegroundWatch};
+use super::blocked::{self, block_cause, BlockEpisode, SystemLook, SystemView};
 use super::input::{read_pointer_settings, spawn_input_thread, PointerSettings};
 use super::net::BroadcastTargets;
+use super::network::{self, AdapterWatch};
 use super::pairing::HostPrompt;
-use super::sessions::{ActiveSession, ImageOutbox};
+use super::sessions::{ActiveSession, ImageOutbox, Refusal};
 use super::transfers::{
     spawn_lanes, ClipboardWriter, LaneControl, LaneQueues, SystemClipboard, WorkItem, MB,
 };
-use super::{lock, wifi, DaemonState, Notice};
+use super::{lock, wifi, DaemonState, NetworkReader, Notice};
 use crate::clipboard::monitor::spawn_clipboard_listener;
 use crate::clipboard::{LocalClipboardItem, WindowsClipboard};
 use crate::files::{sweep_partials, volume_of, FreeSpace, PARTIAL_MAX_AGE};
@@ -64,9 +66,6 @@ const SWEEP_EVERY: Duration = Duration::from_hours(1);
 
 const DISCOVERY_INTERVAL: Duration = Duration::from_secs(2);
 
-/// How often a blocked-input notice may reach the activity list.
-const INPUT_BLOCKED_NOTICE_EVERY: Duration = Duration::from_secs(30);
-
 /// How often a connected phone's live figures (RTT, packets) are pushed to the UI: the keepalive
 /// pings, and so the Pongs that update the RTT, come every 2 s. The first push comes sooner, so
 /// the connect-time figures are soon replaced by real ones.
@@ -77,8 +76,18 @@ const TELEMETRY_FIRST: Duration = Duration::from_secs(1);
 /// the image is queued.
 const IMAGE_VERDICT_WAIT: Duration = Duration::from_secs(60);
 
-/// Input that arrived within this long counts as flowing.
-const INPUT_FLOWING: Duration = Duration::from_secs(5);
+/// How often the network facts are read again while the window is visible (a network switched to
+/// Private, or a firewall rule changed elsewhere, raises no event). Never while hidden or
+/// minimized to tray.
+const NETWORK_REFRESH_EVERY: u32 = 5;
+
+/// Whether the administrator helper runs, for `HostNotice.helper_on`: never in 0.5.0 until the
+/// helper package lands.
+const ADMIN_HELPER_ON: bool = false;
+
+/// Input that arrived within this long counts as arriving, for starting a block episode: two
+/// housekeeping ticks, so input that arrives just after a tick is seen at the next one.
+const INPUT_ARRIVING: Duration = Duration::from_secs(2);
 
 /// Where the daemon listens. Production listens on every interface; tests pass loopback addresses
 /// (port 0) and `discovery_port: None`.
@@ -108,8 +117,9 @@ pub(crate) struct Services {
     pub wlan_streaming: bool,
     /// Forward local clipboard changes to the phone.
     pub clipboard_forwarding: bool,
-    /// Watch the window in front for an elevated process.
-    pub watch_foreground: bool,
+    /// Look at the window in front, the input desktop and the lock state, to tell why input is
+    /// blocked.
+    pub watch_input_block: bool,
     /// Where each session's input events go.
     pub input_sink: Box<dyn Fn() -> Box<dyn InputSink> + Send + Sync>,
     /// Where text and images from the phone are written.
@@ -118,6 +128,10 @@ pub(crate) struct Services {
     pub notifier: Arc<dyn Notifier>,
     /// Where the Windows pointer settings come from.
     pub pointer_settings: PointerSettings,
+    /// Where the network facts come from.
+    pub network: NetworkReader,
+    /// Reports changed network interfaces, so the facts are read again.
+    pub watch_adapters: Option<AdapterWatch>,
     /// Threads committing received files, per session.
     pub commit_threads: usize,
     /// Extra time every received chunk takes to write (a slow disk, in tests).
@@ -133,11 +147,13 @@ impl Services {
         Self {
             wlan_streaming: true,
             clipboard_forwarding: true,
-            watch_foreground: true,
+            watch_input_block: true,
             input_sink: Box::new(|| Box::new(SendInputSink)),
             clipboard: Arc::new(SystemClipboard(clipboard)),
             notifier,
             pointer_settings: read_pointer_settings,
+            network: Arc::new(network::read_system),
+            watch_adapters: Some(network::watch_adapters),
             commit_threads: COMMIT_THREADS,
             write_delay: Duration::ZERO,
             free_space: Arc::new(volume_of),
@@ -153,11 +169,13 @@ impl Services {
         Self {
             wlan_streaming: false,
             clipboard_forwarding: false,
-            watch_foreground: false,
+            watch_input_block: false,
             input_sink: Box::new(make_sink),
             clipboard: Arc::new(super::transfers::SanitizeOnly::default()),
             notifier: Arc::new(crate::notify::Silent),
             pointer_settings: super::input::untouched_settings,
+            network: Arc::new(network::NetworkFacts::default),
+            watch_adapters: None,
             commit_threads: COMMIT_THREADS,
             write_delay: Duration::ZERO,
             free_space: Arc::new(volume_of),
@@ -220,6 +238,7 @@ pub(crate) async fn start(
 
     sweep_partials(&state.current_save_root(), PARTIAL_MAX_AGE);
     state.set_notifier(Arc::clone(&services.notifier));
+    state.start_network_watch(Arc::clone(&services.network), services.watch_adapters);
     tokio::spawn(run_transfer_events(Arc::clone(&state)));
 
     if let Some(port) = listen.discovery_port {
@@ -231,7 +250,7 @@ pub(crate) async fn start(
     tokio::spawn(run_housekeeping(
         Arc::clone(&state),
         services.wlan_streaming,
-        services.watch_foreground,
+        services.watch_input_block,
     ));
     tokio::spawn(serve(state, listener, Arc::new(services)));
     Ok(Started {
@@ -271,6 +290,21 @@ fn bind_input(
     }
 }
 
+/// Build the LAN discovery beacon for this tick, or `None` when the UDP input socket is not bound.
+/// Beacons continue while a session is live so a second paired phone can discover the PC instead
+/// of reporting a false network error (TRUTH-7, contract-050 section 7).
+pub(super) fn build_beacon(state: &DaemonState) -> Option<DiscoveryBeacon> {
+    if state.input.port() == 0 {
+        return None;
+    }
+    let cfg = super::read_lock(&state.config);
+    Some(DiscoveryBeacon {
+        device_id: cfg.device.id.clone(),
+        device_name: cfg.device.name.clone(),
+        control_port: cfg.network.control_port,
+    })
+}
+
 async fn run_discovery_broadcaster(state: Arc<DaemonState>, port: u16) {
     let socket = match DiscoverySocket::bind(port) {
         Ok(s) => s,
@@ -286,17 +320,8 @@ async fn run_discovery_broadcaster(state: Arc<DaemonState>, port: u16) {
     ticker.set_missed_tick_behavior(MissedTickBehavior::Delay);
     loop {
         ticker.tick().await;
-        // A host that cannot take input would only advertise itself to phones that must fail.
-        if state.sessions.is_active() || state.input.port() == 0 {
+        let Some(beacon) = build_beacon(&state) else {
             continue;
-        }
-        let beacon = {
-            let cfg = super::read_lock(&state.config);
-            DiscoveryBeacon {
-                device_id: cfg.device.id.clone(),
-                device_name: cfg.device.name.clone(),
-                control_port: cfg.network.control_port,
-            }
         };
         if targets.needs_refresh(Instant::now()) {
             let listed = tokio::task::spawn_blocking(move || super::net::broadcast_targets(port))
@@ -410,6 +435,7 @@ async fn handle_connection(
     remote: SocketAddr,
     handshake_slot: HandshakeSlot,
 ) {
+    let local_ip = tcp.local_addr().map(|a| a.ip().to_canonical()).ok();
     let (stream, outcome) = match establish(&state, tcp).await {
         Ok(established) => established,
         Err(err) => {
@@ -418,7 +444,7 @@ async fn handle_connection(
         }
     };
     drop(handshake_slot);
-    run_session(state, services, stream, outcome, remote.ip()).await;
+    run_session(state, services, stream, outcome, remote.ip(), local_ip).await;
 }
 
 /// TLS accept, then the shared handshake (Hello exchange, SAS when needed), then pin if paired.
@@ -447,6 +473,7 @@ async fn establish(
             device_id: cfg.device.id.clone(),
             device_name: cfg.device.name.clone(),
             udp_port: state.input.port(),
+            features: 0,
         }
     };
     let prompt = HostPrompt {
@@ -508,9 +535,9 @@ fn report_handshake_failure(state: &DaemonState, remote: SocketAddr, err: &SynkE
             }
         }
         SynkError::PeerMismatch => {
-            if state.notice_due(Notice::UntrustedDevice) {
+            if state.refusal_due(remote.ip()) {
                 info!(%remote, "refused a device that is not paired");
-                state.push_activity("error", "Rejected an untrusted device");
+                state.push_activity("error", refusal_summary(remote.ip()));
             } else {
                 debug!(%remote, "refused a device that is not paired");
             }
@@ -518,6 +545,11 @@ fn report_handshake_failure(state: &DaemonState, remote: SocketAddr, err: &SynkE
         SynkError::HandshakeRejected => debug!(%remote, "the peer rejected this PC"),
         _ => debug!(%remote, error = %err, "connection ended before the handshake finished"),
     }
+}
+
+/// The activity entry for a device refused because it is not paired and pairing mode is off.
+pub(super) fn refusal_summary(ip: IpAddr) -> String {
+    format!("Refused a device that isn't paired ({})", ip.to_canonical())
 }
 
 /// Removes a session from every shared place on every way out of `run_session`, including a panic:
@@ -536,10 +568,20 @@ impl SessionGuard {
     fn teardown(&self) -> bool {
         let generation = self.session.generation;
         self.state.input.unpublish(generation);
-        lock(&self.session.processor).release_all();
+        let still_owed = {
+            let mut proc = lock(&self.session.processor);
+            proc.release_all();
+            proc.has_owed_releases()
+        };
+        if still_owed {
+            self.state
+                .input
+                .defer_owed(Arc::clone(&self.session.processor));
+        }
         self.session.closed.close();
         let was_current = self.state.sessions.unregister(generation);
         if was_current {
+            self.state.clear_input_block();
             self.state.notify_ui();
         }
         was_current
@@ -552,26 +594,67 @@ impl Drop for SessionGuard {
     }
 }
 
+/// Turn away a phone whose session was not admitted, before any frame of a session: `HostBusy`
+/// first when another phone has the PC, then a clean close, which the phone reads as the refusal
+/// of a PC that no longer trusts it when nothing came before it.
+async fn refuse(mut stream: MtlsPeerStream, refusal: Refusal, device: String) {
+    match refusal {
+        Refusal::Busy(peer_name) => {
+            let _ = tokio::time::timeout(
+                Duration::from_secs(1),
+                stream.send(&ControlFrame::HostBusy { peer_name }),
+            )
+            .await;
+            debug!(%device, "refused automatic connect: another phone is connected");
+        }
+        Refusal::Removed => {
+            debug!(%device, "refused session: peer was removed during its handshake");
+        }
+    }
+    let _ = tokio::time::timeout(Duration::from_secs(1), stream.shutdown()).await;
+}
+
+#[expect(
+    clippy::significant_drop_tightening,
+    reason = "the admission keeps the registry locked until `install` consumes it, by design"
+)]
 async fn run_session(
     state: Arc<DaemonState>,
     services: Arc<Services>,
     stream: MtlsPeerStream,
     outcome: HandshakeOutcome,
     ip: IpAddr,
+    local_ip: Option<IpAddr>,
 ) {
+    let allow_replace_other =
+        outcome.paired_now || (outcome.peer_features & FEATURE_USER_INITIATED) != 0;
+    let processor = Arc::new(Mutex::new(HostInputProcessor::new((services.input_sink)())));
+    let paired_now = outcome.paired_now;
+    let peer_fp = outcome.peer_fp;
+    // From here to `install` nothing waits: the registry stays locked, so no other session can
+    // register between the checks and this one, and a refused phone gets no `Ping` first.
+    let admission = match state.sessions.admit(&peer_fp, allow_replace_other, || {
+        paired_now || super::read_lock(&state.trust_store).contains(&peer_fp)
+    }) {
+        Ok(admission) => admission,
+        Err(refusal) => {
+            // On its own task: this one may not wait while it holds an `Admission`'s type.
+            tokio::spawn(refuse(stream, refusal, outcome.peer_name));
+            return;
+        }
+    };
+
     let (reader, writer) = stream.into_split();
     let SessionHandles {
         hi,
         bulk,
         mut incoming,
         rtt_us,
+        rtt_min_us,
         mut closed,
     } = Session::start(reader, writer);
 
-    let processor = Arc::new(Mutex::new(HostInputProcessor::new((services.input_sink)())));
-    let generation = state
-        .input
-        .publish(ip, &outcome.udp_key, Arc::clone(&processor));
+    let generation = state.input.reserve_generation();
     let images = Arc::new(ImageOutbox::default());
     let transfers = TransferSender::start(
         bulk.clone(),
@@ -584,18 +667,22 @@ async fn run_session(
         generation,
         device_id: outcome.peer_id,
         device_name: outcome.peer_name,
+        app_version: outcome.peer_app_version,
         ip,
-        peer_fp: outcome.peer_fp,
+        local_ip,
+        peer_fp,
         closed: closed.clone(),
         bulk,
         transfers,
         files_lane,
         files_control,
         rtt_us,
+        rtt_min_us,
         processor,
         images,
+        notices: HostNotifier::new(hi.clone()),
     });
-    let turned_away = state.sessions.register(Arc::clone(&session));
+    let turned_away = admission.install(Arc::clone(&session));
     let guard = SessionGuard {
         state: Arc::clone(&state),
         session: Arc::clone(&session),
@@ -613,13 +700,31 @@ async fn run_session(
             // The same device came back (a Wi-Fi blip): it should reconnect if this ends too.
             loser.closed.close();
         } else {
-            // Another device took over: tell the old one, so it does not reconnect and evict this
-            // one in turn.
-            loser.closed.close_orderly();
+            // Another device took over: send HostBusy and close orderly so the old phone reports
+            // `Disconnected.code = "replaced"` and does not reconnect and evict this one in turn.
+            loser.closed.close_orderly_with(ControlFrame::HostBusy {
+                peer_name: session.device_name.clone(),
+            });
             took_over_from = Some(loser.device_name.clone());
         }
     }
+    if !state.input.publish_for(
+        generation,
+        ip,
+        &outcome.udp_key,
+        Arc::clone(&session.processor),
+    ) {
+        // Only a newer session publishes past this one, and registering it closed this one.
+        debug!(device = %session.device_name, "input slot taken by a newer session");
+    }
     info!(device = %session.device_name, %ip, "session established");
+    let trust_state = Arc::clone(&state);
+    let peer_fp = session.peer_fp;
+    match tokio::task::spawn_blocking(move || trust_state.note_peer_connected(&peer_fp)).await {
+        Ok(Ok(())) => {}
+        Ok(Err(err)) => warn!(error = %err, "could not note when the phone connected"),
+        Err(err) => warn!(error = %err, "trust-store task failed"),
+    }
     let news = match took_over_from {
         Some(old) => format!("{} took over from {old}", session.device_name),
         None => format!("Connected to {}", session.device_name),
@@ -642,6 +747,9 @@ async fn run_session(
         },
     );
     state.on_session_started(&session);
+    if !state.input.enabled() {
+        state.set_input_block(Some(&session), blocked::REMOTE_INPUT_OFF, ADMIN_HELPER_ON);
+    }
     let mut router = Router::default();
 
     let mut telemetry = interval_at(
@@ -894,17 +1002,53 @@ pub(super) async fn forward_item(session: &ActiveSession, item: LocalClipboardIt
 }
 
 /// Once a second: keep the Wi-Fi adapter in streaming mode while input flows (when `wlan_streaming`
-/// is on), and tell the user (rarely) when Windows is refusing injected input or an elevated window
-/// in front is swallowing it (when `watch_foreground` is on).
-async fn run_housekeeping(state: Arc<DaemonState>, wlan_streaming: bool, watch_foreground: bool) {
-    let mut ticker = interval(Duration::from_secs(1));
+/// is on), read the network facts again now and then while the window is visible, and keep
+/// `input_block` current, telling the user once per block episode (the system is looked at only
+/// when `watch_input_block` is on).
+async fn run_housekeeping(state: Arc<DaemonState>, wlan_streaming: bool, watch_input_block: bool) {
+    run_housekeeping_every(
+        state,
+        wlan_streaming,
+        watch_input_block,
+        Duration::from_secs(1),
+    )
+    .await;
+}
+
+pub(super) async fn run_housekeeping_every(
+    state: Arc<DaemonState>,
+    wlan_streaming: bool,
+    watch_input_block: bool,
+    tick_every: Duration,
+) {
+    let mut look = watch_input_block.then(SystemLook::default);
+    run_housekeeping_with(state, wlan_streaming, tick_every, Instant::now, move || {
+        look.as_mut().map_or(SystemView::UNKNOWN, SystemLook::look)
+    })
+    .await;
+}
+
+pub(super) async fn run_housekeeping_with(
+    state: Arc<DaemonState>,
+    wlan_streaming: bool,
+    tick_every: Duration,
+    clock: impl Fn() -> Instant,
+    mut look: impl FnMut() -> SystemView,
+) {
+    let mut ticker = interval(tick_every);
     ticker.set_missed_tick_behavior(MissedTickBehavior::Delay);
     let mut streaming = wlan_streaming.then(wifi::MediaStreaming::default);
-    let mut blocked = BlockedInputNotice::default();
-    let mut foreground = ForegroundWatch::default();
-    let mut elevated_notice = ElevatedNotice::default();
+    let mut blocks = BlockWatch::default();
+    let mut ticks = 0u32;
     loop {
         ticker.tick().await;
+        let now = clock();
+        ticks = ticks.wrapping_add(1);
+        if (ticks.is_multiple_of(NETWORK_REFRESH_EVERY) || state.is_network_stale())
+            && should_refresh_network(&state).await
+        {
+            state.refresh_network();
+        }
 
         let session = state.sessions.current();
         let on = streaming.as_ref().is_some_and(wifi::MediaStreaming::is_on);
@@ -920,57 +1064,139 @@ async fn run_housekeeping(state: Arc<DaemonState>, wlan_streaming: bool, watch_f
             }
         }
 
-        if let Some(session) = session {
-            let failures = lock(&session.processor).failures();
-            if blocked.should_notify(session.generation, failures) {
-                state.push_activity(
-                    "input",
-                    "Windows blocked remote input (the lock screen or a UAC prompt has focus)",
-                );
-            }
-            if watch_foreground {
-                let elevated = foreground.is_elevated(foreground_window(), window_is_elevated);
-                let flowing = state
-                    .input
-                    .since_last_input()
-                    .is_some_and(|since| since < INPUT_FLOWING);
-                if elevated_notice.should_notify(elevated, flowing) {
-                    warn!("input is blocked while an administrator window is in front");
-                    state.push_activity(
-                        "input",
-                        "Input is blocked while an administrator window is in front",
-                    );
-                }
-            }
+        let Some(session) = session else {
+            blocks.reset();
+            state.set_input_block(None, blocked::FLOWS, ADMIN_HELPER_ON);
+            continue;
+        };
+        if !state.input.enabled() {
+            blocks.reset();
+            state.set_input_block(Some(&session), blocked::REMOTE_INPUT_OFF, ADMIN_HELPER_ON);
+            continue;
         }
+        let (failures, processor_blocked) = {
+            let processor = lock(&session.processor);
+            (processor.failures(), processor.is_blocked())
+        };
+        let arriving = state
+            .input
+            .since_last_input()
+            .is_some_and(|since| since < INPUT_ARRIVING);
+        let view = if arriving || blocks.is_active() {
+            look()
+        } else {
+            SystemView::UNKNOWN
+        };
+        let (value, started) = blocks.decide_at(
+            session.generation,
+            failures,
+            processor_blocked,
+            view,
+            arriving,
+            now,
+        );
+        if let Some(value) = started {
+            report_block(&state, value);
+        }
+        state.set_input_block(Some(&session), value, ADMIN_HELPER_ON);
     }
 }
 
-/// Decides when a growing count of refused `SendInput` batches deserves an activity entry.
-#[derive(Default)]
-struct BlockedInputNotice {
-    generation: u64,
-    reported: u64,
-    last: Option<Instant>,
+/// Only query Tauri's UI thread when the `"main"` window actually exists; run `window_visible`
+/// on the blocking pool so the UI loop cannot stall a Tokio worker.
+async fn should_refresh_network(state: &Arc<DaemonState>) -> bool {
+    if !state.window_open() {
+        return false;
+    }
+    let state = Arc::clone(state);
+    tokio::task::spawn_blocking(move || state.window_visible())
+        .await
+        .unwrap_or(false)
 }
 
-impl BlockedInputNotice {
-    fn should_notify(&mut self, generation: u64, failures: u64) -> bool {
+/// The one notice of a block episode: a warn line, a Windows notification and an activity entry.
+pub(super) fn report_block(state: &DaemonState, value: u8) {
+    warn!(input_block = value, "Windows is blocking injected input");
+    state.notifier().say(blocked::notification(value));
+    state.push_activity("input", blocked::activity(value));
+}
+
+/// How long a detector-A-only blocked episode lasts with no further input before ending.
+const DETECTOR_A_IDLE_END: Duration = Duration::from_secs(30);
+
+/// The current session's blocked-input state, decided once a second.
+#[derive(Default)]
+pub(super) struct BlockWatch {
+    generation: u64,
+    /// Refused `SendInput` batches counted at the last look.
+    failures: u64,
+    /// When detector A last saw a refused batch that has not yet been followed by an accepted one.
+    last_refusal: Option<Instant>,
+    episode: BlockEpisode,
+}
+
+impl BlockWatch {
+    /// Decide the `input_block` value for session `generation` from its count of refused batches
+    /// (detector A: stays active after a refusal while `processor_blocked` holds, ending when a
+    /// batch is accepted or after `DETECTOR_A_IDLE_END` with no further refusals), what the system
+    /// shows and whether input is arriving. Also returns the value when a new episode starts.
+    #[cfg(test)]
+    pub(super) fn decide(
+        &mut self,
+        generation: u64,
+        failures: u64,
+        processor_blocked: bool,
+        view: SystemView,
+        arriving: bool,
+    ) -> (u8, Option<u8>) {
+        self.decide_at(
+            generation,
+            failures,
+            processor_blocked,
+            view,
+            arriving,
+            Instant::now(),
+        )
+    }
+
+    pub(super) fn decide_at(
+        &mut self,
+        generation: u64,
+        failures: u64,
+        processor_blocked: bool,
+        view: SystemView,
+        arriving: bool,
+        now: Instant,
+    ) -> (u8, Option<u8>) {
         if generation != self.generation {
             *self = Self {
                 generation,
                 ..Self::default()
             };
         }
-        let due = self
-            .last
-            .is_none_or(|at| at.elapsed() >= INPUT_BLOCKED_NOTICE_EVERY);
-        if failures > self.reported && due {
-            self.reported = failures;
-            self.last = Some(Instant::now());
-            return true;
+        if !processor_blocked {
+            self.last_refusal = None;
+        } else if failures > self.failures {
+            self.last_refusal = Some(now);
+        } else if self
+            .last_refusal
+            .is_some_and(|at| now.saturating_duration_since(at) >= DETECTOR_A_IDLE_END)
+        {
+            self.last_refusal = None;
         }
-        false
+        self.failures = failures;
+        let refused = self.last_refusal.is_some();
+        let started = self.episode.update(block_cause(refused, view), arriving);
+        (self.episode.value(), started)
+    }
+
+    const fn is_active(&self) -> bool {
+        self.episode.value() != blocked::FLOWS
+    }
+
+    const fn reset(&mut self) {
+        self.last_refusal = None;
+        self.episode.reset();
     }
 }
 
@@ -978,16 +1204,157 @@ impl BlockedInputNotice {
 mod tests {
     use super::*;
 
+    /// AC-17 (PCD-6): alternating refused batches and 2 s pauses stay one episode (one
+    /// notification and one activity entry); an accepted batch ends it, and 30 s with no input
+    /// also ends it.
     #[test]
-    fn blocked_input_notices_are_rate_limited_per_session() {
-        let mut notice = BlockedInputNotice::default();
-        assert!(!notice.should_notify(1, 0));
-        assert!(notice.should_notify(1, 3));
-        assert!(
-            !notice.should_notify(1, 9),
-            "second notice inside the window"
+    fn pauses_in_typing_keep_one_blocked_episode_until_accepted_or_thirty_seconds_idle() {
+        use crate::notify::Notifier;
+
+        #[derive(Default)]
+        struct CountingNotifier(Mutex<Vec<String>>);
+        impl Notifier for CountingNotifier {
+            fn received(&self, _: crate::notify::Received) {}
+
+            fn say(&self, message: &str) {
+                lock(&self.0).push(message.to_owned());
+            }
+        }
+
+        let dir = std::env::temp_dir().join(format!("synk-pcd6-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let state = DaemonState::with_dirs(dir.join("data"), dir.join("downloads")).unwrap();
+        let notifier = Arc::new(CountingNotifier::default());
+        state.set_notifier(Arc::clone(&notifier) as Arc<dyn Notifier>);
+
+        let mut watch = BlockWatch::default();
+        let none = SystemView::UNKNOWN;
+        let t0 = Instant::now();
+        let secs = Duration::from_secs;
+
+        // 10 rounds of (refused batch, 2 s pause) within 30 s -> one episode, one notice/activity.
+        let mut failures = 0u64;
+        for round in 0..10u64 {
+            let t_refuse = t0 + secs(round * 3);
+            failures += 1;
+            let (val, started) = watch.decide_at(1, failures, true, none, true, t_refuse);
+            assert_eq!(val, 2, "round {round} refused");
+            if let Some(v) = started {
+                report_block(&state, v);
+            }
+            for pause in 1..=2u64 {
+                let (val, started) =
+                    watch.decide_at(1, failures, true, none, false, t_refuse + secs(pause));
+                assert_eq!(
+                    (val, started),
+                    (2, None),
+                    "round {round} pause +{pause}s must stay in same episode"
+                );
+            }
+        }
+        assert_eq!(
+            lock(&notifier.0).len(),
+            1,
+            "ten bursts with 2 s pauses must raise exactly one notification"
         );
-        assert!(notice.should_notify(2, 1), "a new session starts afresh");
+        assert_eq!(
+            state.snapshot().recent_activity.len(),
+            1,
+            "ten bursts with 2 s pauses must add exactly one activity entry"
+        );
+
+        // An accepted batch ends the episode immediately.
+        assert_eq!(
+            watch.decide_at(1, failures, false, none, true, t0 + secs(31)),
+            (0, None),
+            "accepted batch ends episode"
+        );
+
+        // A later refusal starts a new episode, and 30 s with no input ends it.
+        failures += 1;
+        let t_second = t0 + secs(35);
+        assert_eq!(
+            watch.decide_at(1, failures, true, none, true, t_second),
+            (2, Some(2))
+        );
+        assert_eq!(
+            watch.decide_at(1, failures, true, none, false, t_second + secs(29)),
+            (2, None),
+            "still active at 29 s idle"
+        );
+        assert_eq!(
+            watch.decide_at(1, failures, true, none, false, t_second + secs(30)),
+            (0, None),
+            "30 s with no input ends the episode"
+        );
+        // After 30 s idle, a subsequent refusal starts a fresh episode.
+        failures += 1;
+        assert_eq!(
+            watch.decide_at(1, failures, true, none, true, t_second + secs(31)),
+            (2, Some(2))
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// P4: detector A alone (refusals on an unknown desktop) stays one episode across short pauses
+    /// and clears when a flush is accepted or after 30 s with no input.
+    #[test]
+    fn refusals_make_one_episode_that_ends_when_accepted_or_idle() {
+        let mut watch = BlockWatch::default();
+        let none = SystemView::UNKNOWN;
+        let t = Instant::now();
+        let secs = Duration::from_secs;
+        assert_eq!(watch.decide_at(1, 0, false, none, true, t), (0, None));
+        assert_eq!(
+            watch.decide_at(1, 40, true, none, true, t + secs(1)),
+            (2, Some(2))
+        );
+        assert_eq!(
+            watch.decide_at(1, 90, true, none, true, t + secs(2)),
+            (2, None),
+            "same episode"
+        );
+        assert_eq!(
+            watch.decide_at(1, 90, true, none, false, t + secs(4)),
+            (2, None),
+            "a short pause stays in the same episode"
+        );
+        assert_eq!(
+            watch.decide_at(1, 95, true, none, true, t + secs(5)),
+            (2, None),
+            "resumed refusals stay in the same episode"
+        );
+        assert_eq!(
+            watch.decide_at(1, 98, false, none, true, t + secs(6)),
+            (0, None),
+            "clears in the same tick once a later flush succeeds"
+        );
+        assert_eq!(
+            watch.decide_at(2, 3, true, none, true, t + secs(7)),
+            (2, Some(2)),
+            "a new session counts from its own zero"
+        );
+    }
+
+    /// P4: an administrator window in front starts an episode only once input arrives, and it
+    /// ends when the window leaves even with no input arriving.
+    #[test]
+    fn a_window_above_synk_blocks_while_it_is_in_front() {
+        let mut watch = BlockWatch::default();
+        let admin = SystemView {
+            outranked: true,
+            desktop: blocked::InputDesktop::User,
+            locked: Some(false),
+        };
+        let clear = SystemView {
+            outranked: false,
+            ..admin
+        };
+        assert_eq!(watch.decide(1, 0, false, admin, false), (0, None));
+        assert_eq!(watch.decide(1, 0, false, admin, true), (1, Some(1)));
+        assert_eq!(watch.decide(1, 0, false, admin, false), (1, None));
+        assert_eq!(watch.decide(1, 0, false, clear, false), (0, None));
     }
 
     #[test]
