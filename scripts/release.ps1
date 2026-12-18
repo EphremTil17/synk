@@ -9,7 +9,9 @@ Cuts a Synk release, or writes the release documents of an existing tag.
      crates/synk-android/app/build.gradle.kts (versionName, and versionCode + 1);
   2. writes docs/changelog/v<version>.md (every commit since the previous tag, grouped by kind,
      from the commit messages) and docs/release-notes/v<version>.md (what's new for people
-     updating, with an "Update both apps" notice when a commit is breaking);
+     updating, with an "Update both apps" notice when PROTOCOL_VERSION in crates/synk-core
+     changed since the previous tag; it stops before changing anything when it cannot read
+     PROTOCOL_VERSION at the previous tag or the new one);
   3. waits while you edit the release notes (skip with -NoPause);
   4. commits "build: Release <version>" and makes the annotated tag v<version> ("Synk v<version>").
 Pushing the tag (git push origin v<version>) starts .github/workflows/release.yml.
@@ -120,10 +122,31 @@ function New-Changelog([string]$Ver, [string]$Date, [string]$Previous, [object[]
     $out.ToString()
 }
 
-function New-ReleaseNotes([string]$Ver, [object[]]$Commits, [bool]$Downloads) {
+function Get-ProtocolVersion([string]$Ref) {
+    $prevPref = $PSNativeCommandUseErrorActionPreference
+    $PSNativeCommandUseErrorActionPreference = $false
+    try {
+        $content = (git show "${Ref}:crates/synk-core/src/protocol/mod.rs" 2>$null) | Out-String
+        if ($LASTEXITCODE -ne 0) { $global:LASTEXITCODE = 0; throw "Could not read ${Ref}:crates/synk-core/src/protocol/mod.rs to compare PROTOCOL_VERSION" }
+    } finally {
+        $PSNativeCommandUseErrorActionPreference = $prevPref
+    }
+    $m = [regex]::Match($content, '(?m)^\s*pub\s+const\s+PROTOCOL_VERSION\s*:\s*u8\s*=\s*(\d+)\s*;')
+    if (-not $m.Success) { throw "Could not find PROTOCOL_VERSION in ${Ref}:crates/synk-core/src/protocol/mod.rs" }
+    [int]$m.Groups[1].Value
+}
+
+function Test-ProtocolChanged([string]$Previous, [string]$NewRef) {
+    if (-not $Previous) { return $false }
+    $oldVer = Get-ProtocolVersion $Previous
+    $newVer = Get-ProtocolVersion $NewRef
+    return $oldVer -ne $newVer
+}
+
+function New-ReleaseNotes([string]$Ver, [object[]]$Commits, [bool]$Downloads, [bool]$ProtocolChanged) {
     $out = [Text.StringBuilder]::new()
     [void]$out.AppendLine("# Synk $Ver")
-    if ($Commits | Where-Object Breaking) {
+    if ($ProtocolChanged) {
         [void]$out.AppendLine().AppendLine("**Update both apps.** Synk $Ver changes how the PC and the phone talk to each other, so it connects only to Synk $Ver on the other side: install the new Windows app and the new Android app together.")
     }
     $lists = [ordered]@{
@@ -138,7 +161,7 @@ function New-ReleaseNotes([string]$Ver, [object[]]$Commits, [bool]$Downloads) {
     }
     if ($Downloads) {
         [void]$out.AppendLine().AppendLine("## Install").AppendLine()
-        [void]$out.AppendLine("- Windows: download ``Synk-$Ver-windows-x64.zip``, unzip it and run ``synk-windows.exe``.")
+        [void]$out.AppendLine("- Windows: run ``Synk-$Ver-setup.exe`` to install or update Synk.")
         [void]$out.AppendLine("- Android: open ``Synk-$Ver-android-arm64.apk`` on the phone to install it.")
         [void]$out.AppendLine().AppendLine("Every change is listed in ``Synk-$Ver-changelog.md``.")
     }
@@ -160,8 +183,9 @@ if ($PSCmdlet.ParameterSetName -eq "Docs") {
     $ver = $DocsFor.TrimStart("v")
     $date = (git log -1 --format=%cs $DocsFor).Trim()
     $commits = @(Get-Commits $range)
+    $protocolChanged = Test-ProtocolChanged $previous $DocsFor
     Write-Text "docs/changelog/$DocsFor.md" (New-Changelog $ver $date $previous $commits)
-    Write-Text "docs/release-notes/$DocsFor.md" (New-ReleaseNotes $ver $commits $false)
+    Write-Text "docs/release-notes/$DocsFor.md" (New-ReleaseNotes $ver $commits $false $protocolChanged)
     Write-Host "Wrote docs/changelog/$DocsFor.md and docs/release-notes/$DocsFor.md from $($commits.Count) commit(s)"
     return
 }
@@ -175,6 +199,7 @@ $PSNativeCommandUseErrorActionPreference = $true
 $range = if ($previous) { "$previous..HEAD" } else { "HEAD" }
 $commits = @(Get-Commits $range)
 if ($commits.Count -eq 0) { throw "No commits since $previous." }
+$protocolChanged = Test-ProtocolChanged $previous "HEAD"
 
 $current = [regex]::Match([IO.File]::ReadAllText((Join-Path $repo $cargoToml)), '(?m)^version = "(.+)"$').Groups[1].Value
 if ([version]$Version -le [version]$current) { throw "Version $Version is not above the current $current." }
@@ -193,7 +218,7 @@ cargo update --workspace --offline --quiet
 $changelog = "docs/changelog/$tag.md"
 $notes = "docs/release-notes/$tag.md"
 Write-Text $changelog (New-Changelog $Version (Get-Date -Format "yyyy-MM-dd") $previous $commits)
-Write-Text $notes (New-ReleaseNotes $Version $commits $true)
+Write-Text $notes (New-ReleaseNotes $Version $commits $true $protocolChanged)
 Write-Host "Synk $Version`: $($commits.Count) commit(s) since $(if ($previous) { $previous } else { 'the start' }); Android version code $code."
 Write-Host "Wrote $changelog and $notes."
 

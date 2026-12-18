@@ -21,6 +21,8 @@ $env:PATH = "$repoRoot\.toolchain\cargo-bin\bin;$jdkDir\bin;$env:PATH"
 $variant = if ($Debug) { "debug" } else { "release" }
 
 Write-Host "[1/2] Building libsynk_ffi.so (arm64-v8a release)..." -ForegroundColor Cyan
+# The library gets a build id, which Android prints in a native crash.
+$env:CARGO_TARGET_AARCH64_LINUX_ANDROID_RUSTFLAGS = "-C link-arg=-Wl,--build-id=sha1"
 cargo ndk -t arm64-v8a -P 30 -o "crates\synk-android\app\src\main\jniLibs" build -p synk-ffi --release
 if ($LASTEXITCODE -ne 0) { Pop-Location; exit $LASTEXITCODE }
 

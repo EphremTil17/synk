@@ -75,7 +75,12 @@ todo = "warn"
 print_stdout = "warn"
 print_stderr = "warn"
 
+# Release builds keep line tables, so a crash address resolves to file and line, and keep them out
+# of what ships: on Windows they go to `synk_windows.pdb` beside the exe; on Android Gradle strips
+# the copy of libsynk_ffi.so it packs into the APK (`ndkVersion` in app/build.gradle.kts) and the
+# unstripped one stays in `target/`. docs/decoding-crash-reports.md shows how to use them.
 [profile.release]
 lto = "fat"
 codegen-units = 1
-strip = "symbols"
+debug = "line-tables-only"
+strip = "none"

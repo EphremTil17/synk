@@ -1,0 +1,67 @@
+name: Bug report
+description: Something in Synk does not work as it should
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for taking the time. For a security problem, do not open an issue: report it privately (see SECURITY.md).
+  - type: textarea
+    id: what-happened
+    attributes:
+      label: What happened
+      description: What you saw, and what you expected instead.
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: Steps to reproduce
+      description: What to do, one step per line, to see the problem. Say if it happens every time or only sometimes.
+      placeholder: |
+        1. Connect the phone to the PC
+        2. ...
+    validations:
+      required: true
+  - type: input
+    id: version-windows
+    attributes:
+      label: Synk version on the PC
+      description: Shown in Synk under Settings > About, or right-click synk-windows.exe > Properties > Details.
+      placeholder: "0.5.0"
+    validations:
+      required: true
+  - type: input
+    id: version-android
+    attributes:
+      label: Synk version on the phone
+      description: Android Settings > Apps > Synk shows it at the bottom of the page.
+      placeholder: "0.5.0"
+    validations:
+      required: true
+  - type: input
+    id: windows
+    attributes:
+      label: Windows version
+      description: For example "Windows 11 24H2" (Windows Settings > System > About).
+    validations:
+      required: true
+  - type: input
+    id: android
+    attributes:
+      label: Phone and Android version
+      description: For example "Pixel 8, Android 15".
+    validations:
+      required: true
+  - type: textarea
+    id: bug-report
+    attributes:
+      label: Bug report file
+      description: |
+        Right after the problem happens, export a bug report and drag the file here.
+        - On the PC: Settings > Export bug report. It opens the folder with `synk-bug-report.txt` selected.
+        - On the phone: Settings > Share bug report, then send the file to yourself and attach it too.
+
+        The file holds the app's version and its recent log, with IP addresses and keys masked. It never contains clipboard contents, but it does include device names and file names, and issues are public: skim it before attaching.
+    validations:
+      required: false

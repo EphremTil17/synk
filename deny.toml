@@ -1,9 +1,18 @@
 # cargo-deny: every crate Synk ships must be under a license that can be distributed as part of
-# a GPL-3.0-only program, and must come from crates.io. CI runs `cargo deny check licenses sources`.
+# a GPL-3.0-only program, must come from crates.io, and must have no open RustSec advisory.
+# CI runs `cargo deny check licenses sources` and `cargo deny check advisories`.
 
 [graph]
 # The targets Synk ships for: the PC app and the phone's engine.
 targets = ["x86_64-pc-windows-msvc", "aarch64-linux-android"]
+
+[advisories]
+# Any vulnerability or unsound crate in the graph fails the check; unmaintained notices apply only
+# to direct workspace dependencies so deep transitive crates don't break unrelated pushes. An
+# exception is an entry here with the advisory id and the reason it does not apply to Synk:
+# `{ id = "RUSTSEC-0000-0000", reason = "..." }`.
+unmaintained = "workspace"
+ignore = []
 
 [licenses]
 # GPL-3.0 compatible (FSF's list): permissive licenses, Apache-2.0 (GPLv3 only), MPL-2.0 (its

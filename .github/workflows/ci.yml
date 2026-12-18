@@ -1,6 +1,7 @@
 # The checks every push and pull request must pass, the same ones the pre-commit hook runs plus
-# the tests: Rust on Linux (core and the Android engine) and on Windows (the PC app), Kotlin style,
-# unit tests and lint for the Android app, and the dependency license policy (deny.toml).
+# the tests: Rust on Linux (core and the Android engine) and on Windows (the PC app, store build,
+# and Inno Setup installer), OpenSSL update sign/verify with the test key, Kotlin style, unit tests
+# and lint for the Android app, and the dependency policy (licenses and advisories, deny.toml).
 name: CI
 
 on:
@@ -19,12 +20,17 @@ env:
   CARGO_TERM_COLOR: always
   CARGO_INCREMENTAL: "0"
   RUST_BACKTRACE: "1"
+  # The commit under test, for the cargo and Gradle builds to record: a pull request's own last
+  # commit, not the merge commit the run checks out.
+  SYNK_BUILD_COMMIT: ${{ github.event.pull_request.head.sha || github.sha }}
 
 jobs:
   rust-linux:
     name: Rust on Linux (core, Android engine, licenses)
     runs-on: ubuntu-24.04
     timeout-minutes: 30
+    permissions:
+      contents: read
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -49,18 +55,22 @@ jobs:
             exit 1
           fi
           cargo clippy -p synk-ffi --target aarch64-linux-android --locked -- -D warnings
-      - name: Dependency licenses (cargo-deny, deny.toml)
+      - name: Dependency licenses and sources
         run: |
           curl -fsSL --retry 3 -o "$RUNNER_TEMP/cargo-deny.tar.gz" \
             https://github.com/EmbarkStudios/cargo-deny/releases/download/0.22.3/cargo-deny-0.22.3-x86_64-unknown-linux-musl.tar.gz
           echo "f035cdae94653ba549241b4ef9e442b35649e9f7f5c1ee462381571763a9ff8c  $RUNNER_TEMP/cargo-deny.tar.gz" | sha256sum -c -
           tar -xzf "$RUNNER_TEMP/cargo-deny.tar.gz" -C "$RUNNER_TEMP" --strip-components=1
           "$RUNNER_TEMP/cargo-deny" check licenses sources
+      - name: RustSec advisories
+        run: '"$RUNNER_TEMP/cargo-deny" check advisories'
 
   windows:
-    name: Windows app
+    name: Windows app, store build and installer
     runs-on: windows-2025
     timeout-minutes: 40
+    permissions:
+      contents: read
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -70,13 +80,109 @@ jobs:
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
       - name: clippy
         run: cargo clippy --workspace --all-targets --locked -- -D warnings
+      - name: Store build check and clippy
+        run: |
+          cargo check -p synk-windows --features store --locked
+          cargo clippy -p synk-windows --features store --all-targets --locked -- -D warnings
       - name: Tests
         run: cargo test --workspace --locked
+      - name: Store build tests
+        run: cargo test -p synk-windows --features store --locked -- update
+      - name: Build binary for installer script check
+        run: cargo build --locked -p synk-windows
+      - name: Install pinned Inno Setup 6.6.1 (SHA-256 verified)
+        shell: pwsh
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $true
+          $url = "https://github.com/jrsoftware/issrc/releases/download/is-6_6_1/innosetup-6.6.1.exe"
+          $expected = "d243ce440c02705530699554fb9612b9b2bd7a2a90629cdb7f41e66f5faeb91f"
+          $setup = Join-Path $env:RUNNER_TEMP "innosetup-6.6.1.exe"
+          Invoke-WebRequest -Uri $url -OutFile $setup
+          $actual = (Get-FileHash -Path $setup -Algorithm SHA256).Hash.ToLowerInvariant()
+          if ($actual -ne $expected) {
+            Write-Output "::error::Inno Setup SHA-256 mismatch: got $actual, expected $expected"
+            exit 1
+          }
+          $innoDir = Join-Path $env:RUNNER_TEMP "inno"
+          $proc = Start-Process -FilePath $setup -ArgumentList "/VERYSILENT", "/SUPPRESSMSGBOXES", "/NORESTART", "/CURRENTUSER", "/DIR=$innoDir" -Wait -PassThru
+          if ($proc.ExitCode -ne 0) {
+            Write-Output "::error::Inno Setup installer exited with $($proc.ExitCode)"
+            exit 1
+          }
+          $innoDir | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+      - name: Compile Inno Setup installer script
+        shell: pwsh
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $true
+          $buildDir = (Resolve-Path target/debug).Path
+          $outDir = Join-Path $env:RUNNER_TEMP "inno-out"
+          New-Item -ItemType Directory -Force $outDir | Out-Null
+          ISCC.exe "/DMyAppVersion=0.0.0" "/DBuildDir=$buildDir" "/DOutputDir=$outDir" installer/synk.iss
+
+  update-signing:
+    name: Update signing round trip (test key)
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Run release.yml sign and verify steps with test key
+        run: |
+          set -eu
+          workdir=$(mktemp -d "${RUNNER_TEMP:-/tmp}/synk-ci-sign.XXXXXX")
+          trap 'rm -rf "$workdir"' EXIT
+          python3 - "$workdir" <<'PY'
+          import pathlib, sys
+          workdir = pathlib.Path(sys.argv[1])
+          lines = pathlib.Path(".github/workflows/release.yml").read_text(encoding="utf-8").splitlines()
+          def extract(step_name, out_name):
+              out, found, in_run = [], False, False
+              for line in lines:
+                  if line.strip() == f"- name: {step_name}":
+                      found = True
+                      continue
+                  if found and line.startswith("        run: |"):
+                      in_run = True
+                      continue
+                  if in_run:
+                      if line == "" or line.startswith("          "):
+                          out.append(line[10:] if len(line) >= 10 else "")
+                      else:
+                          break
+              assert out, f"missing step {step_name!r} in release.yml"
+              (workdir / out_name).write_text("\n".join(out) + "\n", encoding="utf-8", newline="\n")
+          extract("Sign installer with OpenSSL 3", "sign.sh")
+          extract("Verify signature against committed public key", "verify.sh")
+          PY
+
+          mkdir -p "$workdir/dist"
+          version="0.5.1"
+          printf 'MZ-ci-stand-in-installer' > "$workdir/dist/Synk-$version-setup.exe"
+          test_pem=$(cat crates/synk-windows/tests/test-update-key.pem)
+          test_pub_hex=$(openssl pkey -in crates/synk-windows/tests/test-update-key.pem -pubout -outform DER | od -An -tx1 | tr -d ' \n' | tail -c 64)
+
+          # 1. Run release.yml's exact sign and verify steps with the test key.
+          (cd "$workdir" && VERSION="$version" SYNK_UPDATE_KEY="$test_pem" bash -e ./sign.sh)
+          (cd "$workdir" && VERSION="$version" COMMITTED_PUBKEY_HEX="$test_pub_hex" bash -e ./verify.sh)
+
+          # 2. Prove release.yml's verify step rejects a signature from a different private key.
+          openssl genpkey -algorithm ed25519 -out "$workdir/other.pem"
+          other_pem=$(cat "$workdir/other.pem")
+          (cd "$workdir" && VERSION="$version" SYNK_UPDATE_KEY="$other_pem" bash -e ./sign.sh)
+          if (cd "$workdir" && VERSION="$version" COMMITTED_PUBKEY_HEX="$test_pub_hex" bash -e ./verify.sh >/dev/null 2>&1); then
+            echo "::error::release.yml verify step unexpectedly accepted a signature from another key"
+            exit 1
+          fi
 
   android:
     name: Android app
     runs-on: ubuntu-24.04
     timeout-minutes: 30
+    permissions:
+      contents: read
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:

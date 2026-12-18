@@ -1,0 +1,37 @@
+# Weekly dependency updates, few pull requests: per ecosystem, grouped minor/patch for Gradle and
+# patch updates for Cargo (so 0.x minor bumps each get their own pull request), and one for each
+# major update (those usually need code changes). Fixes for published advisories do not wait for the
+# week; GitHub opens them as security updates.
+version: 2
+updates:
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: weekly
+    commit-message:
+      prefix: ci
+    groups:
+      actions:
+        patterns: ["*"]
+
+  - package-ecosystem: cargo
+    directory: /
+    schedule:
+      interval: weekly
+    commit-message:
+      prefix: build
+    groups:
+      cargo:
+        patterns: ["*"]
+        update-types: ["patch"]
+
+  - package-ecosystem: gradle
+    directory: /crates/synk-android
+    schedule:
+      interval: weekly
+    commit-message:
+      prefix: build
+    groups:
+      gradle:
+        patterns: ["*"]
+        update-types: [minor, patch]

@@ -1,8 +1,10 @@
-# Publishes a GitHub Release for a version tag that scripts/release.ps1 made: the Windows app
-# (zipped), the Android APK signed with the release key from the repository secrets, and the
-# changelog, under the release notes in docs/release-notes/v<version>.md. The app files go up
-# twice: with the version in the name, and as Synk-windows-x64.zip and Synk-android.apk for
-# links to the latest release.
+# Publishes a GitHub Release for a version tag that scripts/release.ps1 made: the per-user Windows
+# installer and its Ed25519 signature, the Android APK signed with the release key from the
+# repository secrets, the symbol files that decode crash reports from exactly these two builds
+# (docs/decoding-crash-reports.md), the changelog and SHA256SUMS, under the release notes in
+# docs/release-notes/v<version>.md. The app files go up twice: with the version in the name, and
+# as Synk-setup.exe (+ .sig) and Synk-android.apk for links to the latest release. The apps carry
+# a build provenance attestation (SECURITY.md, Checking a download).
 name: Release
 
 on:
@@ -19,14 +21,19 @@ permissions:
 env:
   CARGO_TERM_COLOR: always
   CARGO_INCREMENTAL: "0"
+  # The commit the apps are built from, for the cargo and Gradle builds to record.
+  SYNK_BUILD_COMMIT: ${{ github.sha }}
 
 jobs:
   check:
-    name: Tag, versions and notes agree
+    name: Tag, versions, notes and update key agree
     runs-on: ubuntu-24.04
     timeout-minutes: 5
+    permissions:
+      contents: read
     outputs:
       version: ${{ steps.version.outputs.version }}
+      update_public_key_hex: ${{ steps.update_key.outputs.public_key_hex }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -37,6 +44,10 @@ jobs:
           TAG: ${{ github.ref_name }}
         run: |
           version="${TAG#v}"
+          if [ "$TAG" != "v$version" ] || ! printf '%s\n' "$version" | LC_ALL=C grep -Eq '^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$'; then
+            echo "::error::Tag $TAG must be strict vX.Y.Z (no prerelease, build metadata, or leading zeros)"
+            exit 1
+          fi
           cargo=$(sed -n 's/^version = "\(.*\)"$/\1/p' Cargo.toml | head -n 1)
           tauri=$(sed -n 's/^  "version": "\(.*\)",$/\1/p' crates/synk-windows/tauri.conf.json)
           android=$(sed -n 's/^ *versionName = "\(.*\)"$/\1/p' crates/synk-android/app/build.gradle.kts)
@@ -53,12 +64,43 @@ jobs:
             exit 1
           fi
           echo "version=$version" >> "$GITHUB_OUTPUT"
+      - id: update_key
+        name: Check committed update public key is not the test key
+        run: |
+          set -eu
+          key_file="crates/synk-windows/src/update/update-public-key.hex"
+          if [ ! -f "$key_file" ]; then
+            echo "::error::Missing $key_file"
+            exit 1
+          fi
+          byte_len=$(wc -c < "$key_file" | tr -d ' ')
+          if [ "$byte_len" -ne 65 ]; then
+            echo "::error::$key_file must be exactly 64 lowercase hex chars plus one LF newline (got $byte_len bytes)"
+            exit 1
+          fi
+          committed=$(LC_ALL=C grep -E '^[0-9a-f]{64}$' "$key_file" || true)
+          if [ "${#committed}" -ne 64 ] || ! printf '%s\n' "$committed" | cmp -s - "$key_file"; then
+            echo "::error::$key_file must contain exactly 64 lowercase hex chars and a single LF newline"
+            exit 1
+          fi
+          test_key=$(openssl pkey -in crates/synk-windows/tests/test-update-key.pem -pubout -outform DER | od -An -tx1 | tr -d ' \n' | tail -c 64)
+          if [ "${#test_key}" -ne 64 ]; then
+            echo "::error::Could not derive test public key from crates/synk-windows/tests/test-update-key.pem"
+            exit 1
+          fi
+          if [ "$committed" = "$test_key" ]; then
+            echo "::error::Refusing to publish release: $key_file still holds the committed test key"
+            exit 1
+          fi
+          echo "public_key_hex=$committed" >> "$GITHUB_OUTPUT"
 
   windows:
     name: Windows app
     needs: check
     runs-on: windows-2025
     timeout-minutes: 60
+    permissions:
+      contents: read
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -66,18 +108,126 @@ jobs:
       - name: Install the pinned Rust toolchain (rust-toolchain.toml)
         run: rustup toolchain install
       - name: Build
-        run: cargo build --release --locked -p synk-windows
-      - name: Zip the app with its license
+        shell: pwsh
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $true
+          # Paths that rustc records (panic messages in the exe, source files in the PDB) say where
+          # the code is, not where this runner kept it: files of the checkout start at .\crates,
+          # files of a dependency at <crate>-<version>\.
+          $dependency = (cargo metadata --locked --format-version 1 | ConvertFrom-Json).packages.Where({ $_.source }, 'First')[0]
+          $registry = Split-Path (Split-Path $dependency.manifest_path)
+          $env:RUSTFLAGS = "--remap-path-prefix=$env:GITHUB_WORKSPACE=. --remap-path-prefix=$registry="
+          cargo build --release --locked -p synk-windows
+          if (Select-String -Path target/release/synk-windows.exe -SimpleMatch -Quiet -Pattern $registry) {
+            Write-Output "::warning::synk-windows.exe still holds paths under $registry; check the --remap-path-prefix flags of this step"
+          }
+      - name: Install pinned Inno Setup 6.6.1 (SHA-256 verified)
+        shell: pwsh
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $true
+          $url = "https://github.com/jrsoftware/issrc/releases/download/is-6_6_1/innosetup-6.6.1.exe"
+          $expected = "d243ce440c02705530699554fb9612b9b2bd7a2a90629cdb7f41e66f5faeb91f"
+          $setup = Join-Path $env:RUNNER_TEMP "innosetup-6.6.1.exe"
+          Invoke-WebRequest -Uri $url -OutFile $setup
+          $actual = (Get-FileHash -Path $setup -Algorithm SHA256).Hash.ToLowerInvariant()
+          if ($actual -ne $expected) {
+            Write-Output "::error::Inno Setup SHA-256 mismatch: got $actual, expected $expected"
+            exit 1
+          }
+          $innoDir = Join-Path $env:RUNNER_TEMP "inno"
+          $proc = Start-Process -FilePath $setup -ArgumentList "/VERYSILENT", "/SUPPRESSMSGBOXES", "/NORESTART", "/CURRENTUSER", "/DIR=$innoDir" -Wait -PassThru
+          if ($proc.ExitCode -ne 0) {
+            Write-Output "::error::Inno Setup installer exited with $($proc.ExitCode)"
+            exit 1
+          }
+          $innoDir | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+      - name: Package installer and keep symbols (no secrets)
         shell: pwsh
         env:
           VERSION: ${{ needs.check.outputs.version }}
         run: |
+          $PSNativeCommandUseErrorActionPreference = $true
           New-Item -ItemType Directory -Force dist | Out-Null
-          Compress-Archive -Path target/release/synk-windows.exe, LICENSE -DestinationPath "dist/Synk-$env:VERSION-windows-x64.zip"
+          $buildDir = (Resolve-Path target/release).Path
+          $distDir = (Resolve-Path dist).Path
+          ISCC.exe "/DMyAppVersion=$env:VERSION" "/DBuildDir=$buildDir" "/DOutputDir=$distDir" installer/synk.iss
+          # The PDB of this exact exe: the exe names it (synk_windows.pdb) and holds its id.
+          Compress-Archive -Path target/release/synk_windows.pdb -DestinationPath "dist/Synk-$env:VERSION-symbols-windows.zip"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: windows
           path: dist/
+          if-no-files-found: error
+
+  sign:
+    name: Sign Windows installer
+    needs: [check, windows]
+    runs-on: ubuntu-latest
+    environment: release
+    timeout-minutes: 10
+    permissions: {}
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: windows
+          path: dist
+      - name: Sign installer with OpenSSL 3
+        env:
+          VERSION: ${{ needs.check.outputs.version }}
+          SYNK_UPDATE_KEY: ${{ secrets.SYNK_UPDATE_KEY }}
+        run: |
+          set -eu
+          if [ -z "$SYNK_UPDATE_KEY" ]; then
+            echo "::error::Missing environment secret SYNK_UPDATE_KEY in GitHub environment 'release' (see CONTRIBUTING.md, Releases)."
+            exit 1
+          fi
+          installer="dist/Synk-$VERSION-setup.exe"
+          sig_out="dist/Synk-$VERSION-setup.exe.sig"
+          workdir=$(mktemp -d "${RUNNER_TEMP:-/tmp}/synk-sign.XXXXXX")
+          trap 'rm -rf "$workdir"' EXIT
+          chmod 700 "$workdir"
+          key_file="$workdir/update.pem"
+          umask 077
+          printf '%s\n' "$SYNK_UPDATE_KEY" > "$key_file"
+          sha256=$(sha256sum "$installer" | awk '{print tolower($1)}')
+          printf 'synk-update-v1\n%s\n%s\n' "$VERSION" "$sha256" > "$workdir/message.txt"
+          openssl pkeyutl -sign -rawin -inkey "$key_file" -in "$workdir/message.txt" -out "$workdir/sig.raw"
+          openssl base64 -A -in "$workdir/sig.raw" > "$sig_out"
+          printf '\n' >> "$sig_out"
+      - name: Verify signature against committed public key
+        env:
+          VERSION: ${{ needs.check.outputs.version }}
+          COMMITTED_PUBKEY_HEX: ${{ needs.check.outputs.update_public_key_hex }}
+        run: |
+          set -eu
+          installer="dist/Synk-$VERSION-setup.exe"
+          sig_file="dist/Synk-$VERSION-setup.exe.sig"
+          workdir=$(mktemp -d "${RUNNER_TEMP:-/tmp}/synk-verify.XXXXXX")
+          trap 'rm -rf "$workdir"' EXIT
+          sha256=$(sha256sum "$installer" | awk '{print tolower($1)}')
+          printf 'synk-update-v1\n%s\n%s\n' "$VERSION" "$sha256" > "$workdir/message.txt"
+          sig_line=$(tr -d '\r\n' < "$sig_file")
+          if [ "${#sig_line}" -ne 88 ] || [ "$(wc -l < "$sig_file")" -ne 1 ]; then
+            echo "::error::Generated signature $sig_file is not one 88-character base64 line"
+            exit 1
+          fi
+          printf '%s' "$sig_line" | openssl base64 -d -A > "$workdir/sig.raw"
+          der_hex="302a300506032b6570032100$COMMITTED_PUBKEY_HEX"
+          i=0
+          : > "$workdir/pub.der"
+          while [ "$i" -lt "${#der_hex}" ]; do
+            byte=$(printf '%s' "$der_hex" | cut -c $((i + 1))-$((i + 2)))
+            printf '%b' "\\0$(printf '%03o' "0x$byte")" >> "$workdir/pub.der"
+            i=$((i + 2))
+          done
+          if ! openssl pkeyutl -verify -rawin -pubin -keyform DER -inkey "$workdir/pub.der" -in "$workdir/message.txt" -sigfile "$workdir/sig.raw"; then
+            echo "::error::Installer signature failed verification against crates/synk-windows/src/update/update-public-key.hex (secret SYNK_UPDATE_KEY does not match the committed public key)."
+            exit 1
+          fi
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: windows-sig
+          path: dist/Synk-${{ needs.check.outputs.version }}-setup.exe.sig
           if-no-files-found: error
 
   android:
@@ -85,26 +235,11 @@ jobs:
     needs: check
     runs-on: ubuntu-24.04
     timeout-minutes: 60
+    permissions:
+      contents: read
     env:
-      SYNK_KEYSTORE_BASE64: ${{ secrets.SYNK_KEYSTORE_BASE64 }}
-      SYNK_KEYSTORE_PASSWORD: ${{ secrets.SYNK_KEYSTORE_PASSWORD }}
-      SYNK_KEY_ALIAS: ${{ secrets.SYNK_KEY_ALIAS }}
-      SYNK_KEY_PASSWORD: ${{ secrets.SYNK_KEY_PASSWORD }}
-      # Gradle refuses to fall back to the debug key.
-      SYNK_REQUIRE_RELEASE_KEY: "true"
       NDK_VERSION: "27.1.12297006"
     steps:
-      - name: Check the signing secrets
-        run: |
-          missing=""
-          [ -n "$SYNK_KEYSTORE_BASE64" ] || missing="$missing SYNK_KEYSTORE_BASE64"
-          [ -n "$SYNK_KEYSTORE_PASSWORD" ] || missing="$missing SYNK_KEYSTORE_PASSWORD"
-          [ -n "$SYNK_KEY_ALIAS" ] || missing="$missing SYNK_KEY_ALIAS"
-          [ -n "$SYNK_KEY_PASSWORD" ] || missing="$missing SYNK_KEY_PASSWORD"
-          if [ -n "$missing" ]; then
-            echo "::error::Missing repository secrets:$missing. Add them under Settings > Secrets and variables > Actions (see CONTRIBUTING.md, Releases)."
-            exit 1
-          fi
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
@@ -125,10 +260,32 @@ jobs:
       - name: Build the engine (libsynk_ffi.so)
         run: |
           export ANDROID_NDK_HOME="$ANDROID_HOME/ndk/$NDK_VERSION"
+          # Recorded paths say where the code is, not where this runner kept it (see the Windows
+          # job), and the library gets a build id, which Android prints in a native crash.
+          registry=$(cargo metadata --locked --format-version 1 | jq -r '[.packages[] | select(.source != null)][0].manifest_path')
+          registry=$(dirname "$(dirname "$registry")")
+          export RUSTFLAGS="--remap-path-prefix=$GITHUB_WORKSPACE=. --remap-path-prefix=$registry= -C link-arg=-Wl,--build-id=sha1"
           cargo ndk -t arm64-v8a -P 30 -o crates/synk-android/app/src/main/jniLibs build -p synk-ffi --release --locked
       - name: Build the release APK
         working-directory: crates/synk-android
-        run: gradle assembleRelease
+        env:
+          SYNK_KEYSTORE_BASE64: ${{ secrets.SYNK_KEYSTORE_BASE64 }}
+          SYNK_KEYSTORE_PASSWORD: ${{ secrets.SYNK_KEYSTORE_PASSWORD }}
+          SYNK_KEY_ALIAS: ${{ secrets.SYNK_KEY_ALIAS }}
+          SYNK_KEY_PASSWORD: ${{ secrets.SYNK_KEY_PASSWORD }}
+          # Gradle refuses to fall back to the debug key.
+          SYNK_REQUIRE_RELEASE_KEY: "true"
+        run: |
+          missing=""
+          [ -n "$SYNK_KEYSTORE_BASE64" ] || missing="$missing SYNK_KEYSTORE_BASE64"
+          [ -n "$SYNK_KEYSTORE_PASSWORD" ] || missing="$missing SYNK_KEYSTORE_PASSWORD"
+          [ -n "$SYNK_KEY_ALIAS" ] || missing="$missing SYNK_KEY_ALIAS"
+          [ -n "$SYNK_KEY_PASSWORD" ] || missing="$missing SYNK_KEY_PASSWORD"
+          if [ -n "$missing" ]; then
+            echo "::error::Missing repository secrets:$missing. Add them under Settings > Secrets and variables > Actions (see CONTRIBUTING.md, Releases)."
+            exit 1
+          fi
+          gradle assembleRelease
       - name: Check the signature
         env:
           VERSION: ${{ needs.check.outputs.version }}
@@ -142,15 +299,46 @@ jobs:
           fi
           mkdir -p dist
           cp "$apk" "dist/Synk-$VERSION-android-arm64.apk"
+      - name: Keep the symbols of this APK
+        env:
+          VERSION: ${{ needs.check.outputs.version }}
+        run: |
+          bin="$ANDROID_HOME/ndk/$NDK_VERSION/toolchains/llvm/prebuilt/linux-x86_64/bin"
+          mkdir -p symbols shipped
+          cp target/aarch64-linux-android/release/libsynk_ffi.so symbols/
+          cp crates/synk-android/app/build/outputs/mapping/release/mapping.txt symbols/
+          unzip -q -o "dist/Synk-$VERSION-android-arm64.apk" lib/arm64-v8a/libsynk_ffi.so classes.dex -d shipped
+          sh scripts/check-android-symbols.sh "$bin" shipped symbols
+          (cd symbols && zip -q "../dist/Synk-$VERSION-symbols-android.zip" libsynk_ffi.so mapping.txt)
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: android
           path: dist/
           if-no-files-found: error
 
+  attest:
+    name: Attest the apps
+    needs: [check, windows, android]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      id-token: write
+      attestations: write
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          path: dist
+          merge-multiple: true
+      # The unversioned copies the release adds are the same bytes, so this covers them too.
+      - uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-path: |
+            dist/Synk-*-setup.exe
+            dist/Synk-*-android-arm64.apk
+
   publish:
     name: Publish the GitHub Release
-    needs: [check, windows, android]
+    needs: [check, windows, sign, android, attest]
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     permissions:
@@ -172,7 +360,28 @@ jobs:
         run: |
           cp "docs/changelog/v$VERSION.md" "dist/Synk-$VERSION-changelog.md"
           # Unversioned copies, so releases/latest/download/<name> links never change.
-          cp "dist/Synk-$VERSION-windows-x64.zip" dist/Synk-windows-x64.zip
+          cp "dist/Synk-$VERSION-setup.exe" dist/Synk-setup.exe
+          cp "dist/Synk-$VERSION-setup.exe.sig" dist/Synk-setup.exe.sig
           cp "dist/Synk-$VERSION-android-arm64.apk" dist/Synk-android.apk
-          gh release create "$TAG" dist/* --verify-tag \
-            --title "Synk $VERSION" --notes-file "docs/release-notes/v$VERSION.md"
+          # Every file of the release, and SHA256SUMS lists the checksum of each. A file a build
+          # job makes must be named here to be published.
+          assets=(
+            "Synk-$VERSION-setup.exe"
+            "Synk-$VERSION-setup.exe.sig"
+            "Synk-$VERSION-android-arm64.apk"
+            Synk-setup.exe
+            Synk-setup.exe.sig
+            Synk-android.apk
+            "Synk-$VERSION-symbols-windows.zip"
+            "Synk-$VERSION-symbols-android.zip"
+            "Synk-$VERSION-changelog.md"
+          )
+          cd dist
+          unlisted=$(comm -23 <(printf '%s\n' * | sort) <(printf '%s\n' "${assets[@]}" | sort))
+          if [ -n "$unlisted" ]; then
+            echo "::error::Not in the asset list of this step: ${unlisted//$'\n'/, }"
+            exit 1
+          fi
+          sha256sum -- "${assets[@]}" > SHA256SUMS
+          gh release create "$TAG" "${assets[@]}" SHA256SUMS --verify-tag \
+            --title "Synk $VERSION" --notes-file "../docs/release-notes/v$VERSION.md"
