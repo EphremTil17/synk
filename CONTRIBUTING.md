@@ -111,8 +111,9 @@ fix: Show today's activity times in the locale's own format
 
 - Header: `<type>: <Sentence case description of what someone notices>`, under about 100
   characters. Types: `feat`, `fix`, `perf`, `refactor`, `docs`, `test`, `build`, `ci`, `style`,
-  `chore`. Add `!` (`feat!:`) when the change breaks compatibility between the two apps or with
-  older settings: the release notes then tell people to update both apps.
+  `chore`. Add `!` (`feat!:`) when the change breaks compatibility so the changelog groups it
+  under Breaking changes (the "Update both apps" notice in release notes is added automatically
+  when `PROTOCOL_VERSION` in `crates/synk-core` changes from the previous tag).
 - Body: a bold group per part of the project (`**Shared**`, `**Windows Daemon**`,
   `**Windows UI**`, `**Android**`, `**Android Engine**`, `**Infra**`, `**CI**`, `**Docs**`), each
   holding bullets `- <kind> `<file>`: <what changed for the user or caller, and why>`, where kind
@@ -126,8 +127,9 @@ fix: Show today's activity times in the locale's own format
 
 | Job | Checks |
 | --- | --- |
-| Rust on Linux | `cargo fmt --check`; clippy `-D warnings` and tests for `synk-core` and `synk-ffi`; clippy for the phone's target (`aarch64-linux-android`); dependency licenses with `cargo deny check licenses sources` (`deny.toml`) |
-| Windows app | clippy `-D warnings` and `cargo test --workspace` |
+| Rust on Linux | `cargo fmt --check`; clippy `-D warnings` and tests for `synk-core` and `synk-ffi`; clippy for the phone's target (`aarch64-linux-android`); dependency advisories and licenses with `cargo deny check advisories licenses sources` (`deny.toml`) |
+| Windows app | clippy `-D warnings` and `cargo test --workspace`; store build check, clippy and updater stub tests (`--features store`); Inno Setup compilation of `installer/synk.iss` |
+| Update signing | Runs `release.yml`'s OpenSSL 3 `sign` and `verify` steps against a stand-in installer using the committed test key (`crates/synk-windows/tests/test-update-key.pem`) and proves a mismatched key is rejected |
 | Android app | ktlint on all Kotlin; `gradle testDebugUnitTest`; `gradle lintDebug`, which fails on lint errors not listed in `app/lint-baseline.xml` |
 
 New dependencies must be under a GPL-3.0-compatible license on the allow list in `deny.toml`.
@@ -143,20 +145,59 @@ The lint baseline holds the findings the app had when lint joined CI; after fixi
    the last tag, waits while you edit the release notes, then commits `build: Release <version>`
    and makes the annotated tag `v<version>`.
 2. `git push origin main v<version>`. The tag starts `.github/workflows/release.yml`, which builds
-   the Windows app (zipped) and the release APK and publishes a GitHub Release with the release
-   notes as its text and the changelog attached. The apps go up as `Synk-<version>-windows-x64.zip`
-   and `Synk-<version>-android-arm64.apk`, and again as `Synk-windows-x64.zip` and
-   `Synk-android.apk`, so `releases/latest/download/<name>` links never change.
+   the per-user Windows installer (Inno Setup), signs it with the Ed25519 update key, builds the
+   release APK, and publishes a GitHub Release with the release notes as its text and the changelog
+   attached. The apps go up as `Synk-<version>-setup.exe` (+ `.sig`) and
+   `Synk-<version>-android-arm64.apk`, and again as `Synk-setup.exe` (+ `.sig`) and
+   `Synk-android.apk`, so `releases/latest/download/<name>` links never change. Each release also
+   carries the symbol files that decode its crash reports
+   ([docs/decoding-crash-reports.md](docs/decoding-crash-reports.md)), and `SHA256SUMS` and a build
+   provenance attestation to check a download with ([SECURITY.md](SECURITY.md)).
 
-The release workflow signs the APK with the release key from these repository secrets (Settings >
-Secrets and variables > Actions) and stops with an error when any is missing:
+The release workflow signs the Windows installer in an isolated `sign` job (`environment: release`,
+`permissions: {}`, OpenSSL 3 only, no repository code built or executed) and signs the Android APK
+in the single Gradle signing step, stopping with an error when any secret is missing. Store
+`SYNK_UPDATE_KEY` in the GitHub `release` environment (configured with a deployment protection rule
+limiting deployments to `v*` tags) and the Android signing keys in repository secrets (Settings >
+Secrets and variables > Actions):
 
-| Secret | Value |
-| --- | --- |
-| `SYNK_KEYSTORE_BASE64` | the release keystore (`.jks` or PKCS#12), base64-encoded |
-| `SYNK_KEYSTORE_PASSWORD` | the keystore password |
-| `SYNK_KEY_ALIAS` | the key's alias in the keystore |
-| `SYNK_KEY_PASSWORD` | the key's password |
+| Secret | Location | Value |
+| --- | --- | --- |
+| `SYNK_UPDATE_KEY` | Environment `release` (`v*` tags only) | Ed25519 private key in PKCS#8 PEM format (`openssl genpkey -algorithm ed25519`) for Windows updater `.sig` files |
+| `SYNK_KEYSTORE_BASE64` | Repository | the release keystore (`.jks` or PKCS#12), base64-encoded |
+| `SYNK_KEYSTORE_PASSWORD` | Repository | the keystore password |
+| `SYNK_KEY_ALIAS` | Repository | the key's alias in the keystore |
+| `SYNK_KEY_PASSWORD` | Repository | the key's password |
+
+Generate the Windows Ed25519 release key pair once on a trusted machine with OpenSSL 3:
+
+```sh
+openssl genpkey -algorithm ed25519 -out synk-update-key.pem
+openssl pkey -in synk-update-key.pem -pubout -outform DER | od -An -tx1 | tr -d ' \n' | tail -c 64
+```
+
+Commit the 64-character lowercase hex public key (followed by one LF newline) in
+`crates/synk-windows/src/update/update-public-key.hex` (`release.yml` refuses to publish if the
+file is malformed or still holds the test key), and store the PEM private key in `SYNK_UPDATE_KEY`
+inside the `release` environment. Keep an offline backup of the private key; GitHub secrets cannot
+be read back, and you must never regenerate the key for routine releases. If the private key is lost
+or leaks, commit the new public key in `update-public-key.hex` and update `SYNK_UPDATE_KEY` in the
+`release` environment — installed copies trust only the key compiled into them, so existing users
+will need to download and install the new release manually once. The signed message format
+(`synk-update-v1`) is documented in [docs/update-signing.md](docs/update-signing.md). Store builds
+(`--features store`) compile the updater module to a no-op stub with no network code.
+
+To build the Windows installer locally (Inno Setup 6.6.1+):
+
+```powershell
+cargo build --release --locked -p synk-windows
+ISCC.exe /DMyAppVersion=0.5.0 /DBuildDir=..\target\release /DOutputDir=..\dist installer\synk.iss
+```
+
+Note: uninstalling Synk removes the program folder, shortcuts, Start menu and Send to entries, and
+the per-user `Run` startup value. Interactive uninstall asks once whether to remove Synk's Windows
+Firewall rule (running `synk-windows.exe --fix-firewall remove` with administrator permission before
+files are deleted); silent uninstall leaves the firewall rule untouched.
 
 Local release builds use the same key when the same variables are set (`SYNK_KEYSTORE_FILE` may
 point at the keystore instead of `SYNK_KEYSTORE_BASE64`), or from an untracked
