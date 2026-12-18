@@ -72,6 +72,7 @@ impl DiscoveryBeacon {
 
     /// Decode a beacon and the protocol version it was sent with. Any version from 1 up is accepted:
     /// the layout is the same in every version, so the caller decides whether it can talk to that peer.
+    /// Extra bytes after the known fields are ignored.
     pub fn decode(bytes: &[u8]) -> SynkResult<(Self, u8)> {
         if bytes.len() < 8 {
             return Err(SynkError::Protocol("beacon too short".to_string()));
@@ -95,10 +96,9 @@ impl DiscoveryBeacon {
         let name_len = bytes[id_end] as usize;
         let name_start = id_end + 1;
         let name_end = name_start + name_len;
-        if bytes.len() != name_end {
-            return Err(SynkError::Protocol(
-                "truncated or extra bytes in beacon".to_string(),
-            ));
+        // Bytes after the name are a newer peer's additions and are ignored.
+        if bytes.len() < name_end {
+            return Err(SynkError::Protocol("truncated beacon".to_string()));
         }
         let device_name = String::from_utf8(bytes[name_start..name_end].to_vec())
             .map_err(|_| SynkError::Protocol("invalid UTF-8 in beacon device_name".to_string()))?;
@@ -270,13 +270,55 @@ mod tests {
         assert!(encoded(&b).is_err());
     }
 
+    /// The beacon decoder of protocol 3, exact length and all: what a 0.4.0 phone runs.
+    fn decode_v3(bytes: &[u8]) -> Option<(String, String, u16, u8)> {
+        if bytes.len() < 8 || bytes[0..2] != PROTOCOL_MAGIC || bytes[2] == 0 || bytes[3] != 0xD1 {
+            return None;
+        }
+        let id_end = 7 + bytes[6] as usize;
+        let name_end = id_end + 1 + *bytes.get(id_end)? as usize;
+        if bytes.len() != name_end {
+            return None;
+        }
+        Some((
+            String::from_utf8(bytes[7..id_end].to_vec()).ok()?,
+            String::from_utf8(bytes[id_end + 1..name_end].to_vec()).ok()?,
+            u16::from_be_bytes([bytes[4], bytes[5]]),
+            bytes[2],
+        ))
+    }
+
+    #[test]
+    fn a_v4_beacon_keeps_the_v3_layout_so_a_0_4_0_phone_lists_it() {
+        for name in ["pc", "Ünïcode PC", &"n".repeat(64)] {
+            let bytes = encoded(&beacon(name)).unwrap();
+            assert_eq!(
+                decode_v3(&bytes),
+                Some((
+                    "abc123".to_string(),
+                    name.to_string(),
+                    41721,
+                    PROTOCOL_VERSION
+                ))
+            );
+        }
+    }
+
+    #[test]
+    fn bytes_after_the_known_fields_are_ignored() {
+        let good = encoded(&beacon("pc")).unwrap();
+        let mut extra = good.clone();
+        extra.extend_from_slice(&[0, 0xFF, 7]);
+        assert_eq!(
+            DiscoveryBeacon::decode(&extra).unwrap(),
+            DiscoveryBeacon::decode(&good).unwrap()
+        );
+    }
+
     #[test]
     fn decode_stays_strict() {
         let good = encoded(&beacon("pc")).unwrap();
         assert!(DiscoveryBeacon::decode(&good[..good.len() - 1]).is_err());
-        let mut extra = good.clone();
-        extra.push(0);
-        assert!(DiscoveryBeacon::decode(&extra).is_err());
         let mut bad_kind = good.clone();
         bad_kind[3] ^= 1;
         assert!(DiscoveryBeacon::decode(&bad_kind).is_err());

@@ -42,6 +42,13 @@ pub(crate) enum Mode {
     StallBeforeHello,
     /// Handshake like a PC that could not bind its input socket: it announces UDP port 0.
     NoInputPort,
+    /// Like a 0.4.0 PC: accept mTLS, read the phone's v4 Hello header, and close without answering.
+    CloseAfterHelloHeader,
+    /// Refuse automatic connects (features bit 0 clear) with `HostBusy("Pixel A")` and close.
+    BusyAutomatic,
+    /// Pair normally; close a known phone right after the handshake, before any frame, like a PC
+    /// that removed the phone while its handshake was in flight.
+    RefuseKnownAfterHandshake,
 }
 
 /// The host's end of one accepted session.
@@ -75,6 +82,10 @@ pub(crate) struct TestHost {
     pub freeze: Arc<AtomicBool>,
     /// The device id the host announces in its Hello; a test can change it between connections.
     pub device_id: Arc<Mutex<String>>,
+    /// Like a PC's pairing mode: while false, only phones in `trusted` get through TLS.
+    pub pairing_open: Arc<AtomicBool>,
+    /// The phones this host has pinned; a test can clear it to make the host forget them.
+    pub trusted: Arc<Mutex<HashSet<[u8; 32]>>>,
     pub udp: UdpInputReceiver,
     sessions: Mutex<mpsc::UnboundedReceiver<HostSession>>,
 }
@@ -96,8 +107,11 @@ impl TestHost {
         let device_name = name.to_owned();
         let device_id = Arc::new(Mutex::new(format!("host-{name}")));
         let announced_id = Arc::clone(&device_id);
+        let pairing_open = Arc::new(AtomicBool::new(true));
+        let trusted = Arc::new(Mutex::new(HashSet::<[u8; 32]>::new()));
+        let (open, pinned) = (Arc::clone(&pairing_open), Arc::clone(&trusted));
         rt.spawn(async move {
-            let trusted = Arc::new(Mutex::new(HashSet::<[u8; 32]>::new()));
+            let (pairing_open, trusted) = (open, pinned);
             loop {
                 let Ok((tcp, _)) = listener.accept().await else {
                     return;
@@ -109,13 +123,22 @@ impl TestHost {
                     device_name.clone(),
                     Arc::clone(&announced_id),
                 );
+                let trust_mode = if pairing_open.load(Ordering::Relaxed) {
+                    PeerTrustMode::PairingOnly
+                } else {
+                    PeerTrustMode::Pinned(trusted.lock().unwrap().clone())
+                };
                 tokio::spawn(async move {
-                    let cfg = build_server_config(&identity, PeerTrustMode::PairingOnly).unwrap();
+                    let cfg = build_server_config(&identity, trust_mode).unwrap();
                     let Ok(mut stream) = accept_mtls(tcp, cfg).await else {
                         return;
                     };
                     if mode == Mode::StallBeforeHello {
                         std::future::pending::<()>().await;
+                    }
+                    if mode == Mode::CloseAfterHelloHeader {
+                        let _ = stream.recv().await;
+                        return;
                     }
                     let local = LocalInfo {
                         device_id: announced_id.lock().unwrap().clone(),
@@ -125,6 +148,7 @@ impl TestHost {
                         } else {
                             udp_port
                         },
+                        features: 0,
                     };
                     let knows = trusted.lock().unwrap().contains(&stream.peer_fingerprint());
                     let Ok(outcome) = handshake(
@@ -141,6 +165,21 @@ impl TestHost {
                     };
                     if outcome.paired_now {
                         trusted.lock().unwrap().insert(outcome.peer_fp);
+                    } else if mode == Mode::RefuseKnownAfterHandshake {
+                        let _ = stream.shutdown().await;
+                        return;
+                    }
+                    if mode == Mode::BusyAutomatic
+                        && (outcome.peer_features & synk_core::protocol::FEATURE_USER_INITIATED)
+                            == 0
+                    {
+                        let _ = stream
+                            .send(&ControlFrame::HostBusy {
+                                peer_name: "Pixel A".into(),
+                            })
+                            .await;
+                        let _ = stream.shutdown().await;
+                        return;
                     }
                     let (reader, writer) = stream.into_split();
                     let handles = Session::start(reader, writer);
@@ -175,6 +214,8 @@ impl TestHost {
             proxy_port,
             freeze,
             device_id,
+            pairing_open,
+            trusted,
             udp,
             sessions: Mutex::new(rx),
         }

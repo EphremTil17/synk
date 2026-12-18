@@ -205,6 +205,7 @@ mod tests {
         InputState {
             buttons: 1,
             press: [n as u8, 0, 0],
+            modifiers: 0,
             dx: n,
             dy: -n,
             wheel_y: 120,

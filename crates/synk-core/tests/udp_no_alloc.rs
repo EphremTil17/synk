@@ -66,6 +66,7 @@ fn send_open_and_reject_allocate_nothing() {
     let state = InputState {
         buttons: 1,
         press: [1, 0, 0],
+        modifiers: 0,
         dx: 40,
         dy: -40,
         wheel_y: 120,

@@ -60,6 +60,7 @@ pub mod calls {
     use std::sync::{Arc, OnceLock, RwLock};
 
     use synk_core::logging::report::write_bug_report;
+    use synk_core::protocol::MODIFIER_CTRL;
     use tracing::{error, info};
 
     use crate::engine::Engine;
@@ -87,6 +88,8 @@ pub mod calls {
         let data_dir = Path::new(data_dir);
         let _ = DATA_DIR.set(data_dir.to_owned());
         init_logging(data_dir);
+        #[cfg(target_os = "android")]
+        crate::crash::install();
         match Engine::start(data_dir, Path::new(cache_dir), device_name) {
             Ok(engine) => {
                 *slot = Some(Arc::new(engine));
@@ -165,9 +168,9 @@ pub mod calls {
             })
     }
 
-    pub fn connect_host(ip: &str, port: u16, pairing_mode: bool) {
+    pub fn connect_host(ip: &str, port: u16, pairing_mode: bool, user_initiated: bool) {
         if let Some(engine) = engine() {
-            engine.connect(ip, port, pairing_mode);
+            engine.connect_with_intent(ip, port, pairing_mode, user_initiated);
         }
     }
 
@@ -199,11 +202,26 @@ pub mod calls {
 
     #[expect(
         clippy::cast_sign_loss,
-        reason = "JNI passes the unsigned MotionEvent time in a signed `long`; a negative value is never sent"
+        clippy::cast_possible_truncation,
+        reason = "JNI passes the unsigned MotionEvent time in a signed `long`, a negative value is never sent; the modifiers are a bit set of which only defined low bits are kept"
     )]
-    pub fn send_pointer(dx8: i16, dy8: i16, wheel_x: i16, wheel_y: i16, event_nanos: i64) -> bool {
+    pub fn send_pointer(
+        dx8: i16,
+        dy8: i16,
+        wheel_x: i16,
+        wheel_y: i16,
+        event_nanos: i64,
+        modifiers: i32,
+    ) -> bool {
         engine().is_some_and(|engine| {
-            engine.send_pointer(dx8, dy8, wheel_x, wheel_y, event_nanos as u64)
+            engine.send_pointer(
+                dx8,
+                dy8,
+                wheel_x,
+                wheel_y,
+                event_nanos as u64,
+                modifiers as u8 & MODIFIER_CTRL,
+            )
         })
     }
 
@@ -404,10 +422,16 @@ pub extern "system" fn Java_aa_synk_nativebridge_SynkNative_connectHost(
     ip: JString<'_>,
     port: jint,
     pairing_mode: jboolean,
+    user_initiated: jboolean,
 ) {
     guarded("connectHost", (), || {
         if let (Some(ip), Ok(port)) = (read_string(&mut env, &ip), u16::try_from(port)) {
-            calls::connect_host(&ip, port, pairing_mode == JNI_TRUE);
+            calls::connect_host(
+                &ip,
+                port,
+                pairing_mode == JNI_TRUE,
+                user_initiated == JNI_TRUE,
+            );
         }
     });
 }
@@ -464,6 +488,7 @@ pub extern "system" fn Java_aa_synk_nativebridge_SynkNative_sendPointer(
     wheel_x: jshort,
     wheel_y: jshort,
     event_time_nanos: jlong,
+    modifiers: jint,
 ) -> jboolean {
     guarded("sendPointer", JNI_FALSE, || {
         jbool(calls::send_pointer(
@@ -472,6 +497,7 @@ pub extern "system" fn Java_aa_synk_nativebridge_SynkNative_sendPointer(
             wheel_x,
             wheel_y,
             event_time_nanos,
+            modifiers,
         ))
     })
 }
@@ -761,10 +787,10 @@ mod tests {
         assert_eq!(calls::wait_next_event_json(), "");
         assert_eq!(calls::wait_next_event_json(), "");
         assert_eq!(calls::snapshot_json(), "{}");
-        assert!(!calls::send_pointer(1, 1, 0, 0, 0));
+        assert!(!calls::send_pointer(1, 1, 0, 0, 0, 1));
         assert!(!calls::set_buttons(1));
         assert!(!calls::send_key_text("x"));
-        calls::connect_host("127.0.0.1", 1, false);
+        calls::connect_host("127.0.0.1", 1, false, false);
         calls::disconnect_host();
         calls::shutdown_engine();
         assert!(started.elapsed() < Duration::from_millis(500));

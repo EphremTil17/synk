@@ -97,6 +97,8 @@ pub struct TelemetrySnapshot {
     pub packets_sent: u64,
     pub send_errors: u64,
     pub rtt_us: u64,
+    /// Smallest of the session's last 8 round-trip times; 0 before the first.
+    pub rtt_min_us: u64,
 }
 
 impl Telemetry {
@@ -108,13 +110,15 @@ impl Telemetry {
         }
     }
 
-    pub fn snapshot(&self, rtt_us: u64) -> TelemetrySnapshot {
+    /// `rtt` is the session's (latest, smallest of the last 8) round-trip time.
+    pub fn snapshot(&self, (rtt_us, rtt_min_us): (u64, u64)) -> TelemetrySnapshot {
         TelemetrySnapshot {
             touch_to_wire_p50_us: self.touch_to_wire.percentile_us(50),
             touch_to_wire_p99_us: self.touch_to_wire.percentile_us(99),
             packets_sent: self.packets_sent.load(Ordering::Relaxed),
             send_errors: self.send_errors.load(Ordering::Relaxed),
             rtt_us,
+            rtt_min_us,
         }
     }
 

@@ -1,10 +1,11 @@
 use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
     INPUT, INPUT_KEYBOARD, KEYEVENTF_EXTENDEDKEY, KEYEVENTF_KEYUP, KEYEVENTF_UNICODE,
     MOUSEEVENTF_HWHEEL, MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP, MOUSEEVENTF_MIDDLEDOWN,
     MOUSEEVENTF_MIDDLEUP, MOUSEEVENTF_MOVE, MOUSEEVENTF_RIGHTDOWN, MOUSEEVENTF_RIGHTUP,
-    MOUSEEVENTF_WHEEL, VK_DOWN, VK_RCONTROL,
+    MOUSEEVENTF_WHEEL, VK_CONTROL, VK_DOWN, VK_RCONTROL,
 };
 
 use super::*;
@@ -728,4 +729,402 @@ fn refused_batches_are_counted() {
         },
     );
     assert_eq!(p.failures(), 2);
+}
+
+fn pinch(wheel_y: i16) -> InputState {
+    InputState {
+        modifiers: MODIFIER_CTRL,
+        wheel_y,
+        ..Default::default()
+    }
+}
+
+fn ctrl(up: bool) -> Ev {
+    Ev::Key {
+        vk: VK_CONTROL,
+        up,
+        extended: false,
+        scan: rec_scan(VK_CONTROL),
+    }
+}
+
+fn feed_at(p: &mut HostInputProcessor, seq: u64, pkt: &InputState, at: Instant) {
+    p.apply_at(seq, pkt, 1.0, true, at);
+    p.tick(at);
+    p.flush();
+}
+
+#[test]
+fn a_pinch_holds_ctrl_once_from_before_the_first_wheel_until_a_clear_packet() {
+    let (mut p, rec) = processor();
+    let t = Instant::now();
+    let ms = Duration::from_millis;
+    feed_at(&mut p, 1, &pinch(0), t);
+    feed_at(&mut p, 2, &pinch(30), t + ms(10));
+    feed_at(&mut p, 3, &pinch(0), t + ms(20));
+    feed_at(&mut p, 4, &pinch(-60), t + ms(30));
+    feed_at(&mut p, 5, &InputState::default(), t + ms(40));
+    feed_at(
+        &mut p,
+        6,
+        &InputState {
+            wheel_y: 120,
+            ..Default::default()
+        },
+        t + ms(50),
+    );
+    assert_eq!(
+        rec.flat(),
+        [
+            ctrl(false),
+            Ev::Wheel(30),
+            Ev::Wheel(-60),
+            ctrl(true),
+            Ev::Wheel(120)
+        ]
+    );
+}
+
+#[test]
+fn packets_with_the_ctrl_bit_and_no_wheel_inject_nothing() {
+    let (mut p, rec) = processor();
+    let t = Instant::now();
+    for seq in 1..10 {
+        feed_at(&mut p, seq, &pinch(0), t);
+    }
+    feed_at(&mut p, 10, &InputState::default(), t);
+    p.tick(t + Duration::from_secs(5));
+    assert_eq!(rec.take(), Vec::<Vec<Ev>>::new());
+}
+
+#[test]
+fn a_lost_clear_packet_releases_ctrl_after_300_ms_without_the_bit() {
+    let (mut p, rec) = processor();
+    let t = Instant::now();
+    let ms = Duration::from_millis;
+    feed_at(&mut p, 1, &pinch(30), t);
+    feed_at(&mut p, 2, &pinch(0), t + ms(100));
+    assert_eq!(rec.flat(), [ctrl(false), Ev::Wheel(30)]);
+    p.tick(t + ms(399));
+    assert!(
+        rec.take().is_empty(),
+        "the hold counts from the last set packet"
+    );
+    p.tick(t + ms(400));
+    assert_eq!(rec.take(), [vec![ctrl(true)]], "one batch of its own");
+    p.tick(t + ms(800));
+    assert_eq!(rec.take(), Vec::<Vec<Ev>>::new());
+}
+
+#[test]
+fn session_end_releases_the_pinch_ctrl() {
+    let (mut p, rec) = processor();
+    feed_at(&mut p, 1, &pinch(30), Instant::now());
+    rec.take();
+    p.release_all();
+    assert_eq!(rec.flat(), [ctrl(true)]);
+}
+
+/// Decided: Ctrl is down while either the pinch or a phone `KeyEvent` holds it. The rule never
+/// releases a Ctrl a `KeyEvent` holds, and presses none while one does; the `KeyEvent`s themselves
+/// are injected as before.
+#[test]
+fn a_ctrl_key_event_during_a_pinch_is_not_released_by_the_rule() {
+    let (mut p, rec) = processor();
+    let t = Instant::now();
+    feed_at(&mut p, 1, &pinch(30), t);
+    p.key_event("", VK_CONTROL, true, true);
+    feed_at(&mut p, 2, &InputState::default(), t);
+    p.tick(t + Duration::from_secs(1));
+    assert_eq!(rec.flat(), [ctrl(false), Ev::Wheel(30), ctrl(false)]);
+    p.key_event("", VK_CONTROL, false, true);
+    assert_eq!(rec.flat(), [ctrl(true)]);
+
+    // Held by a KeyEvent before the pinch: the rule adds no press and no release.
+    p.key_event("", VK_CONTROL, true, true);
+    feed_at(&mut p, 3, &pinch(30), t);
+    feed_at(&mut p, 4, &InputState::default(), t);
+    assert_eq!(rec.flat(), [ctrl(false), Ev::Wheel(30)]);
+}
+
+#[test]
+fn a_ctrl_key_up_mid_pinch_defers_release_until_the_pinch_ends() {
+    // Case A: KeyEvent pressed Ctrl before the pinch and released it mid-pinch.
+    let (mut p, rec) = processor();
+    let t = Instant::now();
+    p.key_event("", VK_CONTROL, true, true);
+    feed_at(&mut p, 1, &pinch(30), t);
+    assert!(p.has_active_pinch());
+    p.key_event("", VK_CONTROL, false, true);
+    assert!(p.has_active_pinch());
+    feed_at(&mut p, 2, &pinch(60), t);
+    feed_at(&mut p, 3, &InputState::default(), t);
+    assert!(!p.has_active_pinch());
+    assert_eq!(
+        rec.flat(),
+        [ctrl(false), Ev::Wheel(30), Ev::Wheel(60), ctrl(true)]
+    );
+
+    // Case B: Pinch started first, then KeyEvent pressed and released Ctrl mid-pinch.
+    feed_at(&mut p, 4, &pinch(30), t);
+    p.key_event("", VK_CONTROL, true, true);
+    p.key_event("", VK_CONTROL, false, true);
+    feed_at(&mut p, 5, &pinch(60), t);
+    feed_at(&mut p, 6, &InputState::default(), t);
+    assert!(!p.has_active_pinch());
+    assert_eq!(
+        rec.flat(),
+        [
+            ctrl(false),
+            Ev::Wheel(30),
+            ctrl(false),
+            Ev::Wheel(60),
+            ctrl(true)
+        ]
+    );
+}
+
+#[test]
+fn disabling_input_mid_pinch_releases_pinch_ctrl() {
+    let (mut p, rec) = processor();
+    let t = Instant::now();
+    let ms = Duration::from_millis;
+
+    feed_at(&mut p, 1, &pinch(30), t);
+    assert!(p.has_active_pinch());
+    assert_eq!(rec.flat(), [ctrl(false), Ev::Wheel(30)]);
+
+    // Toggling input off while MODIFIER_CTRL packets keep arriving releases Ctrl immediately
+    // instead of refreshing `last_set`.
+    p.apply_at(2, &pinch(30), 1.0, false, t + ms(100));
+    p.flush();
+    assert!(!p.has_active_pinch());
+    assert_eq!(rec.flat(), [ctrl(true)]);
+
+    p.apply_at(3, &pinch(30), 1.0, false, t + ms(200));
+    p.flush();
+    p.tick(t + ms(1000));
+    assert_eq!(rec.take(), Vec::<Vec<Ev>>::new());
+
+    // If a KeyEvent held Ctrl for the pinch and input is disabled as that key is released,
+    // Ctrl releases once immediately and the pinch does not linger.
+    p.key_event("", VK_CONTROL, true, true);
+    feed_at(&mut p, 4, &pinch(30), t + ms(1100));
+    assert!(p.has_active_pinch());
+    rec.take();
+    p.key_event("", VK_CONTROL, false, false);
+    assert!(!p.has_active_pinch());
+    assert_eq!(rec.flat(), [ctrl(true)]);
+}
+
+#[test]
+fn disabled_input_starts_no_pinch() {
+    let (mut p, rec) = processor();
+    p.apply_at(1, &pinch(30), 1.0, false, Instant::now());
+    p.flush();
+    p.tick(Instant::now() + Duration::from_secs(1));
+    assert_eq!(rec.take(), Vec::<Vec<Ev>>::new());
+}
+
+#[test]
+fn media_and_volume_keys_are_extended_keys_with_their_consumer_scan_codes() {
+    use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
+        VK_MEDIA_NEXT_TRACK, VK_MEDIA_PLAY_PAUSE, VK_MEDIA_PREV_TRACK, VK_VOLUME_DOWN,
+        VK_VOLUME_MUTE, VK_VOLUME_UP,
+    };
+    // Scan 1 Make codes from Microsoft's "Keyboard Input Overview" table, all 0xE0-prefixed.
+    let expected = [
+        (VK_MEDIA_PREV_TRACK, 0x10),
+        (VK_MEDIA_PLAY_PAUSE, 0x22),
+        (VK_MEDIA_NEXT_TRACK, 0x19),
+        (VK_VOLUME_DOWN, 0x2E),
+        (VK_VOLUME_MUTE, 0x20),
+        (VK_VOLUME_UP, 0x30),
+    ];
+    assert_eq!(
+        expected.map(|(vk, _)| vk),
+        [0xB1, 0xB3, 0xB0, 0xAE, 0xAD, 0xAF]
+    );
+    let (mut p, rec) = processor();
+    for (vk, scan) in expected {
+        p.key_event("", vk, true, true);
+        p.key_event("", vk, false, true);
+        assert_eq!(
+            rec.flat(),
+            [
+                Ev::Key {
+                    vk,
+                    up: false,
+                    extended: true,
+                    scan
+                },
+                Ev::Key {
+                    vk,
+                    up: true,
+                    extended: true,
+                    scan
+                }
+            ]
+        );
+    }
+}
+
+#[test]
+fn a_reordered_older_pinch_packet_cannot_press_or_extend_ctrl() {
+    let (mut p, rec) = processor();
+    let t = Instant::now();
+    let ms = Duration::from_millis;
+
+    // AC-1: seq 10 (flag), 11 (flag), 12 (clear), then a late seq 11 (flag).
+    feed_at(&mut p, 10, &pinch(30), t);
+    feed_at(&mut p, 11, &pinch(30), t + ms(10));
+    feed_at(&mut p, 12, &InputState::default(), t + ms(20));
+    assert_eq!(
+        rec.flat(),
+        [ctrl(false), Ev::Wheel(30), Ev::Wheel(30), ctrl(true)]
+    );
+
+    feed_at(&mut p, 11, &pinch(30), t + ms(30));
+    assert!(!p.has_active_pinch());
+    assert_eq!(rec.flat(), [], "late pinch packet must inject nothing");
+
+    // Stale pinch packet while a newer pinch is active must not extend its 300 ms hold.
+    feed_at(&mut p, 20, &pinch(30), t + ms(100));
+    feed_at(&mut p, 22, &pinch(30), t + ms(200));
+    rec.take();
+    feed_at(&mut p, 21, &pinch(30), t + ms(450));
+    assert_eq!(rec.flat(), [], "stale pinch packet must inject nothing");
+    p.tick(t + ms(500));
+    assert!(!p.has_active_pinch());
+    assert_eq!(rec.flat(), [ctrl(true)]);
+}
+
+#[test]
+fn a_refused_pinch_ctrl_release_is_retried_by_the_next_flush_and_tick() {
+    let (mut p, rec) = processor();
+    let t = Instant::now();
+    let ms = Duration::from_millis;
+
+    // Start pinch: accepted.
+    feed_at(&mut p, 1, &pinch(30), t);
+    assert_eq!(rec.flat(), [ctrl(false), Ev::Wheel(30)]);
+
+    // Clear packet arrives while Windows refuses SendInput (e.g. UAC prompt).
+    *rec.refuse.lock().unwrap() = true;
+    p.apply_at(2, &InputState::default(), 1.0, true, t + ms(10));
+    assert!(!p.flush(), "refused batch reports false");
+    // Discard the refused attempt; Windows did not accept it.
+    let refused = rec.flat();
+    assert_eq!(refused, [ctrl(true)]);
+
+    // Windows accepts again: the very next flush must inject the owed Ctrl up, with no second Ctrl down.
+    *rec.refuse.lock().unwrap() = false;
+    assert!(p.flush());
+    let retry = rec.flat();
+    assert_eq!(retry, [ctrl(true)], "next flush must retry owed Ctrl up");
+    assert!(
+        !retry.contains(&ctrl(false)),
+        "must not emit a second Ctrl down"
+    );
+
+    // Once accepted, another flush injects nothing.
+    assert!(p.flush());
+    assert_eq!(rec.flat(), []);
+
+    // Same if a tick retries after timeout-triggered Ctrl up was refused.
+    feed_at(&mut p, 3, &pinch(30), t + ms(50));
+    rec.take();
+    *rec.refuse.lock().unwrap() = true;
+    p.tick(t + ms(400));
+    rec.take();
+    *rec.refuse.lock().unwrap() = false;
+    p.tick(t + ms(450));
+    assert_eq!(rec.flat(), [ctrl(true)], "tick must retry owed Ctrl up");
+}
+
+#[test]
+fn release_all_retries_a_previously_refused_pinch_ctrl_release() {
+    let (mut p, rec) = processor();
+    let t = Instant::now();
+    let ms = Duration::from_millis;
+
+    feed_at(&mut p, 1, &pinch(30), t);
+    assert_eq!(rec.flat(), [ctrl(false), Ev::Wheel(30)]);
+
+    // Sink refuses the batch holding Ctrl up.
+    *rec.refuse.lock().unwrap() = true;
+    p.apply_at(2, &InputState::default(), 1.0, true, t + ms(10));
+    assert!(!p.flush());
+    rec.take();
+
+    // Sink accepts again, then the session ends: release_all must still release Ctrl.
+    *rec.refuse.lock().unwrap() = false;
+    p.release_all();
+    assert_eq!(
+        rec.flat(),
+        [ctrl(true)],
+        "release_all must inject the owed Ctrl up"
+    );
+}
+
+#[test]
+fn a_refused_flush_is_blocked_until_a_later_one_goes_through() {
+    let (mut p, rec) = processor();
+    let moved = InputState {
+        dx: 8,
+        ..Default::default()
+    };
+    assert!(!p.is_blocked());
+    feed(&mut p, 1, &moved);
+    assert!(!p.is_blocked());
+    *rec.refuse.lock().unwrap() = true;
+    feed(&mut p, 2, &moved);
+    assert!(p.is_blocked());
+    *rec.refuse.lock().unwrap() = false;
+    feed(&mut p, 3, &moved);
+    assert!(!p.is_blocked());
+}
+
+/// AC-29 (FAILURE-2): when `release_all` is refused (lock screen / UAC) while a key and a button
+/// are held, those releases stay pending and are retried by `tick` until accepted.
+#[test]
+fn refused_release_all_keeps_key_and_button_releases_owed_until_tick_accepts() {
+    const VK_SHIFT: u16 = 0x10;
+    let (mut p, rec) = processor();
+    feed(&mut p, 1, &state(1, [1, 0, 0]));
+    p.key_event("", VK_SHIFT, true, true);
+    rec.take();
+
+    // Lock screen / UAC: SendInput refuses the teardown release batch.
+    *rec.refuse.lock().unwrap() = true;
+    p.release_all();
+    rec.take();
+
+    // Still refused on an early tick: nothing accepted yet.
+    p.tick(Instant::now());
+    rec.take();
+
+    // Unlocked: the next tick injects both the left button up and Shift key up.
+    *rec.refuse.lock().unwrap() = false;
+    p.tick(Instant::now());
+    let injected = rec.flat();
+    assert!(
+        injected.contains(&Ev::Up(LEFT)),
+        "owed left-button up must be injected on tick, got {injected:?}"
+    );
+    assert!(
+        injected.iter().any(|e| matches!(
+            e,
+            Ev::Key {
+                vk: VK_SHIFT,
+                up: true,
+                ..
+            }
+        )),
+        "owed Shift key-up must be injected on tick, got {injected:?}"
+    );
+
+    // Once accepted, subsequent ticks inject nothing.
+    p.tick(Instant::now());
+    assert_eq!(rec.flat(), []);
 }

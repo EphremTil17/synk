@@ -13,6 +13,10 @@ use crate::lock;
 /// per file), and for the `TransferStatus` of every transfer a teardown fails all at once.
 const CAPACITY: usize = 8192;
 
+/// Total estimated heap + struct bytes kept in the event queue at once (8 MiB, well under 16 MiB).
+/// When pushing would exceed this cap, the oldest `IncomingClipboardText` events are dropped first.
+pub(crate) const MAX_QUEUED_BYTES: usize = 8 * 1024 * 1024;
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(tag = "type")]
 pub enum Event {
@@ -20,10 +24,13 @@ pub enum Event {
     Connected {
         host_name: String,
         host_ip: String,
+        /// The PC's app version ("0.5.0").
+        host_app_version: String,
     },
     Disconnected {
         reason: String,
-        /// `user`, `timeout`, `rejected`, `replaced`, `peer_mismatch`, `host_closed` or `error`.
+        /// `user`, `timeout`, `rejected`, `replaced` (another phone took over the PC), `switched` (this phone
+        /// started a new connection), `peer_mismatch`, `host_closed` or `error`.
         code: &'static str,
     },
     PairingPrompt {
@@ -99,9 +106,17 @@ pub enum Event {
     LatencySample {
         rtt_us: u64,
     },
+    /// What the PC says about its input: `input_block` 0 reaches Windows, 1 an administrator
+    /// window is in front, 2 a UAC prompt is up, 3 the PC is locked. Sent only when it changes;
+    /// `Disconnected` means 0 and false again.
+    HostNotice {
+        input_block: u8,
+        helper_on: bool,
+    },
     Error {
-        /// `handshake_rejected`, `peer_mismatch`, `pairing_required`, `not_connected`, `io`, `protocol`
-        /// or `pairing_failed`.
+        /// `handshake_rejected` (a PC this phone was paired with refused it), `pairing_closed` (a
+        /// pairing attempt at a PC that is not accepting new phones), `peer_mismatch`,
+        /// `pairing_required`, `not_connected`, `io`, `protocol` or `pairing_failed`.
         code: &'static str,
         message: String,
     },
@@ -121,7 +136,49 @@ fn kotlin_long<S: Serializer>(id: &u64, serializer: S) -> Result<S::Ok, S::Error
 
 struct State {
     items: VecDeque<Event>,
+    bytes: usize,
     closed: bool,
+}
+
+const fn event_bytes(event: &Event) -> usize {
+    let heap = match event {
+        Event::HostsChanged
+        | Event::PairingResolved
+        | Event::LatencySample { .. }
+        | Event::HostNotice { .. } => 0,
+        Event::Connected {
+            host_name,
+            host_ip,
+            host_app_version,
+        } => host_name.len() + host_ip.len() + host_app_version.len(),
+        Event::Disconnected { reason, .. } => reason.len(),
+        Event::PairingPrompt {
+            host_name,
+            sas_code,
+            fingerprint_short,
+        } => host_name.len() + sas_code.len() + fingerprint_short.len(),
+        Event::IncomingClipboardText { text, .. } => text.len(),
+        Event::IncomingClipboardImage { path } => path.len(),
+        Event::IncomingTransfer {
+            file_key,
+            name,
+            path,
+            group_key,
+            group_folder,
+            ..
+        } => file_key.len() + name.len() + path.len() + group_key.len() + group_folder.len(),
+        Event::TransferProgress { file_name, .. } => file_name.len(),
+        Event::TransferStatus {
+            file_name,
+            reason,
+            uri,
+            ..
+        } => file_name.len() + reason.len() + uri.len(),
+        Event::TransferAsked { key, .. } => key.len(),
+        Event::TransferUnavailable { key, reason, .. } => key.len() + reason.len(),
+        Event::Error { message, .. } => message.len(),
+    };
+    size_of::<Event>() + heap
 }
 
 /// Blocking multi-producer queue with one consumer thread parked on a condvar.
@@ -135,6 +192,7 @@ impl EventQueue {
         Self {
             state: Mutex::new(State {
                 items: VecDeque::new(),
+                bytes: 0,
                 closed: false,
             }),
             ready: Condvar::new(),
@@ -142,12 +200,15 @@ impl EventQueue {
     }
 
     /// Queue an event. A repeated `HostsChanged`, or a newer `LatencySample` or `TransferProgress`
-    /// of the same transfer, replaces the one at the back instead of piling up.
+    /// of the same transfer, replaces the one at the back instead of piling up. Both count
+    /// (`CAPACITY`) and byte (`MAX_QUEUED_BYTES`) caps are enforced; over the byte cap, the oldest
+    /// `IncomingClipboardText` events are dropped before other events.
     pub fn push(&self, event: Event) {
         let mut state = lock(&self.state);
         if state.closed {
             return;
         }
+        let added = event_bytes(&event);
         if let Some(last) = state.items.back_mut() {
             let superseded = match (&*last, &event) {
                 (Event::HostsChanged, Event::HostsChanged)
@@ -167,13 +228,33 @@ impl EventQueue {
                 _ => false,
             };
             if superseded {
+                let old = event_bytes(last);
                 *last = event;
+                state.bytes = state.bytes.saturating_sub(old).saturating_add(added);
                 return;
             }
         }
         if state.items.len() >= CAPACITY {
-            state.items.pop_front();
+            if let Some(dropped) = state.items.pop_front() {
+                state.bytes = state.bytes.saturating_sub(event_bytes(&dropped));
+            }
         }
+        while state.bytes.saturating_add(added) > MAX_QUEUED_BYTES {
+            let dropped = if let Some(idx) = state
+                .items
+                .iter()
+                .position(|item| matches!(item, Event::IncomingClipboardText { .. }))
+            {
+                state.items.remove(idx)
+            } else {
+                state.items.pop_front()
+            };
+            let Some(dropped) = dropped else {
+                break;
+            };
+            state.bytes = state.bytes.saturating_sub(event_bytes(&dropped));
+        }
+        state.bytes = state.bytes.saturating_add(added);
         state.items.push_back(event);
         drop(state);
         self.ready.notify_one();
@@ -187,6 +268,7 @@ impl EventQueue {
                 return None;
             }
             if let Some(event) = state.items.pop_front() {
+                state.bytes = state.bytes.saturating_sub(event_bytes(&event));
                 return Some(event);
             }
             state = self
@@ -201,6 +283,7 @@ impl EventQueue {
         let mut state = lock(&self.state);
         state.closed = true;
         state.items.clear();
+        state.bytes = 0;
         drop(state);
         self.ready.notify_all();
     }
@@ -259,6 +342,21 @@ mod tests {
                 code: "timeout"
             }),
             r#"{"type":"Disconnected","reason":"gone","code":"timeout"}"#
+        );
+        assert_eq!(
+            json(&Event::HostNotice {
+                input_block: 1,
+                helper_on: false
+            }),
+            r#"{"type":"HostNotice","input_block":1,"helper_on":false}"#
+        );
+        assert_eq!(
+            json(&Event::Connected {
+                host_name: "PC".into(),
+                host_ip: "10.0.0.2".into(),
+                host_app_version: "0.5.0".into()
+            }),
+            r#"{"type":"Connected","host_name":"PC","host_ip":"10.0.0.2","host_app_version":"0.5.0"}"#
         );
     }
 
@@ -365,5 +463,65 @@ mod tests {
         assert_eq!(waiter.join().unwrap(), None);
         q.push(Event::HostsChanged);
         assert_eq!(q.wait(), None);
+    }
+
+    /// AC-33 (HOSTILE-3, contract 7): streaming 2 MiB clipboard texts while unread keeps queued
+    /// bytes under the byte cap (<= 16 MiB) and drops the oldest clipboard events first.
+    #[test]
+    fn queued_event_bytes_stay_under_cap_and_drop_oldest_clipboard_first() {
+        let q = EventQueue::new();
+        let connected = Event::Connected {
+            host_name: "PC".into(),
+            host_ip: "10.0.0.2".into(),
+            host_app_version: "0.5.0".into(),
+        };
+        q.push(connected.clone());
+
+        let two_mib = 2 * 1024 * 1024;
+        for i in 0..20u32 {
+            let prefix = format!("clip-{i:02}:");
+            let mut text = String::with_capacity(two_mib);
+            text.push_str(&prefix);
+            text.extend(std::iter::repeat_n('x', two_mib - prefix.len()));
+            q.push(Event::IncomingClipboardText {
+                text,
+                sensitive: false,
+            });
+        }
+
+        let items: Vec<Event> = lock(&q.state).items.iter().cloned().collect();
+        let payload_bytes: usize = items
+            .iter()
+            .map(|e| match e {
+                Event::IncomingClipboardText { text, .. } => text.len(),
+                _ => 0,
+            })
+            .sum();
+        assert!(
+            payload_bytes <= MAX_QUEUED_BYTES && lock(&q.state).bytes <= MAX_QUEUED_BYTES,
+            "queued clipboard payload bytes ({payload_bytes}) exceeded {MAX_QUEUED_BYTES} B cap"
+        );
+        assert_eq!(
+            items.first(),
+            Some(&connected),
+            "non-clipboard events must survive while oldest clipboard events are dropped first"
+        );
+        let clips: Vec<&str> = items
+            .iter()
+            .filter_map(|e| match e {
+                Event::IncomingClipboardText { text, .. } => Some(&text[..8]),
+                _ => None,
+            })
+            .collect();
+        assert!(!clips.is_empty(), "newest clipboard event must remain");
+        assert!(
+            !clips.contains(&"clip-00:"),
+            "oldest clipboard event must be dropped first, got {clips:?}"
+        );
+        assert_eq!(
+            clips.last(),
+            Some(&"clip-19:"),
+            "newest clipboard event must be kept, got {clips:?}"
+        );
     }
 }

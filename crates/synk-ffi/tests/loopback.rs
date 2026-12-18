@@ -209,7 +209,7 @@ fn pairs_moves_the_pointer_clicks_once_and_transfers_a_file() {
     // Pointer motion arrives as an InputState with the sent deltas and wheel.
     assert!(phone
         .engine
-        .send_pointer(80, -16, 0, 120, monotonic_nanos()));
+        .send_pointer(80, -16, 0, 120, monotonic_nanos(), 0));
     let packets = drain_udp(&host, &mut opener, Duration::from_millis(200));
     let (seq, state) = packets[0];
     assert_eq!(seq, 1);
@@ -379,6 +379,123 @@ fn an_untrusted_host_is_refused_outside_pairing_mode() {
     assert!(phone.engine.snapshot().connected_host.is_none());
 }
 
+fn wait_refusal(phone: &mut TestPhone) -> (&'static str, String) {
+    let error = phone.wait_for(|e| matches!(e, Event::Error { .. }));
+    let Event::Error { code, message } = error else {
+        unreachable!()
+    };
+    phone.wait_for(|e| {
+        matches!(
+            e,
+            Event::Disconnected {
+                code: "rejected",
+                ..
+            }
+        )
+    });
+    (code, message)
+}
+
+#[test]
+fn a_0_4_0_pc_that_closes_without_answering_reports_io() {
+    let host = TestHost::start("AC1old", Mode::CloseAfterHelloHeader);
+    let mut phone = TestPhone::start("ac1old");
+    phone.engine.connect("127.0.0.1", host.control_port, true);
+    let error = phone.wait_for(|e| matches!(e, Event::Error { .. }));
+    assert!(
+        matches!(error, Event::Error { code: "io", .. }),
+        "a 0.4.0 PC closes without answering and must map to io, got {error:?}"
+    );
+}
+
+#[test]
+fn pairing_with_a_pc_that_is_not_in_pairing_mode_is_pairing_closed() {
+    let host = TestHost::start("AC1p", Mode::Normal);
+    host.pairing_open.store(false, Ordering::Relaxed);
+    let mut phone = TestPhone::start("ac1p");
+    phone.engine.connect("127.0.0.1", host.control_port, true);
+    assert_eq!(
+        wait_refusal(&mut phone),
+        (
+            "pairing_closed",
+            "Your PC isn't accepting new phones yet. In Synk on the PC, click Pair new phone."
+                .to_owned()
+        )
+    );
+    assert!(phone.engine.snapshot().trusted_hosts.is_empty());
+}
+
+#[test]
+fn a_pc_that_forgot_this_phone_is_handshake_rejected_even_when_pairing_again() {
+    let host = TestHost::start("AC1fg", Mode::Normal);
+    let mut phone = TestPhone::start("ac1fg");
+    phone.pair_and_connect(&host);
+    host.accept_session();
+    phone.engine.disconnect();
+    phone.wait_for(|e| matches!(e, Event::Disconnected { code: "user", .. }));
+    host.pairing_open.store(false, Ordering::Relaxed);
+    host.trusted.lock().unwrap().clear();
+    let forgotten = (
+        "handshake_rejected",
+        "This PC no longer trusts this phone. Pair again.".to_owned(),
+    );
+    for pairing_mode in [false, true] {
+        phone.seen.clear();
+        phone
+            .engine
+            .connect("127.0.0.1", host.control_port, pairing_mode);
+        assert_eq!(wait_refusal(&mut phone), forgotten, "{pairing_mode}");
+    }
+}
+
+#[test]
+fn host_notices_reach_kotlin_once_per_change_and_versions_are_known() {
+    let host = TestHost::start("AC1n", Mode::Normal);
+    let mut phone = TestPhone::start("ac1n");
+    phone.pair_and_connect(&host);
+    let session = host.accept_session();
+    assert_eq!(session.outcome.peer_app_version, synk_core::APP_VERSION);
+    assert!(phone.seen.iter().any(|e| matches!(
+        e,
+        Event::Connected { host_app_version, .. } if host_app_version == synk_core::APP_VERSION
+    )));
+    let snapshot = phone.engine.snapshot();
+    assert_eq!(
+        (snapshot.app_version, snapshot.build_commit),
+        (synk_core::APP_VERSION, synk_core::BUILD_COMMIT)
+    );
+    for (input_block, helper_on) in [(1, false), (1, false), (7, false), (2, false), (0, true)] {
+        session
+            .hi
+            .try_send(ControlFrame::HostNotice {
+                input_block,
+                helper_on,
+            })
+            .unwrap();
+    }
+    phone.wait_for(|e| {
+        matches!(
+            e,
+            Event::HostNotice {
+                input_block: 0,
+                helper_on: true
+            }
+        )
+    });
+    let notices: Vec<(u8, bool)> = phone
+        .seen
+        .iter()
+        .filter_map(|e| match e {
+            Event::HostNotice {
+                input_block,
+                helper_on,
+            } => Some((*input_block, *helper_on)),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(notices, [(1, false), (2, false), (0, true)]);
+}
+
 #[test]
 fn declining_the_code_ends_the_attempt_and_closes_the_prompt() {
     let host = TestHost::start("AC1d", Mode::Normal);
@@ -413,12 +530,12 @@ fn a_newer_connect_replaces_the_old_session_and_the_old_teardown_cannot_touch_it
     let session_a = host_a.accept_session();
 
     phone.engine.connect("127.0.0.1", host_b.control_port, true);
-    // The old session is reported replaced, before the new one is announced.
+    // The old session is reported switched (this phone chose another PC), before the new one is announced.
     phone.wait_for(|e| {
         matches!(
             e,
             Event::Disconnected {
-                code: "replaced",
+                code: "switched",
                 ..
             }
         )
@@ -439,7 +556,7 @@ fn a_newer_connect_replaces_the_old_session_and_the_old_teardown_cannot_touch_it
 
     // B is untouched: pointer, control frames and the snapshot all still work.
     let mut opener = UdpOpener::new(&session_b.outcome.udp_key);
-    assert!(phone.engine.send_pointer(8, 8, 0, 0, monotonic_nanos()));
+    assert!(phone.engine.send_pointer(8, 8, 0, 0, monotonic_nanos(), 0));
     assert_eq!(
         drain_udp(&host_b, &mut opener, Duration::from_millis(200)).len(),
         1
@@ -522,7 +639,7 @@ fn a_host_that_stops_responding_is_detected_within_seven_seconds() {
         frozen_at.elapsed()
     );
     assert!(phone.engine.snapshot().connected_host.is_none());
-    assert!(!phone.engine.send_pointer(1, 1, 0, 0, monotonic_nanos()));
+    assert!(!phone.engine.send_pointer(1, 1, 0, 0, monotonic_nanos(), 0));
 }
 
 #[test]
@@ -560,7 +677,7 @@ fn disconnect_cancels_an_in_flight_transfer_and_forget_ends_the_session() {
     phone.engine.forget_host(&host_id).unwrap();
     phone.wait_for(|e| matches!(e, Event::Disconnected { code: "user", .. }));
     assert!(phone.engine.snapshot().trusted_hosts.is_empty());
-    assert!(!phone.engine.send_pointer(1, 1, 0, 0, monotonic_nanos()));
+    assert!(!phone.engine.send_pointer(1, 1, 0, 0, monotonic_nanos(), 0));
 }
 
 #[test]
@@ -930,7 +1047,7 @@ fn forgetting_a_host_that_changed_its_device_id_still_ends_the_session() {
     phone.engine.forget_host(&paired_id).unwrap();
     phone.wait_for(|e| matches!(e, Event::Disconnected { code: "user", .. }));
     assert!(phone.engine.snapshot().connected_host.is_none());
-    assert!(!phone.engine.send_pointer(1, 1, 0, 0, monotonic_nanos()));
+    assert!(!phone.engine.send_pointer(1, 1, 0, 0, monotonic_nanos(), 0));
 }
 
 #[test]
@@ -982,4 +1099,98 @@ fn typed_text_of_any_length_reaches_the_host_whole_and_in_order() {
         phone.engine.send_virtual_key(0x0D, true),
         "the session is fine"
     );
+}
+
+#[test]
+fn host_busy_emits_contract_error_and_takeover_sets_bit_0_and_replaced_on_old_phone() {
+    let host = TestHost::start("Office PC", Mode::BusyAutomatic);
+    let mut phone = TestPhone::start("ac34-busy");
+
+    // Automatic connect (user_initiated = false): host sends HostBusy("Pixel A") and closes.
+    // Engine emits Error { code: "host_busy", message } with no bogus Connected event.
+    phone
+        .engine
+        .connect_with_intent("127.0.0.1", host.control_port, true, false);
+    phone.wait_for(|e| matches!(e, Event::PairingPrompt { .. }));
+    phone.engine.respond_pairing(true);
+    let ev = phone.wait_for(|e| matches!(e, Event::Error { .. } | Event::Connected { .. }));
+    assert_eq!(
+        ev,
+        Event::Error {
+            code: "host_busy",
+            message: "Office PC is connected to Pixel A. Tap Connect to switch.".into(),
+        }
+    );
+    assert!(phone.engine.snapshot().connected_host.is_none());
+
+    // User-initiated connect (user_initiated = true): sets Hello.features bit 0 and succeeds.
+    phone
+        .engine
+        .connect_with_intent("127.0.0.1", host.control_port, false, true);
+    phone.wait_for(|e| matches!(e, Event::Connected { .. }));
+    let session = host.accept_session();
+    assert_ne!(
+        session.outcome.peer_features & synk_core::protocol::FEATURE_USER_INITIATED,
+        0,
+        "user-initiated connect must set Hello.features bit 0"
+    );
+
+    // Another phone takes over while this session is live: host sends HostBusy + close_notify,
+    // and this phone emits Disconnected { code: "replaced" }.
+    session.closed.close_orderly_with(ControlFrame::HostBusy {
+        peer_name: "Pixel C".into(),
+    });
+    let disc = phone.wait_for(|e| matches!(e, Event::Disconnected { .. }));
+    assert!(
+        matches!(
+            disc,
+            Event::Disconnected {
+                code: "replaced",
+                ..
+            }
+        ),
+        "expected Disconnected(replaced), got {disc:?}"
+    );
+}
+
+/// AC-47 (R2-9): a PC that closes right after the handshake, before any frame (it removed this
+/// phone while the handshake was in flight), is reported as no longer trusting this phone, the
+/// way a PC that refuses it in TLS is, for automatic and user-started connects alike; the phone
+/// never shows `Connected`.
+#[test]
+fn a_pc_that_closes_right_after_the_handshake_no_longer_trusts_this_phone() {
+    let host = TestHost::start("Office PC", Mode::RefuseKnownAfterHandshake);
+    let mut phone = TestPhone::start("ac47-refused");
+    phone.pair_and_connect(&host);
+    host.accept_session().closed.close();
+    phone.wait_for(|e| matches!(e, Event::Disconnected { .. }));
+    host.pairing_open.store(false, Ordering::Relaxed);
+
+    for user_initiated in [false, true] {
+        phone
+            .engine
+            .connect_with_intent("127.0.0.1", host.control_port, false, user_initiated);
+        let ev = phone.wait_for(|e| matches!(e, Event::Error { .. } | Event::Connected { .. }));
+        assert!(
+            matches!(
+                ev,
+                Event::Error {
+                    code: "handshake_rejected",
+                    ..
+                }
+            ),
+            "user_initiated = {user_initiated}: {ev:?}"
+        );
+        let disc = phone.wait_for(|e| matches!(e, Event::Disconnected { .. }));
+        assert!(
+            matches!(
+                disc,
+                Event::Disconnected {
+                    code: "rejected",
+                    ..
+                }
+            ),
+            "{disc:?}"
+        );
+    }
 }

@@ -12,7 +12,7 @@ use std::time::Duration;
 
 use synk_core::crypto::random_bytes;
 use synk_core::error::{SynkError, SynkResult};
-use synk_core::protocol::{AskAction, ControlFrame};
+use synk_core::protocol::{AskAction, ControlFrame, FEATURE_USER_INITIATED, PROTOCOL_VERSION};
 use synk_core::sanitize::sanitize_clipboard_text;
 use synk_core::session::{
     handshake, HandshakeOutcome, LocalInfo, PairingPrompt, Role, Session, SessionClosed,
@@ -49,12 +49,48 @@ struct Established {
     reader: FrameReader,
     writer: FrameWriter,
     host_ip: IpAddr,
+    first_frame: Option<ControlFrame>,
 }
+
+enum EstablishOutcome {
+    Ready(Box<Established>),
+    Busy {
+        host_name: String,
+        peer_name: String,
+    },
+}
+
+enum PumpEnd {
+    Ended(Arc<SessionEnd>),
+    Replaced(String),
+}
+
+/// What the user reads when the PC runs an older or a newer protocol than this phone.
+pub(crate) const OLDER_PC: &str = "this PC runs an older version of Synk; update Synk on the PC";
+pub(crate) const NEWER_PC: &str = "this PC runs a newer version of Synk; update Synk on this phone";
+
+/// `Error.message` of `pairing_closed`: a pairing attempt refused in TLS.
+const PAIRING_CLOSED: &str =
+    "Your PC isn't accepting new phones yet. In Synk on the PC, click Pair new phone.";
+
+/// `Error.message` of `handshake_rejected`: a PC this phone was paired with refused it.
+const NO_LONGER_TRUSTED: &str = "This PC no longer trusts this phone. Pair again.";
 
 /// Map an error to the `Error.code` Kotlin understands and a message for the user.
 pub(crate) fn classify(err: &SynkError) -> (&'static str, String) {
     let code = match err {
-        SynkError::HandshakeRejected => "handshake_rejected",
+        SynkError::HandshakeRejected => {
+            return ("handshake_rejected", NO_LONGER_TRUSTED.to_owned())
+        }
+        SynkError::PairingClosed => return ("pairing_closed", PAIRING_CLOSED.to_owned()),
+        SynkError::ProtocolVersion(peer) => {
+            let message = if *peer < PROTOCOL_VERSION {
+                OLDER_PC
+            } else {
+                NEWER_PC
+            };
+            return ("protocol", message.to_owned());
+        }
         SynkError::PeerMismatch => {
             return (
                 "peer_mismatch",
@@ -62,7 +98,7 @@ pub(crate) fn classify(err: &SynkError) -> (&'static str, String) {
             )
         }
         SynkError::PairingRejected | SynkError::PairingFailed(_) => "pairing_failed",
-        SynkError::ProtocolVersion(_) | SynkError::Protocol(_) => "protocol",
+        SynkError::Protocol(_) => "protocol",
         SynkError::UntrustedPeer(_) => "pairing_required",
         SynkError::Timeout(_)
         | SynkError::PeerClosed
@@ -90,9 +126,16 @@ pub(crate) async fn run(
     generation: u64,
     addr: SocketAddr,
     pairing_mode: bool,
+    user_initiated: bool,
 ) {
-    match establish(&shared, addr, pairing_mode).await {
-        Ok(established) => drive(&shared, generation, established).await,
+    match establish(&shared, addr, pairing_mode, user_initiated).await {
+        Ok(EstablishOutcome::Ready(established)) => drive(&shared, generation, *established).await,
+        Ok(EstablishOutcome::Busy {
+            host_name,
+            peer_name,
+        }) => {
+            shared.host_busy(generation, &host_name, &peer_name);
+        }
         Err(err) => {
             warn!(error = %err, pairing_mode, "connection attempt failed");
             shared.attempt_failed(generation, &err);
@@ -100,12 +143,25 @@ pub(crate) async fn run(
     }
 }
 
+/// Refused in TLS while pairing a PC this phone holds no pin for: the PC is not in pairing mode
+/// (one that forgot this phone refuses the same way, but this phone never paired with it).
+fn classify_pairing_refusal(err: SynkError, pairing_mode: bool, trusts_host: bool) -> SynkError {
+    if pairing_mode && !trusts_host && matches!(err, SynkError::HandshakeRejected) {
+        SynkError::PairingClosed
+    } else {
+        err
+    }
+}
+
 async fn establish(
     shared: &Arc<Shared>,
     addr: SocketAddr,
     pairing_mode: bool,
-) -> SynkResult<Established> {
-    let mut stream = connect_mtls(addr, shared.client_config(pairing_mode)?).await?;
+    user_initiated: bool,
+) -> SynkResult<EstablishOutcome> {
+    let mut stream = connect_mtls(addr, shared.client_config(pairing_mode)?)
+        .await
+        .map_err(|err| classify_pairing_refusal(err, pairing_mode, false))?;
 
     // Trust is decided from the certificate the TLS session actually presented.
     let trusts_host = lock(&shared.trust).contains(&stream.peer_fingerprint());
@@ -113,6 +169,11 @@ async fn establish(
         device_id: shared.device_id.clone(),
         device_name: shared.device_name.clone(),
         udp_port: 0,
+        features: if user_initiated {
+            FEATURE_USER_INITIATED
+        } else {
+            0
+        },
     };
     let prompt = Prompt {
         shared: Arc::clone(shared),
@@ -125,21 +186,49 @@ async fn establish(
         shared.identity.fingerprint_sha256,
         &prompt,
     )
-    .await?;
+    .await
+    .map_err(|err| classify_pairing_refusal(err, pairing_mode, trusts_host))?;
+
     remember_host(shared, &outcome, addr).await?;
+
+    let (mut reader, mut writer) = stream.into_split();
+    // The PC may turn the attempt away right after the handshake: an automatic one with
+    // `HostBusy`, and any one with a clean close when it removed this phone meanwhile. Waiting for
+    // its first post-handshake frame (either of those or the immediate keepalive `Ping`) keeps us
+    // from emitting a bogus `Connected` event.
+    let first_frame = match tokio::time::timeout(Duration::from_secs(5), reader.recv()).await {
+        Ok(Ok(ControlFrame::HostBusy { peer_name })) => {
+            let _ = tokio::time::timeout(Duration::from_secs(1), writer.shutdown()).await;
+            return Ok(EstablishOutcome::Busy {
+                host_name: outcome.peer_name,
+                peer_name,
+            });
+        }
+        Ok(Ok(ControlFrame::Ping { timestamp_us })) => {
+            let _ = writer.send(&ControlFrame::Pong { timestamp_us }).await;
+            None
+        }
+        Ok(Ok(other)) => Some(other),
+        // The refusal a PC that no longer trusts this phone gives in TLS, given after it instead.
+        Ok(Err(SynkError::PeerClosed)) if reader.ended_cleanly() => {
+            return Err(SynkError::HandshakeRejected)
+        }
+        Ok(Err(err)) => return Err(err),
+        Err(_) => return Err(SynkError::Timeout("host response")),
+    };
 
     let udp = UdpInputSender::connect(
         SocketAddr::new(addr.ip(), outcome.peer_udp_port),
         &outcome.udp_key,
     )?;
-    let (reader, writer) = stream.into_split();
-    Ok(Established {
+    Ok(EstablishOutcome::Ready(Box::new(Established {
         outcome,
         udp,
         reader,
         writer,
         host_ip: addr.ip(),
-    })
+        first_frame,
+    })))
 }
 
 /// Pin the host if it was just paired, otherwise refresh where it was last reached. The trust store
@@ -183,12 +272,14 @@ async fn drive(shared: &Arc<Shared>, generation: u64, established: Established) 
         reader,
         writer,
         host_ip,
+        first_frame,
     } = established;
     let SessionHandles {
         hi,
         bulk,
         mut incoming,
         rtt_us,
+        rtt_min_us,
         mut closed,
     } = Session::start(reader, writer);
 
@@ -219,6 +310,8 @@ async fn drive(shared: &Arc<Shared>, generation: u64, established: Established) 
         receiver: receiver.clone(),
         closed: closed.clone(),
         rtt_us,
+        rtt_min_us,
+        host_app_version: outcome.peer_app_version,
         pending: Pending::new(),
     });
     if !shared.install_link(generation, Arc::clone(&link)) {
@@ -226,42 +319,95 @@ async fn drive(shared: &Arc<Shared>, generation: u64, established: Established) 
         return;
     }
 
-    let end = pump(
+    match pump(
         shared,
         &link,
+        first_frame,
         &mut sender_events,
         &mut incoming,
         &mut jobs,
         &receiver,
         &mut closed,
     )
-    .await;
-    let (code, reason) = end_reason(&end);
-    shared.end_session(generation, code, &reason);
+    .await
+    {
+        PumpEnd::Ended(end) => {
+            let (code, reason) = end_reason(&end);
+            shared.end_session(generation, code, &reason);
+        }
+        PumpEnd::Replaced(peer_name) => {
+            let reason = if peer_name.is_empty() {
+                format!("another device connected to {}", link.host_name)
+            } else {
+                format!("{peer_name} connected to {}", link.host_name)
+            };
+            shared.end_session(generation, "replaced", &reason);
+        }
+    }
 }
 
 /// Serve the session until it ends: incoming frames, outbound jobs (handed to the sender while
 /// fewer than `IN_SENDER` are unfinished), the sender's reports, and the periodic latency report.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "each channel belongs to one side of the live session"
+)]
 async fn pump(
     shared: &Arc<Shared>,
     link: &Arc<Link>,
+    first_frame: Option<ControlFrame>,
     sender_events: &mut mpsc::UnboundedReceiver<TransferEvent>,
     incoming: &mut mpsc::Receiver<ControlFrame>,
     jobs: &mut mpsc::Receiver<OutJob>,
     receiver: &ReceiverInputs,
     closed: &mut SessionClosed,
-) -> Arc<SessionEnd> {
+) -> PumpEnd {
     let sender = &link.sender;
     let mut latency = interval_at(Instant::now() + LATENCY_EVERY, LATENCY_EVERY);
     latency.set_missed_tick_behavior(MissedTickBehavior::Delay);
     let mut sent = Sent::new();
+    let mut notice = HostNotice::default();
+    if let Some(frame) = first_frame {
+        match frame {
+            ControlFrame::HostNotice {
+                input_block,
+                helper_on,
+            } => {
+                if let Some(event) = notice.update(input_block, helper_on) {
+                    shared.events.push(event);
+                }
+            }
+            ControlFrame::HostBusy { peer_name } => {
+                closed.close();
+                return PumpEnd::Replaced(peer_name);
+            }
+            other => on_frame(shared, sender, receiver, other).await,
+        }
+    }
     loop {
         tokio::select! {
-            end = closed.wait() => return end,
+            biased;
             frame = incoming.recv() => match frame {
+                Some(ControlFrame::HostNotice { input_block, helper_on }) => {
+                    if let Some(event) = notice.update(input_block, helper_on) {
+                        shared.events.push(event);
+                    }
+                }
+                Some(ControlFrame::HostBusy { peer_name }) => {
+                    closed.close();
+                    return PumpEnd::Replaced(peer_name);
+                }
                 Some(frame) => on_frame(shared, sender, receiver, frame).await,
-                None => return closed.wait().await,
+                None => return PumpEnd::Ended(closed.wait().await),
             },
+            end = closed.wait() => {
+                while let Ok(frame) = incoming.try_recv() {
+                    if let ControlFrame::HostBusy { peer_name } = frame {
+                        return PumpEnd::Replaced(peer_name);
+                    }
+                }
+                return PumpEnd::Ended(end);
+            }
             Some(job) = jobs.recv(), if sent.len() < IN_SENDER => start_job(shared, link, sender, &mut sent, job),
             Some(event) = sender_events.recv() => on_sender_event(shared, link, &mut sent, event),
             _ = latency.tick() => {
@@ -271,6 +417,32 @@ async fn pump(
                 }
             }
         }
+    }
+}
+
+/// What the PC last said about its input, as Kotlin was told. A session starts at "input reaches
+/// Windows, helper off", which is also what `Disconnected` means.
+#[derive(Default)]
+struct HostNotice {
+    input_block: u8,
+    helper_on: bool,
+}
+
+impl HostNotice {
+    /// The event for a `HostNotice` frame, or `None` when it says nothing new. Known values are
+    /// 0 (flows), 1 (admin window), 2 (UAC prompt), 3 (PC locked), and 4 (remote input off); any
+    /// unknown value counts as 2 (a UAC prompt).
+    fn update(&mut self, input_block: u8, helper_on: bool) -> Option<Event> {
+        let input_block = if input_block > 4 { 2 } else { input_block };
+        if (self.input_block, self.helper_on) == (input_block, helper_on) {
+            return None;
+        }
+        self.input_block = input_block;
+        self.helper_on = helper_on;
+        Some(Event::HostNotice {
+            input_block,
+            helper_on,
+        })
     }
 }
 
@@ -444,9 +616,44 @@ mod tests {
     use super::*;
 
     #[test]
+    fn host_notices_become_events_once_per_change_and_unknown_blocks_read_as_2() {
+        let mut notice = HostNotice::default();
+        let event = |input_block, helper_on| {
+            Some(Event::HostNotice {
+                input_block,
+                helper_on,
+            })
+        };
+        assert_eq!(notice.update(0, false), None, "the session starts there");
+        assert_eq!(notice.update(1, false), event(1, false));
+        assert_eq!(notice.update(1, false), None);
+        assert_eq!(notice.update(9, false), event(2, false));
+        assert_eq!(notice.update(2, false), None, "9 already read as 2");
+        assert_eq!(notice.update(255, true), event(2, true));
+        assert_eq!(notice.update(3, true), event(3, true));
+        assert_eq!(notice.update(4, false), event(4, false));
+        assert_eq!(notice.update(4, false), None);
+        assert_eq!(notice.update(5, false), event(2, false));
+        assert_eq!(notice.update(0, false), event(0, false));
+    }
+
+    #[test]
+    fn version_errors_tell_which_device_to_update() {
+        assert_eq!(
+            classify(&SynkError::ProtocolVersion(PROTOCOL_VERSION - 1)),
+            ("protocol", OLDER_PC.to_owned())
+        );
+        assert_eq!(
+            classify(&SynkError::ProtocolVersion(PROTOCOL_VERSION + 1)),
+            ("protocol", NEWER_PC.to_owned())
+        );
+    }
+
+    #[test]
     fn every_error_variant_maps_to_its_contract_code() {
         let code = |err: SynkError| classify(&err).0;
         assert_eq!(code(SynkError::HandshakeRejected), "handshake_rejected");
+        assert_eq!(code(SynkError::PairingClosed), "pairing_closed");
         assert_eq!(code(SynkError::PeerMismatch), "peer_mismatch");
         assert_eq!(code(SynkError::PairingRejected), "pairing_failed");
         assert_eq!(code(SynkError::PairingFailed("x")), "pairing_failed");

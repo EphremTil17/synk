@@ -57,6 +57,8 @@ fn random_frame(kind: usize) -> ControlFrame {
             device_name: random_text(60),
             udp_port: below(65536) as u16,
             knows_peer: below(2) == 1,
+            app_version: "0.5.0".into(),
+            features: 0,
         },
         1 => ControlFrame::PairConfirm {
             accepted: below(2) == 1,
@@ -399,7 +401,10 @@ async fn a_key_event_overtakes_a_running_transfer() {
 async fn healthy_pair_measures_rtt_and_never_surfaces_keepalive_frames() {
     let (mut phone, mut host) = start_over_tls(pinned_pair().await);
     let deadline = Instant::now() + Duration::from_secs(4);
-    while phone.rtt_us.load(Ordering::Relaxed) == 0 || host.rtt_us.load(Ordering::Relaxed) == 0 {
+    while phone.rtt_us.load(Ordering::Relaxed) == 0
+        || host.rtt_us.load(Ordering::Relaxed) == 0
+        || phone.rtt_min_us.load(Ordering::Relaxed) == 0
+    {
         assert!(Instant::now() < deadline, "no RTT measured");
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
@@ -650,7 +655,8 @@ async fn invalid_bytes_from_the_peer_end_the_session_with_a_protocol_error() {
     let (sr, sw) = split(server);
     let mut session = Session::start(FrameReader::new(sr), FrameWriter::new(sw));
     let (_cr, mut cw) = split(client);
-    cw.write_all(&[0x53, 0x59, 3, 99, 0, 0, 0, 1, 0])
+    // A kind this build does not know, announcing more than the 64 KiB it may skip.
+    cw.write_all(&[0x53, 0x59, 4, 99, 0, 1, 0, 1, 0])
         .await
         .unwrap();
     let end = tokio::time::timeout(Duration::from_secs(2), session.closed.wait())

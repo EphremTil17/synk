@@ -5,7 +5,7 @@
 mod handshake;
 
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
 use tokio::io::{AsyncRead, AsyncWrite};
@@ -18,7 +18,12 @@ use crate::error::SynkError;
 use crate::protocol::{ChunkData, ControlFrame};
 use crate::transport::{FrameReader, FrameWriter};
 
-pub use handshake::{handshake, HandshakeOutcome, LocalInfo, PairingPrompt, Role};
+pub use handshake::{
+    handshake, HandshakeOutcome, LocalInfo, PairingPrompt, Role, PRE_PROMPT_TIMEOUT,
+};
+
+#[cfg(test)]
+mod tests;
 
 const HI_QUEUE: usize = 1024;
 const BULK_QUEUE: usize = 8;
@@ -28,6 +33,8 @@ const DEAD_AFTER: Duration = Duration::from_millis(6500);
 /// How long an orderly close may take to send `close_notify`, and to wait for the peer to close its side
 /// in return, before the connection is dropped anyway.
 const CLOSE_NOTIFY_BOUND: Duration = Duration::from_secs(1);
+/// Round-trip samples `rtt_min_us` is the smallest of.
+const RTT_WINDOW: usize = 8;
 
 /// A frame for the bulk lane: transfer traffic that must never delay interactive frames.
 #[derive(Debug)]
@@ -58,6 +65,7 @@ pub enum SessionEnd {
 pub struct SessionClosed {
     stop: Arc<watch::Sender<bool>>,
     orderly: Arc<AtomicBool>,
+    final_frame: Arc<Mutex<Option<ControlFrame>>>,
     end: watch::Receiver<Option<Arc<SessionEnd>>>,
 }
 
@@ -70,6 +78,17 @@ impl SessionClosed {
     /// Like `close`, but the writer first sends TLS `close_notify` (bounded to about a second), so the
     /// peer's session ends with `SessionEnd::PeerEnded` instead of an error. Frames still queued are dropped.
     pub fn close_orderly(&self) {
+        self.orderly.store(true, Ordering::Relaxed);
+        self.stop.send_replace(true);
+    }
+
+    /// Like `close_orderly`, but writes `frame` first (e.g. `HostBusy` when another phone takes
+    /// over) before sending TLS `close_notify`.
+    pub fn close_orderly_with(&self, frame: ControlFrame) {
+        *self
+            .final_frame
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = Some(frame);
         self.orderly.store(true, Ordering::Relaxed);
         self.stop.send_replace(true);
     }
@@ -103,6 +122,8 @@ pub struct SessionHandles {
     pub incoming: mpsc::Receiver<ControlFrame>,
     /// Latest round-trip time from keepalive pings, in microseconds; 0 until the first reply.
     pub rtt_us: Arc<AtomicU64>,
+    /// Smallest of the last 8 round-trip times, in microseconds; 0 until the first reply.
+    pub rtt_min_us: Arc<AtomicU64>,
     pub closed: SessionClosed,
 }
 
@@ -126,14 +147,15 @@ impl Session {
         let (end_tx, end_rx) = watch::channel(None);
         let stop_tx = Arc::new(stop_tx);
         let orderly = Arc::new(AtomicBool::new(false));
-        let rtt_us = Arc::new(AtomicU64::new(0));
+        let final_frame = Arc::new(Mutex::new(None));
+        let rtt = Rtt::default();
         let epoch = Instant::now();
 
         let read_task = tokio::spawn(read_loop(
             reader,
             incoming_tx,
             hi_tx.clone(),
-            Arc::clone(&rtt_us),
+            rtt.clone(),
             epoch,
             stop_rx.clone(),
             Arc::clone(&orderly),
@@ -145,6 +167,7 @@ impl Session {
             epoch,
             stop_rx,
             Arc::clone(&orderly),
+            Arc::clone(&final_frame),
         ));
         tokio::spawn(supervise(
             read_task,
@@ -158,13 +181,81 @@ impl Session {
             hi: hi_tx,
             bulk: bulk_tx,
             incoming: incoming_rx,
-            rtt_us,
+            rtt_us: rtt.last,
+            rtt_min_us: rtt.min,
             closed: SessionClosed {
                 stop: stop_tx,
                 orderly,
+                final_frame,
                 end: end_rx,
             },
         }
+    }
+}
+
+/// Where the read loop publishes round-trip times.
+#[derive(Clone, Default)]
+struct Rtt {
+    last: Arc<AtomicU64>,
+    min: Arc<AtomicU64>,
+}
+
+/// The last `RTT_WINDOW` round-trip samples.
+#[derive(Default)]
+struct RttWindow {
+    samples: [u64; RTT_WINDOW],
+    next: usize,
+    filled: usize,
+}
+
+impl RttWindow {
+    /// Add a sample and return the smallest of the samples kept.
+    fn push(&mut self, rtt_us: u64) -> u64 {
+        self.samples[self.next] = rtt_us;
+        self.next = (self.next + 1) % RTT_WINDOW;
+        self.filled = (self.filled + 1).min(RTT_WINDOW);
+        self.samples[..self.filled]
+            .iter()
+            .copied()
+            .min()
+            .unwrap_or(0)
+    }
+}
+
+/// Sends `HostNotice` frames on a session's interactive lane, one per change of what it says. The
+/// phone starts from "input reaches Windows, helper off", so that state is never sent first.
+pub struct HostNotifier {
+    hi: mpsc::Sender<ControlFrame>,
+    sent: Mutex<(u8, bool)>,
+}
+
+impl HostNotifier {
+    pub const fn new(hi: mpsc::Sender<ControlFrame>) -> Self {
+        Self {
+            hi,
+            sent: Mutex::new((0, false)),
+        }
+    }
+
+    /// Tell the phone `input_block` and `helper_on` unless that is what it was last told. Never
+    /// waits: when the lane is full nothing is sent and the next call tries again. True when a frame
+    /// was queued.
+    pub fn notify(&self, input_block: u8, helper_on: bool) -> bool {
+        let mut sent = self.sent.lock().unwrap_or_else(PoisonError::into_inner);
+        if *sent == (input_block, helper_on) {
+            return false;
+        }
+        let queued = self
+            .hi
+            .try_send(ControlFrame::HostNotice {
+                input_block,
+                helper_on,
+            })
+            .is_ok();
+        if queued {
+            *sent = (input_block, helper_on);
+        }
+        queued
     }
 }
 
@@ -199,7 +290,7 @@ async fn read_loop<R: AsyncRead + Unpin>(
     mut reader: FrameReader<R>,
     incoming: mpsc::Sender<ControlFrame>,
     hi: mpsc::Sender<ControlFrame>,
-    rtt_us: Arc<AtomicU64>,
+    rtt: Rtt,
     epoch: Instant,
     mut stop: watch::Receiver<bool>,
     orderly: Arc<AtomicBool>,
@@ -209,6 +300,7 @@ async fn read_loop<R: AsyncRead + Unpin>(
     // A large frame (2 MiB of clipboard text on a slow link) holds the peer's pings behind it, so
     // bytes still arriving count as liveness, not only complete frames.
     let mut seen = reader.bytes_received();
+    let mut window = RttWindow::default();
     loop {
         // `recv` is cancel-safe, so racing it against the other branches never loses bytes.
         let frame = tokio::select! {
@@ -238,8 +330,9 @@ async fn read_loop<R: AsyncRead + Unpin>(
                 let _ = hi.try_send(ControlFrame::Pong { timestamp_us });
             }
             ControlFrame::Pong { timestamp_us } => {
-                let rtt = micros_since(epoch).saturating_sub(timestamp_us).max(1);
-                rtt_us.store(rtt, Ordering::Relaxed);
+                let sample = micros_since(epoch).saturating_sub(timestamp_us).max(1);
+                rtt.last.store(sample, Ordering::Relaxed);
+                rtt.min.store(window.push(sample), Ordering::Relaxed);
             }
             other => {
                 tokio::select! {
@@ -258,6 +351,7 @@ async fn write_loop<W: AsyncWrite + Unpin>(
     epoch: Instant,
     mut stop: watch::Receiver<bool>,
     orderly: Arc<AtomicBool>,
+    final_frame: Arc<Mutex<Option<ControlFrame>>>,
 ) -> SessionEnd {
     let mut keepalive = interval(PING_INTERVAL);
     keepalive.set_missed_tick_behavior(MissedTickBehavior::Delay);
@@ -266,6 +360,13 @@ async fn write_loop<W: AsyncWrite + Unpin>(
             biased;
             () = stopped(&mut stop) => {
                 if orderly.load(Ordering::Relaxed) {
+                    let last = final_frame
+                        .lock()
+                        .unwrap_or_else(PoisonError::into_inner)
+                        .take();
+                    if let Some(frame) = last {
+                        let _ = timeout(CLOSE_NOTIFY_BOUND, writer.send(&frame)).await;
+                    }
                     let _ = timeout(CLOSE_NOTIFY_BOUND, writer.shutdown()).await;
                 }
                 return SessionEnd::Closed;

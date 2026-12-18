@@ -8,14 +8,15 @@ use rustls::{ClientConfig, ServerConfig};
 use socket2::{SockRef, TcpKeepalive};
 use tokio::io::{split, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadHalf, WriteHalf};
 use tokio::net::TcpStream;
+use tokio::sync::Semaphore;
 use tokio::time::timeout;
 use tokio_rustls::{TlsAcceptor, TlsConnector, TlsStream};
 
 use crate::crypto::sha256;
 use crate::error::{SynkError, SynkResult};
 use crate::protocol::control::{
-    decode_payload, encode_chunk_into, encode_into, kind_allowed_before_auth, parse_header,
-    HEADER_LEN,
+    decode_payload, encode_chunk_into, encode_into, is_known_kind, kind_allowed_before_auth,
+    parse_header, version_answer, HEADER_LEN,
 };
 use crate::protocol::ControlFrame;
 
@@ -23,6 +24,14 @@ const TCP_CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 const TLS_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 const KEEPALIVE_IDLE: Duration = Duration::from_secs(10);
 const KEEPALIVE_INTERVAL: Duration = Duration::from_secs(2);
+/// How long a refused connection is kept open for the client to read the TLS alert.
+const LINGER_AFTER_REFUSAL: Duration = Duration::from_secs(2);
+/// Maximum concurrent linger tasks spawned on `PeerMismatch`; excess sockets drop immediately.
+const MAX_LINGER: usize = 8;
+/// Maximum unread client bytes drained during a linger before closing the socket.
+const MAX_LINGER_BYTES: usize = 4 * 1024;
+
+static LINGER_SLOTS: Semaphore = Semaphore::const_new(MAX_LINGER);
 
 /// Unsent bytes the kernel may hold per connection on Linux and Android: one chunk. Anything more
 /// would sit ahead of a keystroke that the writer picks next.
@@ -69,6 +78,38 @@ impl MtlsPeerStream {
     /// Next frame. Cancel-safe: bytes already read stay buffered if the future is dropped.
     pub async fn recv(&mut self) -> SynkResult<ControlFrame> {
         recv_frame(&mut self.rbuf, &mut self.stream).await
+    }
+
+    /// Send TLS `close_notify` so the peer sees a clean close instead of an abrupt drop.
+    pub async fn shutdown(&mut self) -> SynkResult<()> {
+        self.stream.shutdown().await.map_err(classify_io)
+    }
+
+    /// Tell a peer whose first frame had another protocol version which version this side speaks
+    /// (a bare `Hello` header), so its decoder reports the mismatch.
+    pub async fn send_version_answer(&mut self) -> SynkResult<()> {
+        self.wbuf.clear();
+        self.wbuf.extend_from_slice(&version_answer());
+        write_encoded(&mut self.stream, &mut self.wbuf).await
+    }
+
+    /// Write `bytes` as they are, bypassing the encoder (tests play older peers with it).
+    #[cfg(test)]
+    pub(crate) async fn send_raw(&mut self, bytes: &[u8]) -> SynkResult<()> {
+        self.wbuf.clear();
+        self.wbuf.extend_from_slice(bytes);
+        write_encoded(&mut self.stream, &mut self.wbuf).await
+    }
+
+    /// Read exactly `len` bytes, bypassing the decoder (tests play older peers with it).
+    #[cfg(test)]
+    pub(crate) async fn recv_raw(&mut self, len: usize) -> SynkResult<Vec<u8>> {
+        let mut out = vec![0; len];
+        self.stream
+            .read_exact(&mut out)
+            .await
+            .map_err(classify_io)?;
+        Ok(out)
     }
 
     /// Split into independent reader and writer halves; buffered unread bytes move to the reader,
@@ -184,13 +225,15 @@ impl ReadBuffer {
         }
     }
 
-    /// Decode the next frame if it is fully buffered. Otherwise make room for the missing bytes
-    /// (at most the kind's limit, known from the header) and return `None`.
+    /// Decode the next frame if it is fully buffered, dropping whole frames of kinds this build does
+    /// not know (legal only after the handshake). Otherwise make room for the missing bytes (at most
+    /// the kind's limit, known from the header) and return `None`.
     fn try_parse(&mut self) -> SynkResult<Option<ControlFrame>> {
-        let avail = &self.buf[self.pos..];
-        let missing = if avail.len() < HEADER_LEN {
-            HEADER_LEN - avail.len()
-        } else {
+        let missing = loop {
+            let avail = &self.buf[self.pos..];
+            if avail.len() < HEADER_LEN {
+                break HEADER_LEN - avail.len();
+            }
             let (kind, len) = parse_header(avail)?;
             if self.pre_auth && !kind_allowed_before_auth(kind) {
                 return Err(SynkError::Protocol(format!(
@@ -198,17 +241,19 @@ impl ReadBuffer {
                 )));
             }
             let need = HEADER_LEN + len;
-            if avail.len() >= need {
-                let frame = decode_payload(kind, &avail[HEADER_LEN..need]);
-                self.pos += need;
-                if self.pos == self.buf.len() {
-                    self.buf.clear();
-                    self.pos = 0;
-                    self.buf.shrink_to(KEEP_BUFFER_BYTES);
-                }
+            if avail.len() < need {
+                break need - avail.len();
+            }
+            let frame = is_known_kind(kind).then(|| decode_payload(kind, &avail[HEADER_LEN..need]));
+            self.pos += need;
+            if self.pos == self.buf.len() {
+                self.buf.clear();
+                self.pos = 0;
+                self.buf.shrink_to(KEEP_BUFFER_BYTES);
+            }
+            if let Some(frame) = frame {
                 return frame.map(Some);
             }
-            need - avail.len()
         };
         if self.pos > 0 {
             self.buf.drain(..self.pos);
@@ -312,14 +357,54 @@ pub async fn accept_mtls(
     server_config: Arc<ServerConfig>,
 ) -> SynkResult<MtlsPeerStream> {
     tune_socket(&tcp)?;
-    let tls = timeout(
+    let accepted = timeout(
         TLS_HANDSHAKE_TIMEOUT,
-        TlsAcceptor::from(server_config).accept(tcp),
+        TlsAcceptor::from(server_config).accept(tcp).into_fallible(),
     )
     .await
-    .map_err(|_| SynkError::Timeout("TLS handshake"))?
-    .map_err(|err| classify_handshake(&err))?;
-    finish(TlsStream::Server(tls))
+    .map_err(|_| SynkError::Timeout("TLS handshake"))?;
+    match accepted {
+        Ok(tls) => finish(TlsStream::Server(tls)),
+        Err((err, tcp)) => {
+            let rejection = classify_handshake(&err);
+            if matches!(rejection, SynkError::PeerMismatch) {
+                spawn_linger(tcp, &LINGER_SLOTS, MAX_LINGER_BYTES);
+            }
+            Err(rejection)
+        }
+    }
+}
+
+fn spawn_linger(tcp: TcpStream, slots: &'static Semaphore, max_bytes: usize) -> bool {
+    let Ok(permit) = slots.try_acquire() else {
+        return false;
+    };
+    tokio::spawn(async move {
+        let _permit = permit;
+        linger(tcp, max_bytes).await;
+    });
+    true
+}
+
+/// Close a connection whose client certificate was refused without resetting it. A TLS 1.3 client
+/// has finished its handshake and sent its first frame by the time our alert reaches it; dropping
+/// the socket with that frame unread makes the OS send a reset, which can arrive first and discard
+/// the alert, so the phone would see a dropped connection instead of a refusal. So: end our side,
+/// then read whatever comes until the peer closes (bounded in time and bytes), and only then let go.
+async fn linger(mut tcp: TcpStream, max_bytes: usize) {
+    let _ = timeout(LINGER_AFTER_REFUSAL, async {
+        let _ = tcp.shutdown().await;
+        let mut sink = [0u8; 1024];
+        let mut drained = 0usize;
+        while drained < max_bytes {
+            let cap = sink.len().min(max_bytes - drained);
+            match tcp.read(&mut sink[..cap]).await {
+                Ok(0) | Err(_) => break,
+                Ok(n) => drained += n,
+            }
+        }
+    })
+    .await;
 }
 
 /// Dial a remote Synk host (5 s to connect) and complete the mutual TLS 1.3 handshake (10 s limit).
@@ -593,6 +678,118 @@ mod tests {
         }
     }
 
+    fn raw_frame(kind: u8, payload: &[u8]) -> Vec<u8> {
+        let mut bytes = vec![PROTOCOL_MAGIC[0], PROTOCOL_MAGIC[1], PROTOCOL_VERSION, kind];
+        bytes.extend_from_slice(&u32::try_from(payload.len()).unwrap().to_be_bytes());
+        bytes.extend_from_slice(payload);
+        bytes
+    }
+
+    #[tokio::test]
+    async fn after_the_handshake_unknown_kinds_are_skipped_and_known_frames_may_grow() {
+        let (mut client, server) = duplex(256 * 1024);
+        let mut reader = FrameReader::new(server);
+        let ping = ControlFrame::Ping { timestamp_us: 9 };
+        let mut longer_ping = encode_frame(&ping).unwrap();
+        longer_ping.extend_from_slice(&[1, 2, 3]);
+        longer_ping[7] += 3;
+        let mut stream = raw_frame(20, &vec![0xAB; 64 * 1024]);
+        stream.extend(raw_frame(255, &[]));
+        stream.extend(longer_ping);
+        stream.extend(raw_frame(0, &[7; 10]));
+        stream.extend(encode_frame(&ControlFrame::Pong { timestamp_us: 1 }).unwrap());
+        client.write_all(&stream).await.unwrap();
+        assert_eq!(
+            timeout(Duration::from_secs(5), reader.recv())
+                .await
+                .unwrap()
+                .unwrap(),
+            ping
+        );
+        assert_eq!(
+            timeout(Duration::from_secs(5), reader.recv())
+                .await
+                .unwrap()
+                .unwrap(),
+            ControlFrame::Pong { timestamp_us: 1 }
+        );
+
+        // Larger than 64 KiB: still the end of the session.
+        let (mut client, server) = duplex(1024);
+        let mut reader = FrameReader::new(server);
+        client
+            .write_all(&raw_frame(20, &vec![0; 64 * 1024 + 1])[..HEADER_LEN])
+            .await
+            .unwrap();
+        assert!(matches!(
+            timeout(Duration::from_secs(5), reader.recv())
+                .await
+                .unwrap(),
+            Err(SynkError::Protocol(_))
+        ));
+        assert!(reader.buf.buf.capacity() < 64 * 1024);
+    }
+
+    #[tokio::test]
+    async fn before_the_handshake_an_unknown_kind_is_still_an_error() {
+        let (mut client, server) = duplex(1024);
+        let mut reader = FrameReader::new(server);
+        reader.buf.pre_auth = true;
+        client.write_all(&raw_frame(19, &[1])).await.unwrap();
+        assert!(matches!(
+            timeout(Duration::from_secs(5), reader.recv())
+                .await
+                .unwrap(),
+            Err(SynkError::Protocol(_))
+        ));
+    }
+
+    /// Random kinds and lengths after the handshake: never a panic, never a buffer beyond the
+    /// largest per-kind cap, and every frame either decodes, is skipped, or ends the stream.
+    #[test]
+    #[expect(
+        clippy::cast_possible_truncation,
+        reason = "the generator's values are cut to bytes and lengths on purpose"
+    )]
+    fn random_kinds_and_lengths_never_panic_or_overallocate() {
+        let mut rng = 0x2545_F491_4F6C_DD1D_u64;
+        let mut next = move || {
+            rng ^= rng << 13;
+            rng ^= rng >> 7;
+            rng ^= rng << 17;
+            rng
+        };
+        for _ in 0..3000 {
+            let mut rb = ReadBuffer::new(false);
+            let kind = next() as u8;
+            let len = match next() % 4 {
+                0 => (next() % 64) as usize,
+                1 => (next() % (64 * 1024 + 2)) as usize,
+                2 => 64 * 1024 + (next() % 3) as usize,
+                _ => (next() % (3 << 20)) as usize,
+            };
+            let mut header = vec![PROTOCOL_MAGIC[0], PROTOCOL_MAGIC[1], PROTOCOL_VERSION, kind];
+            header.extend_from_slice(&(len as u32).to_be_bytes());
+            rb.buf.extend_from_slice(&header);
+            // An error or a decoded frame (header only, zero length) ends this round.
+            if !matches!(rb.try_parse(), Ok(None)) {
+                continue;
+            }
+            // Only a length within the kind's cap gets this far, and only it is reserved.
+            assert!(
+                is_known_kind(kind) || len <= 64 * 1024,
+                "kind {kind} len {len}"
+            );
+            assert!(
+                rb.buf.capacity() <= (HEADER_LEN + len).max(2 * READ_CHUNK),
+                "kind {kind} len {len}"
+            );
+            let body: Vec<u8> = (0..len.min(70_000)).map(|_| next() as u8).collect();
+            rb.buf.extend_from_slice(&body);
+            let _ = rb.try_parse();
+        }
+    }
+
     #[tokio::test]
     async fn hostile_headers_are_rejected_without_buffering_the_announced_size() {
         let header = |version: u8, kind: u8, len: u32| {
@@ -637,5 +834,54 @@ mod tests {
             .await
             .unwrap();
         assert!(matches!(reader.recv().await, Err(SynkError::Protocol(_))));
+    }
+
+    #[tokio::test]
+    async fn linger_stops_draining_at_the_byte_cap_and_bounds_concurrency() {
+        static SLOTS: Semaphore = Semaphore::const_new(MAX_LINGER);
+
+        // Byte cap: flooding more than MAX_LINGER_BYTES closes the socket well before LINGER_AFTER_REFUSAL.
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (client_res, server_res) = tokio::join!(TcpStream::connect(addr), listener.accept());
+        let mut client = client_res.unwrap();
+        let (server, _) = server_res.unwrap();
+        let task = tokio::spawn(linger(server, MAX_LINGER_BYTES));
+        client
+            .write_all(&vec![0xAB; MAX_LINGER_BYTES + 2048])
+            .await
+            .unwrap();
+        timeout(Duration::from_millis(500), task)
+            .await
+            .expect("linger must exit once MAX_LINGER_BYTES are drained, without waiting 2 s")
+            .unwrap();
+
+        // Concurrency cap: only MAX_LINGER (8) tasks can linger at once; excess sockets drop immediately.
+        assert_eq!(MAX_LINGER, 8);
+        let mut clients = Vec::new();
+        for _ in 0..MAX_LINGER {
+            let (c, s) = tokio::join!(TcpStream::connect(addr), listener.accept());
+            clients.push(c.unwrap());
+            assert!(spawn_linger(s.unwrap().0, &SLOTS, MAX_LINGER_BYTES));
+        }
+        assert_eq!(SLOTS.available_permits(), 0);
+
+        let (extra_client, extra_server) =
+            tokio::join!(TcpStream::connect(addr), listener.accept());
+        let _extra_client = extra_client.unwrap();
+        assert!(
+            !spawn_linger(extra_server.unwrap().0, &SLOTS, MAX_LINGER_BYTES),
+            "socket past MAX_LINGER must be dropped without spawning"
+        );
+
+        // Dropping the held clients closes EOF on the lingering sockets and frees all permits promptly.
+        drop(clients);
+        timeout(Duration::from_millis(500), async {
+            while SLOTS.available_permits() < MAX_LINGER {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("lingering tasks release permits once clients close");
     }
 }

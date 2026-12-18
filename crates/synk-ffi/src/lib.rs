@@ -3,6 +3,8 @@
 //! `engine` owns the connection, pointer path and transfers on top of `synk-core`'s handshake and
 //! session runner; `jni_bridge` is the thin `extern "system"` layer Kotlin calls.
 
+#[cfg(any(test, target_os = "android"))]
+mod crash;
 mod discovery;
 pub mod engine;
 pub mod events;

@@ -45,6 +45,10 @@ pub enum SynkError {
     #[error("the peer rejected the TLS handshake (not trusted or not in pairing mode)")]
     HandshakeRejected,
 
+    /// A pairing attempt was refused in TLS because the peer is not accepting new devices.
+    #[error("the peer is not accepting new devices")]
+    PairingClosed,
+
     /// We rejected the peer's certificate: it is not the pinned one (the peer's identity changed, or
     /// it is a different device).
     #[error("the peer's certificate is not the trusted one (its identity changed, or it is another device)")]

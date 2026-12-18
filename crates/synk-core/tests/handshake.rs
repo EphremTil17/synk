@@ -39,6 +39,7 @@ fn phone_info() -> LocalInfo {
         device_id: "phone-1".into(),
         device_name: "Pixel".into(),
         udp_port: 0,
+        features: 0,
     }
 }
 
@@ -47,6 +48,7 @@ fn host_info() -> LocalInfo {
         device_id: "host-1".into(),
         device_name: "PC".into(),
         udp_port: 41722,
+        features: 0,
     }
 }
 
@@ -193,6 +195,8 @@ fn hello(knows_peer: bool) -> ControlFrame {
         device_name: "Pixel".into(),
         udp_port: 0,
         knows_peer,
+        app_version: "0.5.0".into(),
+        features: 0,
     }
 }
 
@@ -338,6 +342,8 @@ async fn a_host_announcing_udp_port_zero_is_refused_before_any_pairing_step() {
                 device_name: "PC".into(),
                 udp_port: 0,
                 knows_peer: false,
+                app_version: "0.5.0".into(),
+                features: 0,
             })
             .await
             .unwrap();
@@ -436,6 +442,88 @@ async fn control_frames_before_the_handshake_completes_are_rejected() {
     );
 }
 
+/// Build a raw v4 `Hello` wire frame with an arbitrary `app_version` (bypassing the local
+/// encoder's 32-byte limit, like a hostile or future peer).
+fn raw_hello_frame(app_version: &str) -> Vec<u8> {
+    let mut payload = Vec::new();
+    let push_str = |buf: &mut Vec<u8>, s: &str| {
+        let len = u16::try_from(s.len()).unwrap();
+        buf.extend_from_slice(&len.to_be_bytes());
+        buf.extend_from_slice(s.as_bytes());
+    };
+    push_str(&mut payload, "phone-1");
+    push_str(&mut payload, "Pixel");
+    payload.extend_from_slice(&0u16.to_be_bytes());
+    payload.push(1); // knows_peer = true
+    push_str(&mut payload, app_version);
+    payload.extend_from_slice(&0u32.to_be_bytes());
+
+    let mut frame = vec![0x53, 0x59, 4, 1];
+    frame.extend_from_slice(&u32::try_from(payload.len()).unwrap().to_be_bytes());
+    frame.extend_from_slice(&payload);
+    frame
+}
+
+#[tokio::test]
+async fn hello_app_version_strips_control_chars_and_caps_at_32_bytes_without_failing() {
+    let long_ascii = "v".repeat(300);
+    let long_utf8 = "é".repeat(150); // 300 bytes
+    let cases = [
+        ("0.5\u{0}\u{1b}[31m\n.0", "0.5[31m.0".to_owned()),
+        ("0.5\u{202e}.0", "0.5.0".to_owned()),
+        (long_ascii.as_str(), "v".repeat(32)),
+        (long_utf8.as_str(), "é".repeat(16)),
+    ];
+    for (sent, expected) in cases {
+        let ids = ids();
+        let server_cfg = build_server_config(
+            &ids.host,
+            PeerTrustMode::Pinned([ids.phone.fingerprint_sha256].into()),
+        )
+        .unwrap();
+        let client_cfg = build_client_config(
+            &ids.phone,
+            PeerTrustMode::Pinned([ids.host.fingerprint_sha256].into()),
+        )
+        .unwrap();
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let bytes = raw_hello_frame(sent);
+
+        let phone_task = tokio::spawn(async move {
+            let tcp = TcpStream::connect(addr).await.unwrap();
+            let name = rustls::pki_types::ServerName::try_from("synk.local").unwrap();
+            let mut tls = tokio_rustls::TlsConnector::from(client_cfg)
+                .connect(name, tcp)
+                .await
+                .unwrap();
+            tls.write_all(&bytes).await.unwrap();
+            tls.flush().await.unwrap();
+            // Keep stream alive until host finishes its handshake.
+            let mut drain = [0u8; 256];
+            let _ = tokio::io::AsyncReadExt::read(&mut tls, &mut drain).await;
+        });
+
+        let (tcp, _) = listener.accept().await.unwrap();
+        let mut host = accept_mtls(tcp, server_cfg).await.unwrap();
+        let prompt = ScriptedPrompt::new(true);
+        let outcome = handshake(
+            &mut host,
+            Role::Host,
+            &host_info(),
+            true,
+            ids.host.fingerprint_sha256,
+            &*prompt,
+        )
+        .await
+        .unwrap_or_else(|err| panic!("handshake failed for {sent:?}: {err}"));
+        phone_task.abort();
+        assert_eq!(outcome.peer_app_version, expected, "sent {sent:?}");
+        assert!(outcome.peer_app_version.len() <= 32);
+        assert!(!outcome.peer_app_version.chars().any(char::is_control));
+    }
+}
+
 #[tokio::test]
 async fn hello_with_control_characters_or_empty_id_is_rejected() {
     for (id, name) in [
@@ -450,6 +538,8 @@ async fn hello_with_control_characters_or_empty_id_is_rejected() {
                     device_name: name.into(),
                     udp_port: 0,
                     knows_peer: false,
+                    app_version: "0.5.0".into(),
+                    features: 0,
                 })
                 .await
                 .unwrap();
@@ -506,7 +596,7 @@ async fn hostile_headers_are_rejected_during_the_handshake() {
         h
     };
     // A Hello announcing ~4 GiB: refused from the header alone.
-    let outcome = host_against_raw_bytes(header(3, 1, u32::MAX)).await;
+    let outcome = host_against_raw_bytes(header(4, 1, u32::MAX)).await;
     assert!(
         matches!(outcome, Err(SynkError::Protocol(_))),
         "{outcome:?}"
@@ -518,7 +608,7 @@ async fn hostile_headers_are_rejected_during_the_handshake() {
     };
     let text = err.to_string();
     assert!(
-        text.contains("version 2") && text.contains("version 3") && text.contains("other device"),
+        text.contains("version 2") && text.contains("version 4") && text.contains("other device"),
         "{text}"
     );
 }

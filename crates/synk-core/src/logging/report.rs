@@ -22,6 +22,26 @@ pub fn write_bug_report(
     log_file: Option<&Path>,
     output_path: &Path,
 ) -> SynkResult<PathBuf> {
+    write_bug_report_with_crash(
+        platform_label,
+        device_name,
+        extra_status,
+        log_file,
+        None,
+        output_path,
+    )
+}
+
+/// Like [`write_bug_report`], also appending a bounded `--- Last crash ---` section from
+/// `crash_file` when present so a logged panic survives log growth or rotation.
+pub fn write_bug_report_with_crash(
+    platform_label: &str,
+    device_name: &str,
+    extra_status: &str,
+    log_file: Option<&Path>,
+    crash_file: Option<&Path>,
+    output_path: &Path,
+) -> SynkResult<PathBuf> {
     if let Some(parent) = output_path.parent() {
         fs::create_dir_all(parent)?;
     }
@@ -35,7 +55,7 @@ pub fn write_bug_report(
         _ => "(no log file recorded yet)".to_string(),
     };
 
-    let report = format!(
+    let mut report = format!(
         "=== Synk Diagnostic Bug Report ===\n\
          Version: {version}\n\
          Platform: {platform_label}\n\
@@ -49,8 +69,30 @@ pub fn write_bug_report(
         arch = std::env::consts::ARCH,
     );
 
+    if let Some(path) = crash_file.filter(|p| p.is_file()) {
+        let crash_body = redact(&read_head_utf8(path, MAX_REPORT_LOG_BYTES));
+        if !crash_body.trim().is_empty() {
+            report.push_str("\n--- Last crash ---\n");
+            report.push_str(&crash_body);
+            if !crash_body.ends_with('\n') {
+                report.push('\n');
+            }
+        }
+    }
+
     fs::write(output_path, report)?;
     Ok(output_path.to_path_buf())
+}
+
+fn read_head_utf8(path: &Path, max_bytes: usize) -> String {
+    let Ok(file) = fs::File::open(path) else {
+        return "(failed to read crash file)".to_string();
+    };
+    let mut bytes = Vec::new();
+    if file.take(max_bytes as u64).read_to_end(&mut bytes).is_err() {
+        return "(failed to read crash file)".to_string();
+    }
+    String::from_utf8_lossy(&bytes).into_owned()
 }
 
 fn read_tail_utf8(path: &Path, max_bytes: usize) -> String {

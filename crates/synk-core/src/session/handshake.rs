@@ -11,8 +11,14 @@ use crate::crypto::{derive_pairing_code, random_bytes, sas_commitment};
 use crate::error::{SynkError, SynkResult};
 use crate::protocol::ControlFrame;
 use crate::transport::MtlsPeerStream;
+use crate::APP_VERSION;
 
 const STEP_TIMEOUT: Duration = Duration::from_secs(10);
+/// Overall cap on every connection's handshake steps before any pairing prompt.
+///
+/// It covers Hello, and the nonce commit and reveal when pairing, trusted or not, so a stalling
+/// peer cannot hold a connection, or the host's single untrusted-handshake slot, longer than this.
+pub const PRE_PROMPT_TIMEOUT: Duration = Duration::from_secs(12);
 const PROMPT_TIMEOUT: Duration = Duration::from_secs(60);
 const PAIRING_TIMEOUT: Duration = Duration::from_secs(90);
 
@@ -38,6 +44,8 @@ pub struct LocalInfo {
     pub device_name: String,
     /// The host's UDP input port; the phone sends 0.
     pub udp_port: u16,
+    /// Feature bits carried in `Hello.features` (e.g. `FEATURE_USER_INITIATED`).
+    pub features: u32,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -51,6 +59,10 @@ pub struct HandshakeOutcome {
     pub peer_name: String,
     pub peer_fp: [u8; 32],
     pub peer_udp_port: u16,
+    /// The peer's app version from its `Hello` ("0.5.0").
+    pub peer_app_version: String,
+    /// The peer's feature bits from its `Hello`.
+    pub peer_features: u32,
     /// Both users confirmed the code just now: the caller must pin `peer_fp`.
     pub paired_now: bool,
     /// Phone-to-host UDP input key, derived from this TLS session; no frame carries it.
@@ -65,6 +77,8 @@ impl std::fmt::Debug for HandshakeOutcome {
             .field("peer_name", &self.peer_name)
             .field("peer_fp", &hex::encode(self.peer_fp))
             .field("peer_udp_port", &self.peer_udp_port)
+            .field("peer_app_version", &self.peer_app_version)
+            .field("peer_features", &self.peer_features)
             .field("paired_now", &self.paired_now)
             .field("udp_key", &"<redacted>")
             .finish()
@@ -76,9 +90,14 @@ struct PeerHello {
     name: String,
     udp_port: u16,
     knows_peer: bool,
+    app_version: String,
+    features: u32,
 }
 
 /// Run the handshake on a freshly connected, mutually authenticated stream. The phone sends first.
+///
+/// Each side's `Hello` carries this build's `APP_VERSION` and no feature bits. A host whose first
+/// frame has another protocol version answers with its own version before it fails.
 ///
 /// The caller pins the peer iff `paired_now`. A host that has to run SAS without trusting the
 /// peer relies on its TLS verifier having accepted the peer only while pairing mode is open.
@@ -95,32 +114,50 @@ pub async fn handshake(
         device_name: local.device_name.clone(),
         udp_port: local.udp_port,
         knows_peer: local_trusts_peer,
+        app_version: APP_VERSION.to_owned(),
+        features: local.features,
     };
-    let peer = match role {
-        Role::Phone => {
-            stream.send(&hello).await?;
-            recv_hello(stream).await?
+    let (peer, peer_fp, need_sas, nonces) = timeout(PRE_PROMPT_TIMEOUT, async {
+        let peer = match role {
+            Role::Phone => {
+                stream.send(&hello).await?;
+                recv_hello(stream).await?
+            }
+            Role::Host => {
+                let peer = match recv_hello(stream).await {
+                    Err(err @ SynkError::ProtocolVersion(_)) => {
+                        let _ = timeout(STEP_TIMEOUT, stream.send_version_answer()).await;
+                        return Err(err);
+                    }
+                    other => other?,
+                };
+                stream.send(&hello).await?;
+                peer
+            }
+        };
+        if role == Role::Phone && peer.udp_port == 0 {
+            return Err(SynkError::Protocol(
+                "the host announced no input port".into(),
+            ));
         }
-        Role::Host => {
-            let peer = recv_hello(stream).await?;
-            stream.send(&hello).await?;
-            peer
-        }
-    };
-    if role == Role::Phone && peer.udp_port == 0 {
-        return Err(SynkError::Protocol(
-            "the host announced no input port".into(),
-        ));
-    }
 
-    let peer_fp = stream.peer_fingerprint();
-    let need_sas = !(local_trusts_peer && peer.knows_peer);
-    if need_sas {
+        let peer_fp = stream.peer_fingerprint();
+        let need_sas = !(local_trusts_peer && peer.knows_peer);
+        let nonces = if need_sas {
+            Some(exchange_nonces(stream, role).await?)
+        } else {
+            None
+        };
+        Ok((peer, peer_fp, need_sas, nonces))
+    })
+    .await
+    .map_err(|_| SynkError::Timeout("handshake"))??;
+
+    if let Some((np, nw)) = nonces {
         let (fp_phone, fp_host) = match role {
             Role::Phone => (local_fp, peer_fp),
             Role::Host => (peer_fp, local_fp),
         };
-        let (np, nw) = exchange_nonces(stream, role).await?;
         let confirmed = async {
             let ekm = stream.export_key(SAS_EXPORTER_LABEL)?;
             let code = derive_pairing_code(&ekm, &fp_phone, &fp_host, &np, &nw);
@@ -141,6 +178,8 @@ pub async fn handshake(
         peer_name: peer.name,
         peer_fp,
         peer_udp_port: peer.udp_port,
+        peer_app_version: peer.app_version,
+        peer_features: peer.features,
         paired_now: need_sas,
         udp_key: stream.export_key(UDP_EXPORTER_LABEL)?,
     })
@@ -172,6 +211,8 @@ async fn recv_hello(stream: &mut MtlsPeerStream) -> SynkResult<PeerHello> {
             device_name,
             udp_port,
             knows_peer,
+            app_version,
+            features,
         } => {
             validate_hello_text(&device_id, &device_name)?;
             Ok(PeerHello {
@@ -179,6 +220,8 @@ async fn recv_hello(stream: &mut MtlsPeerStream) -> SynkResult<PeerHello> {
                 name: device_name,
                 udp_port,
                 knows_peer,
+                app_version,
+                features,
             })
         }
         other => Err(unexpected(&other, "Hello")),

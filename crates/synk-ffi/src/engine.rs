@@ -76,6 +76,9 @@ pub struct Snapshot {
     pub discovered_hosts: Vec<DiscoveredHost>,
     pub trusted_hosts: Vec<TrustedHostView>,
     pub telemetry: TelemetrySnapshot,
+    /// This build's app version and commit (`synk_core::APP_VERSION`, `synk_core::BUILD_COMMIT`).
+    pub app_version: &'static str,
+    pub build_commit: &'static str,
 }
 
 /// What identifies a transfer before its source is ready to send.
@@ -115,10 +118,10 @@ impl PointerLink {
         }
     }
 
-    /// Send one state packet carrying the current buttons and the given motion.
-    fn send(&self, dx: i16, dy: i16, wheel_x: i16, wheel_y: i16) -> bool {
+    /// Send one state packet carrying the current buttons, the given motion and `modifiers`.
+    fn send(&self, dx: i16, dy: i16, wheel_x: i16, wheel_y: i16, modifiers: u8) -> bool {
         let state = lock(&self.state);
-        self.transmit(*state, dx, dy, wheel_x, wheel_y)
+        self.transmit(*state, dx, dy, wheel_x, wheel_y, modifiers)
     }
 
     /// Send `state` with the given motion. The caller holds the `state` lock.
@@ -126,10 +129,19 @@ impl PointerLink {
         clippy::cast_possible_truncation,
         reason = "the state word packs the buttons and three press counters into one byte each"
     )]
-    fn transmit(&self, state: u32, dx: i16, dy: i16, wheel_x: i16, wheel_y: i16) -> bool {
+    fn transmit(
+        &self,
+        state: u32,
+        dx: i16,
+        dy: i16,
+        wheel_x: i16,
+        wheel_y: i16,
+        modifiers: u8,
+    ) -> bool {
         let packet = InputState {
             buttons: state as u8,
             press: [(state >> 8) as u8, (state >> 16) as u8, (state >> 24) as u8],
+            modifiers,
             dx,
             dy,
             wheel_y,
@@ -162,7 +174,7 @@ impl PointerLink {
             }
         }
         *state = next;
-        self.transmit(next, 0, 0, 0, 0)
+        self.transmit(next, 0, 0, 0, 0, 0)
     }
 }
 
@@ -228,6 +240,9 @@ pub(crate) struct Link {
     pub receiver: ReceiverInputs,
     pub closed: SessionClosed,
     pub rtt_us: Arc<AtomicU64>,
+    pub rtt_min_us: Arc<AtomicU64>,
+    /// The PC's app version from its `Hello`.
+    pub host_app_version: String,
     pub pending: Pending,
 }
 
@@ -328,6 +343,7 @@ pub(crate) struct Shared {
     link: RwLock<Option<Arc<Link>>>,
     state: Mutex<SessionState>,
     hosts: Mutex<HostList>,
+    local_addrs: Mutex<discovery::LocalAddrs>,
     discovery: Mutex<DiscoverySlot>,
     client_configs: Mutex<ClientConfigs>,
     /// Streams of unknown size being copied; the rest wait here.
@@ -379,19 +395,20 @@ impl Shared {
     }
 
     /// Start connecting, replacing whatever connection or attempt exists.
-    fn connect(self: &Arc<Self>, addr: SocketAddr, pairing_mode: bool) {
+    fn connect(self: &Arc<Self>, addr: SocketAddr, pairing_mode: bool, user_initiated: bool) {
         let mut state = lock(&self.state);
         state.last_generation += 1;
         let generation = state.last_generation;
         if let Some(old) = state.current.take() {
             let announce = old.live;
-            self.stop(&old, "replaced", "replaced by a newer connection", announce);
+            self.stop(&old, "switched", "switched to another connection", announce);
         }
         let task = self.handle.spawn(session::run(
             Arc::clone(self),
             generation,
             addr,
             pairing_mode,
+            user_initiated,
         ));
         state.current = Some(Current {
             generation,
@@ -494,6 +511,7 @@ impl Shared {
         let connected = Event::Connected {
             host_name: link.host_name.clone(),
             host_ip: link.host_ip.clone(),
+            host_app_version: link.host_app_version.clone(),
         };
         // Publish the link first: Kotlin reacts to the event by sending.
         *write(&self.link) = Some(link);
@@ -533,7 +551,9 @@ impl Shared {
         state.current = None;
         let (code, message) = session::classify(error);
         let disconnected = match error {
-            SynkError::HandshakeRejected | SynkError::PairingRejected => Some("rejected"),
+            SynkError::HandshakeRejected
+            | SynkError::PairingClosed
+            | SynkError::PairingRejected => Some("rejected"),
             SynkError::PeerMismatch => Some("peer_mismatch"),
             _ => None,
         };
@@ -547,6 +567,28 @@ impl Shared {
                 code,
             });
         }
+    }
+
+    /// The attempt of `generation` was turned away with `HostBusy` because another phone is live.
+    #[expect(
+        clippy::significant_drop_tightening,
+        reason = "the state lock stays held while the event is queued, so a concurrent connect cannot interleave"
+    )]
+    pub(crate) fn host_busy(&self, generation: u64, host_name: &str, peer_name: &str) {
+        let mut state = lock(&self.state);
+        if state.current.as_ref().map(|c| c.generation) != Some(generation) {
+            return;
+        }
+        state.current = None;
+        let who = if peer_name.is_empty() {
+            "another device"
+        } else {
+            peer_name
+        };
+        self.events.push(Event::Error {
+            code: "host_busy",
+            message: format!("{host_name} is connected to {who}. Tap Connect to switch."),
+        });
     }
 
     /// Start listening for beacons unless it already is, or discovery is off.
@@ -578,7 +620,12 @@ impl Shared {
         if announcement.beacon.device_id == self.device_id {
             return;
         }
-        if lock(&self.hosts).seen(announcement, Instant::now()) {
+        let now = Instant::now();
+        if lock(&self.local_addrs).is_self_or_loopback(announcement.source_ip, now) {
+            return;
+        }
+        let trusted = lock(&self.trust).is_trusted_id(&announcement.beacon.device_id);
+        if lock(&self.hosts).seen(announcement, trusted, now) {
             self.events.push(Event::HostsChanged);
         }
     }
@@ -689,6 +736,7 @@ impl Engine {
             link: RwLock::new(None),
             state: Mutex::new(SessionState::default()),
             hosts: Mutex::new(HostList::new()),
+            local_addrs: Mutex::new(discovery::LocalAddrs::system()),
             discovery: Mutex::new(DiscoverySlot {
                 runner: discovery,
                 task: None,
@@ -731,10 +779,14 @@ impl Engine {
             connected_ip: link.as_ref().map(|l| l.host_ip.clone()),
             discovered_hosts,
             trusted_hosts,
-            telemetry: shared.telemetry.snapshot(
-                link.as_ref()
-                    .map_or(0, |l| l.rtt_us.load(Ordering::Relaxed)),
-            ),
+            telemetry: shared.telemetry.snapshot(link.as_ref().map_or((0, 0), |l| {
+                (
+                    l.rtt_us.load(Ordering::Relaxed),
+                    l.rtt_min_us.load(Ordering::Relaxed),
+                )
+            })),
+            app_version: synk_core::APP_VERSION,
+            build_commit: synk_core::BUILD_COMMIT,
         }
     }
 
@@ -744,9 +796,20 @@ impl Engine {
     }
 
     /// Connect (or pair, with `pairing_mode`) to a host; a connection that already exists is replaced.
-    /// A host that announced an incompatible protocol version is refused with an `Error` and the
-    /// existing connection stays.
+    /// Automatic reconnects leave `user_initiated` false; a tap on Connect sets it true so the PC
+    /// may take over from another phone.
     pub fn connect(&self, ip: &str, port: u16, pairing_mode: bool) {
+        self.connect_with_intent(ip, port, pairing_mode, false);
+    }
+
+    /// Connect with explicit user-initiated intent (`Hello.features` bit 0).
+    pub fn connect_with_intent(
+        &self,
+        ip: &str,
+        port: u16,
+        pairing_mode: bool,
+        user_initiated: bool,
+    ) {
         let Ok(addr) = ip.parse::<IpAddr>().map(|ip| SocketAddr::new(ip, port)) else {
             self.shared.events.push(Event::Error {
                 code: "io",
@@ -756,9 +819,9 @@ impl Engine {
         };
         let update_needed = lock(&self.shared.hosts).update_needed_at(ip, port, Instant::now());
         let message = match update_needed {
-            "pc" => "this PC runs an older version of Synk; update Synk on the PC",
-            "phone" => "this PC runs a newer version of Synk; update Synk on this phone",
-            _ => return self.shared.connect(addr, pairing_mode),
+            "pc" => session::OLDER_PC,
+            "phone" => session::NEWER_PC,
+            _ => return self.shared.connect(addr, pairing_mode, user_initiated),
         };
         self.shared.events.push(Event::Error {
             code: "protocol",
@@ -904,13 +967,14 @@ impl Engine {
         wheel_x: i16,
         wheel_y: i16,
         event_nanos: u64,
+        modifiers: u8,
     ) -> bool {
         let link = read(&self.shared.link);
         let Some(link) = link.as_ref() else {
             return false;
         };
-        let sent = link.pointer.send(dx8, dy8, wheel_x, wheel_y);
-        if sent {
+        let sent = link.pointer.send(dx8, dy8, wheel_x, wheel_y, modifiers);
+        if sent && event_nanos != 0 && (dx8 != 0 || dy8 != 0 || wheel_x != 0 || wheel_y != 0) {
             let micros = monotonic_nanos().saturating_sub(event_nanos) / 1000;
             self.shared.telemetry.touch_to_wire.record_us(micros);
         }
@@ -931,7 +995,7 @@ impl Engine {
         self.shared.handle.spawn(async move {
             for gap in BUTTON_REPEAT_GAPS {
                 tokio::time::sleep(gap).await;
-                pointer.send(0, 0, 0, 0);
+                pointer.send(0, 0, 0, 0, 0);
             }
         });
         sent
@@ -1126,6 +1190,8 @@ pub(crate) mod test_support {
             receiver,
             closed: handles.closed.clone(),
             rtt_us: Arc::clone(&handles.rtt_us),
+            rtt_min_us: Arc::clone(&handles.rtt_min_us),
+            host_app_version: "0.5.0".into(),
             pending: Pending::new(),
         });
         TestLink {
@@ -1172,6 +1238,7 @@ mod tests {
     use std::net::UdpSocket;
 
     use synk_core::crypto::UdpOpener;
+    use synk_core::protocol::MODIFIER_CTRL;
 
     use super::test_support::{self, test_link, TestLink};
     use super::*;
@@ -1237,7 +1304,7 @@ mod tests {
         let (pointer, rx, mut opener) = pointer_pair();
         pointer.set_buttons(0b001);
         next(&rx, &mut opener);
-        assert!(pointer.send(8, -8, 120, -120));
+        assert!(pointer.send(8, -8, 120, -120, MODIFIER_CTRL));
         let moved = next(&rx, &mut opener);
         assert_eq!(
             (
@@ -1246,11 +1313,18 @@ mod tests {
                 moved.dx,
                 moved.dy,
                 moved.wheel_x,
-                moved.wheel_y
+                moved.wheel_y,
+                moved.modifiers
             ),
-            (1, [1, 0, 0], 8, -8, 120, -120)
+            (1, [1, 0, 0], 8, -8, 120, -120, MODIFIER_CTRL)
         );
         assert_eq!(pointer.telemetry.packets_sent.load(Ordering::Relaxed), 2);
+        pointer.set_buttons(0b001);
+        assert_eq!(
+            next(&rx, &mut opener).modifiers,
+            0,
+            "a button repeat holds no Ctrl"
+        );
     }
 
     /// A packet's state and its sequence number are fixed together: whatever the interleaving of
@@ -1278,7 +1352,7 @@ mod tests {
             let (pointer, done) = (Arc::clone(&pointer), Arc::clone(&done));
             std::thread::spawn(move || {
                 while !done.load(Ordering::Relaxed) {
-                    pointer.send(1, 1, 0, 0);
+                    pointer.send(1, 1, 0, 0, 0);
                     std::thread::yield_now();
                 }
             })
@@ -1423,6 +1497,28 @@ mod tests {
         assert_eq!(rows[0]["device_id"], "pc-1");
         assert_eq!(rows[0]["is_trusted"], true);
         assert_eq!(rows[0]["update_needed"], "");
+    }
+
+    /// AC-41 wiring: `host_seen` asks the trust store, so forged ids sent from the paired PC's own
+    /// address never evict it.
+    #[test]
+    fn spoofed_ids_from_the_paired_pcs_address_never_hide_it_from_the_snapshot() {
+        let t = TestEngine::start("spoofed-paired");
+        let shared = t.shared();
+        let version = synk_core::protocol::PROTOCOL_VERSION;
+        t.pin("desk", [1; 32]);
+        shared.host_seen(beacon("desk", "10.0.0.2", 41721, version));
+        for i in 0..crate::hosts::MAX_HOSTS_PER_IP {
+            shared.host_seen(beacon(&format!("fake-{i}"), "10.0.0.2", 41721, version));
+        }
+        let json = serde_json::to_value(t.engine.snapshot()).unwrap();
+        let ids: Vec<&str> = json["discovered_hosts"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|h| h["device_id"].as_str().unwrap())
+            .collect();
+        assert!(ids.contains(&"desk"), "the paired PC is hidden: {ids:?}");
     }
 
     #[test]
@@ -2017,5 +2113,83 @@ mod tests {
         };
         assert_eq!(reported(3), 1, "{events:?}");
         release.store(true, Ordering::SeqCst);
+    }
+
+    #[test]
+    fn zero_timestamp_or_zero_delta_packets_do_not_pollute_touch_to_wire() {
+        let t = TestEngine::start("touch-to-wire");
+        let host = t.live_link([1; 32], 4);
+        // Ensure monotonic_nanos() is well above zero so recording event_nanos == 0 would stand out.
+        std::thread::sleep(Duration::from_millis(20));
+
+        assert!(t.engine.send_pointer(0, 0, 0, 0, 0, 0));
+        assert!(t.engine.send_pointer(0, 0, 0, 0, monotonic_nanos(), 0));
+        assert!(t.engine.send_pointer(8, 0, 0, 0, 0, 0));
+        assert_eq!(
+            host.link
+                .pointer
+                .telemetry
+                .packets_sent
+                .load(Ordering::Relaxed),
+            3,
+            "synthetic packets still transmit"
+        );
+        assert_eq!(t.shared().telemetry.touch_to_wire.percentile_us(50), 0);
+        assert_eq!(t.shared().telemetry.touch_to_wire.percentile_us(99), 0);
+
+        assert!(t.engine.send_pointer(8, 0, 0, 0, monotonic_nanos(), 0));
+        assert_eq!(
+            host.link
+                .pointer
+                .telemetry
+                .packets_sent
+                .load(Ordering::Relaxed),
+            4
+        );
+        assert!(t.shared().telemetry.touch_to_wire.percentile_us(99) < 10_000);
+    }
+
+    /// AC-31 (HOSTILE-1, contract 7): beacons from loopback (`127.0.0.1`, `::1`, `::ffff:127.0.0.1`)
+    /// and from the phone's own addresses are dropped before `HostList`; a real LAN beacon is listed.
+    #[test]
+    fn beacons_from_loopback_and_own_addresses_are_dropped_before_host_list() {
+        use synk_core::discovery::DiscoveryBeacon;
+        use synk_core::protocol::PROTOCOL_VERSION;
+
+        let t = TestEngine::start("beacon-self-filter");
+        lock(&t.shared().local_addrs).set_override(vec![
+            "192.168.1.50".parse().unwrap(),
+            "fe80::50".parse().unwrap(),
+        ]);
+        let make = |id: &str, name: &str, ip: &str| PeerAnnouncement {
+            source_ip: ip.parse().unwrap(),
+            beacon: DiscoveryBeacon {
+                device_id: id.to_owned(),
+                device_name: name.to_owned(),
+                control_port: 41721,
+            },
+            protocol_version: PROTOCOL_VERSION,
+        };
+        t.shared().host_seen(make("lo4", "Loop4", "127.0.0.1"));
+        t.shared().host_seen(make("lo6", "Loop6", "::1"));
+        t.shared()
+            .host_seen(make("lomap", "LoopMapped", "::ffff:127.0.0.1"));
+        t.shared().host_seen(make("own4", "Own4", "192.168.1.50"));
+        t.shared().host_seen(make("own6", "Own6", "fe80::50"));
+        t.shared()
+            .host_seen(make("ownmap", "OwnMapped", "::ffff:192.168.1.50"));
+        t.shared().host_seen(make("lan", "Real PC", "192.168.1.20"));
+
+        let snap = t.engine.snapshot();
+        let ids: Vec<&str> = snap
+            .discovered_hosts
+            .iter()
+            .map(|h| h.device_id.as_str())
+            .collect();
+        assert_eq!(
+            ids,
+            ["lan"],
+            "loopback and own-address beacons must be dropped: {ids:?}"
+        );
     }
 }

@@ -25,11 +25,25 @@ const KIND_PONG: u8 = 14;
 const KIND_TRANSFER_ACCEPT: u8 = 15;
 const KIND_TRANSFER_ASK: u8 = 16;
 const KIND_TRANSFER_CREDIT: u8 = 17;
+const KIND_HOST_NOTICE: u8 = 18;
+const KIND_HOST_BUSY: u8 = 19;
+
+/// `Hello.features` bit 0 (phone -> PC): the user explicitly started this connect (tap Connect),
+/// so the PC may take over an active session with another phone instead of replying `HostBusy`.
+pub const FEATURE_USER_INITIATED: u32 = 1 << 0;
 
 const SMALL_FRAME_MAX: usize = 4 * 1024;
 const KEY_EVENT_MAX: usize = 16 * 1024;
 const CLIPBOARD_TEXT_MAX: usize = MAX_CLIPBOARD_TEXT_BYTES + 64;
 const TRANSFER_CHUNK_MAX: usize = TRANSFER_CHUNK_BYTES + 64;
+/// Largest payload of a frame kind this build does not know; after the handshake such a frame is
+/// read and dropped, so a newer peer can add kinds without a version bump.
+const UNKNOWN_FRAME_MAX: usize = 64 * 1024;
+
+/// Longest `Hello::app_version`, in bytes.
+pub const MAX_APP_VERSION_BYTES: usize = 32;
+/// Longest `HostBusy::peer_name`, in bytes.
+pub const MAX_PEER_NAME_BYTES: usize = 128;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct KeyEventFrame {
@@ -94,6 +108,10 @@ pub enum ControlFrame {
         udp_port: u16,
         /// True when the sender already trusts the receiver's certificate fingerprint.
         knows_peer: bool,
+        /// The sender's app version ("0.5.0"), at most `MAX_APP_VERSION_BYTES`.
+        app_version: String,
+        /// Feature bits (bit 0 = `FEATURE_USER_INITIATED`).
+        features: u32,
     },
     PairConfirm {
         accepted: bool,
@@ -175,6 +193,19 @@ pub enum ControlFrame {
     Pong {
         timestamp_us: u64,
     },
+    /// PC -> phone: whether Windows lets the phone's input through, and whether the admin helper is on.
+    HostNotice {
+        /// 0 input reaches Windows, 1 an administrator window is in front, 2 a UAC prompt is up,
+        /// 3 the PC is locked, 4 remote input is turned off on the PC. Sent as is; the phone reads
+        /// values it does not know as 2.
+        input_block: u8,
+        helper_on: bool,
+    },
+    /// PC -> phone (after handshake, then the PC closes): another phone owns the PC, or took over.
+    HostBusy {
+        /// Name of the phone that owns the PC (sanitised, capped at `MAX_PEER_NAME_BYTES`).
+        peer_name: String,
+    },
 }
 
 impl ControlFrame {
@@ -211,6 +242,8 @@ impl ControlFrame {
             Self::TransferCredit { .. } => "TransferCredit",
             Self::Ping { .. } => "Ping",
             Self::Pong { .. } => "Pong",
+            Self::HostNotice { .. } => "HostNotice",
+            Self::HostBusy { .. } => "HostBusy",
         }
     }
 }
@@ -224,7 +257,7 @@ pub(crate) const fn kind_allowed_before_auth(kind: u8) -> bool {
     )
 }
 
-/// Largest payload a frame of this kind may carry; `None` for an unknown kind.
+/// Largest payload a frame of this kind may carry; `None` for a kind this build does not know.
 const fn max_payload(kind: u8) -> Option<usize> {
     match kind {
         KIND_HELLO
@@ -240,7 +273,9 @@ const fn max_payload(kind: u8) -> Option<usize> {
         | KIND_TRANSFER_ASK
         | KIND_TRANSFER_CREDIT
         | KIND_PING
-        | KIND_PONG => Some(SMALL_FRAME_MAX),
+        | KIND_PONG
+        | KIND_HOST_NOTICE
+        | KIND_HOST_BUSY => Some(SMALL_FRAME_MAX),
         KIND_KEY_EVENT => Some(KEY_EVENT_MAX),
         KIND_CLIPBOARD_TEXT => Some(CLIPBOARD_TEXT_MAX),
         KIND_TRANSFER_CHUNK => Some(TRANSFER_CHUNK_MAX),
@@ -248,8 +283,31 @@ const fn max_payload(kind: u8) -> Option<usize> {
     }
 }
 
+/// True for the frame kinds this build decodes; the reader skips the others after the handshake.
+pub(crate) const fn is_known_kind(kind: u8) -> bool {
+    max_payload(kind).is_some()
+}
+
+/// The 8 bytes a host answers a first frame of another protocol version with: a `Hello` header of
+/// its own version and no payload, so the peer's decoder names the mismatch instead of seeing the
+/// connection close.
+pub(crate) const fn version_answer() -> [u8; HEADER_LEN] {
+    [
+        PROTOCOL_MAGIC[0],
+        PROTOCOL_MAGIC[1],
+        PROTOCOL_VERSION,
+        KIND_HELLO,
+        0,
+        0,
+        0,
+        0,
+    ]
+}
+
 /// Validate an 8-byte header and return `(kind, payload_len)`. Everything a receiver needs to decide
-/// whether to buffer the payload is checked here, so nothing is allocated for a bad header.
+/// whether to buffer the payload is checked here, so nothing is allocated for a bad header. A kind
+/// this build does not know may carry up to `UNKNOWN_FRAME_MAX`; whether it is legal at all is the
+/// reader's call.
 pub(crate) fn parse_header(header: &[u8]) -> SynkResult<(u8, usize)> {
     debug_assert!(header.len() >= HEADER_LEN);
     if header[0..2] != PROTOCOL_MAGIC {
@@ -259,8 +317,7 @@ pub(crate) fn parse_header(header: &[u8]) -> SynkResult<(u8, usize)> {
         return Err(SynkError::ProtocolVersion(header[2]));
     }
     let kind = header[3];
-    let max = max_payload(kind)
-        .ok_or_else(|| SynkError::Protocol(format!("unknown control frame kind {kind}")))?;
+    let max = max_payload(kind).unwrap_or(UNKNOWN_FRAME_MAX);
     let len = u32::from_be_bytes([header[4], header[5], header[6], header[7]]) as usize;
     if len > max {
         return Err(SynkError::Protocol(format!(
@@ -306,12 +363,19 @@ pub fn encode_into(buf: &mut Vec<u8>, frame: &ControlFrame) -> SynkResult<()> {
             device_name,
             udp_port,
             knows_peer,
+            app_version,
+            features,
         } => {
+            if app_version.len() > MAX_APP_VERSION_BYTES {
+                return Err(SynkError::Protocol("app version too long".into()));
+            }
             begin_frame(buf, KIND_HELLO);
             write_str(buf, device_id)?;
             write_str(buf, device_name)?;
             buf.extend_from_slice(&udp_port.to_be_bytes());
             buf.push(u8::from(*knows_peer));
+            write_str(buf, app_version)?;
+            buf.extend_from_slice(&features.to_be_bytes());
             KIND_HELLO
         }
         ControlFrame::PairConfirm { accepted } => {
@@ -459,6 +523,20 @@ pub fn encode_into(buf: &mut Vec<u8>, frame: &ControlFrame) -> SynkResult<()> {
             buf.extend_from_slice(&timestamp_us.to_be_bytes());
             KIND_PONG
         }
+        ControlFrame::HostNotice {
+            input_block,
+            helper_on,
+        } => {
+            begin_frame(buf, KIND_HOST_NOTICE);
+            buf.push(*input_block);
+            buf.push(u8::from(*helper_on));
+            KIND_HOST_NOTICE
+        }
+        ControlFrame::HostBusy { peer_name } => {
+            begin_frame(buf, KIND_HOST_BUSY);
+            write_str(buf, peer_name)?;
+            KIND_HOST_BUSY
+        }
     };
     finish_frame(buf, kind)
 }
@@ -510,16 +588,50 @@ pub fn decode_frame(bytes: &[u8]) -> SynkResult<ControlFrame> {
     decode_payload(kind, &bytes[HEADER_LEN..])
 }
 
+/// Strip control and bidi-override characters from untrusted peer text and cap it at `max_bytes`
+/// on a UTF-8 character boundary.
+fn sanitize_text(raw: &str, max_bytes: usize) -> String {
+    let mut out = String::with_capacity(raw.len().min(max_bytes));
+    for ch in raw.chars() {
+        if ch.is_control()
+            || matches!(
+                ch,
+                '\u{061C}'
+                    | '\u{200E}'..='\u{200F}'
+                    | '\u{202A}'..='\u{202E}'
+                    | '\u{2066}'..='\u{2069}'
+            )
+        {
+            continue;
+        }
+        if out.len() + ch.len_utf8() > max_bytes {
+            break;
+        }
+        out.push(ch);
+    }
+    out
+}
+
+/// Decode the payload of a known kind. Bytes after the fields this build knows are ignored, so a
+/// newer peer can append fields without a version bump.
 pub(crate) fn decode_payload(kind: u8, payload: &[u8]) -> SynkResult<ControlFrame> {
     let mut cursor = Cursor::new(payload);
-
-    let frame = match kind {
-        KIND_HELLO => ControlFrame::Hello {
-            device_id: cursor.read_str()?,
-            device_name: cursor.read_str()?,
-            udp_port: cursor.read_u16()?,
-            knows_peer: cursor.read_bool()?,
-        },
+    Ok(match kind {
+        KIND_HELLO => {
+            let device_id = cursor.read_str()?;
+            let device_name = cursor.read_str()?;
+            let udp_port = cursor.read_u16()?;
+            let knows_peer = cursor.read_bool()?;
+            let app_version = sanitize_text(&cursor.read_str()?, MAX_APP_VERSION_BYTES);
+            ControlFrame::Hello {
+                device_id,
+                device_name,
+                udp_port,
+                knows_peer,
+                app_version,
+                features: cursor.read_u32()?,
+            }
+        }
         KIND_PAIR_CONFIRM => ControlFrame::PairConfirm {
             accepted: cursor.read_bool()?,
         },
@@ -639,21 +751,19 @@ pub(crate) fn decode_payload(kind: u8, payload: &[u8]) -> SynkResult<ControlFram
         KIND_PONG => ControlFrame::Pong {
             timestamp_us: cursor.read_u64()?,
         },
+        KIND_HOST_NOTICE => ControlFrame::HostNotice {
+            input_block: cursor.read_u8()?,
+            helper_on: cursor.read_bool()?,
+        },
+        KIND_HOST_BUSY => ControlFrame::HostBusy {
+            peer_name: sanitize_text(&cursor.read_str()?, MAX_PEER_NAME_BYTES),
+        },
         other => {
             return Err(SynkError::Protocol(format!(
                 "unknown control frame kind {other}"
             )))
         }
-    };
-
-    if cursor.remaining() != 0 {
-        return Err(SynkError::Protocol(format!(
-            "unexpected {} trailing bytes in control frame",
-            cursor.remaining()
-        )));
-    }
-
-    Ok(frame)
+    })
 }
 
 fn write_str(out: &mut Vec<u8>, s: &str) -> SynkResult<()> {
@@ -754,6 +864,8 @@ mod tests {
                 device_name: "Pixel 10 Pro XL".to_string(),
                 udp_port: 41722,
                 knows_peer: true,
+                app_version: "0.5.0".to_string(),
+                features: 0x8000_0001,
             },
             ControlFrame::PairConfirm { accepted: false },
             ControlFrame::PairCommit {
@@ -846,6 +958,10 @@ mod tests {
             },
             ControlFrame::Ping { timestamp_us: 5 },
             ControlFrame::Pong { timestamp_us: 6 },
+            ControlFrame::HostNotice {
+                input_block: 3,
+                helper_on: true,
+            },
         ]
     }
 
@@ -894,14 +1010,29 @@ mod tests {
     #[test]
     fn an_older_header_is_a_clear_version_error_naming_both_versions() {
         let mut bytes = encode_frame(&ControlFrame::Ping { timestamp_us: 1 }).unwrap();
-        bytes[2] = 2;
+        bytes[2] = 3;
         let err = decode_frame(&bytes).unwrap_err();
-        assert!(matches!(err, SynkError::ProtocolVersion(2)));
+        assert!(matches!(err, SynkError::ProtocolVersion(3)));
         let text = err.to_string();
         assert!(
-            text.contains("version 2") && text.contains("version 3"),
+            text.contains("version 3") && text.contains("version 4"),
             "{text}"
         );
+    }
+
+    /// A 0.4.0 phone's first frame, recorded from the v3 encoder: `Hello{device_id: "phone-1",
+    /// device_name: "Pixel", udp_port: 41722, knows_peer: false}`.
+    const V3_HELLO: [u8; 27] = [
+        0x53, 0x59, 0x03, 0x01, 0x00, 0x00, 0x00, 0x13, 0x00, 0x07, b'p', b'h', b'o', b'n', b'e',
+        b'-', b'1', 0x00, 0x05, b'P', b'i', b'x', b'e', b'l', 0xA2, 0xFA, 0x00,
+    ];
+
+    #[test]
+    fn a_recorded_v3_hello_is_a_version_error_naming_version_3() {
+        assert!(matches!(
+            decode_frame(&V3_HELLO),
+            Err(SynkError::ProtocolVersion(3))
+        ));
     }
 
     #[test]
@@ -922,24 +1053,26 @@ mod tests {
         assert!(parse_header(&header(KIND_TRANSFER_CHUNK, TRANSFER_CHUNK_MAX as u32)).is_ok());
         assert!(parse_header(&header(KIND_TRANSFER_CHUNK, TRANSFER_CHUNK_MAX as u32 + 1)).is_err());
         assert!(parse_header(&header(KIND_CLIPBOARD_TEXT, CLIPBOARD_TEXT_MAX as u32)).is_ok());
-        assert!(parse_header(&header(0, 1)).is_err());
         assert!(parse_header(&header(KIND_TRANSFER_ACCEPT, 4096)).is_ok());
         assert!(parse_header(&header(KIND_TRANSFER_ASK, 4096)).is_ok());
         assert!(parse_header(&header(KIND_TRANSFER_CREDIT, 4096)).is_ok());
-        assert!(parse_header(&header(18, 1)).is_err());
+        assert!(parse_header(&header(KIND_HOST_NOTICE, 4096)).is_ok());
+        assert!(parse_header(&header(KIND_HOST_BUSY, 4096)).is_ok());
+        // A kind this build does not know may carry up to 64 KiB, and no more.
+        for kind in [0, 20, 200, 255] {
+            assert_eq!(
+                parse_header(&header(kind, UNKNOWN_FRAME_MAX as u32)).unwrap(),
+                (kind, UNKNOWN_FRAME_MAX)
+            );
+            assert!(parse_header(&header(kind, UNKNOWN_FRAME_MAX as u32 + 1)).is_err());
+        }
     }
 
     #[test]
-    fn decoding_is_strict() {
+    fn decoding_is_strict_about_what_it_knows() {
         let mut ping = encode_frame(&ControlFrame::Ping { timestamp_us: 1 }).unwrap();
         ping.push(0);
         assert!(decode_frame(&ping).is_err(), "length mismatch");
-
-        // Trailing byte accounted for by the header is still rejected.
-        let mut padded = encode_frame(&ControlFrame::PairConfirm { accepted: true }).unwrap();
-        padded.push(0);
-        padded[7] += 1;
-        assert!(decode_frame(&padded).is_err(), "trailing bytes");
 
         let mut bad_bool = encode_frame(&ControlFrame::PairConfirm { accepted: true }).unwrap();
         bad_bool[HEADER_LEN] = 2;
@@ -948,6 +1081,68 @@ mod tests {
         let mut bad_kind = encode_frame(&ControlFrame::Ping { timestamp_us: 1 }).unwrap();
         bad_kind[3] = 200;
         assert!(decode_frame(&bad_kind).is_err(), "unknown kind");
+    }
+
+    #[test]
+    fn bytes_after_the_known_fields_of_every_kind_are_ignored() {
+        for frame in sample_frames() {
+            let mut bytes = encode_frame(&frame).unwrap();
+            let extra = [0xEE_u8; 300];
+            bytes.extend_from_slice(&extra);
+            let len = u32::from_be_bytes([bytes[4], bytes[5], bytes[6], bytes[7]]);
+            bytes[4..HEADER_LEN].copy_from_slice(&(len + 300).to_be_bytes());
+            if parse_header(&bytes).is_ok() {
+                assert_eq!(
+                    decode_frame(&bytes).unwrap(),
+                    frame,
+                    "{}",
+                    frame.kind_name()
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn hello_carries_the_app_version_and_features_at_its_end() {
+        let hello = |app_version: String| ControlFrame::Hello {
+            device_id: "p".into(),
+            device_name: "P".into(),
+            udp_port: 1,
+            knows_peer: false,
+            app_version,
+            features: 0x0102_0304,
+        };
+        let bytes = encode_frame(&hello("0.5.0".into())).unwrap();
+        assert!(bytes.ends_with(&[0, 5, b'0', b'.', b'5', b'.', b'0', 1, 2, 3, 4]));
+
+        let long = "9".repeat(MAX_APP_VERSION_BYTES + 1);
+        assert!(encode_frame(&hello(long.clone())).is_err());
+        let mut payload = Vec::new();
+        write_str(&mut payload, "p").unwrap();
+        write_str(&mut payload, "P").unwrap();
+        payload.extend_from_slice(&[0, 1, 0]);
+        write_str(&mut payload, &long).unwrap();
+        payload.extend_from_slice(&[0; 4]);
+        let decoded = decode_payload(KIND_HELLO, &payload).unwrap();
+        assert_eq!(
+            decoded,
+            ControlFrame::Hello {
+                device_id: "p".into(),
+                device_name: "P".into(),
+                udp_port: 1,
+                knows_peer: false,
+                app_version: "9".repeat(MAX_APP_VERSION_BYTES),
+                features: 0,
+            },
+            "decoder caps oversized peer app_version instead of rejecting"
+        );
+    }
+
+    #[test]
+    fn the_version_answer_is_a_bare_hello_header_of_this_version() {
+        let answer = version_answer();
+        assert_eq!(parse_header(&answer).unwrap(), (KIND_HELLO, 0));
+        assert_eq!(answer[2], PROTOCOL_VERSION);
     }
 
     #[test]
@@ -1020,9 +1215,11 @@ mod tests {
             for _ in 0..2000 {
                 let len = (next() % 300) as usize;
                 let payload: Vec<u8> = (0..len).map(|_| next() as u8).collect();
-                // Anything may come of random bytes except a panic, and what decodes re-encodes.
+                // Anything may come of random bytes except a panic, and what decodes re-encodes to
+                // the bytes it was read from (anything after them is ignored).
                 if let Ok(frame) = decode_payload(kind, &payload) {
-                    assert_eq!(encode_frame(&frame).unwrap()[HEADER_LEN..], payload[..]);
+                    let encoded = encode_frame(&frame).unwrap();
+                    assert!(payload.starts_with(&encoded[HEADER_LEN..]));
                 }
             }
         }
@@ -1059,5 +1256,29 @@ mod tests {
             .map(ControlFrame::kind_name)
             .collect();
         assert!(names.contains(&"TransferAccept") && names.contains(&"TransferStop"));
+    }
+
+    #[test]
+    fn host_busy_frame_kind_19_round_trips_sanitizes_and_is_post_auth_only() {
+        assert!(!kind_allowed_before_auth(KIND_HOST_BUSY));
+        let frame = ControlFrame::HostBusy {
+            peer_name: "Pixel\x00\x1b[31m\n\u{202e} 9".into(),
+        };
+        let encoded = encode_frame(&frame).unwrap();
+        assert_eq!(encoded[3], 19);
+        assert_eq!(
+            decode_frame(&encoded).unwrap(),
+            ControlFrame::HostBusy {
+                peer_name: "Pixel[31m 9".into(),
+            }
+        );
+        let long = ControlFrame::HostBusy {
+            peer_name: "a".repeat(300),
+        };
+        let decoded = decode_frame(&encode_frame(&long).unwrap()).unwrap();
+        let ControlFrame::HostBusy { peer_name } = decoded else {
+            panic!("expected HostBusy");
+        };
+        assert_eq!(peer_name.len(), MAX_PEER_NAME_BYTES);
     }
 }

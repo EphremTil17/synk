@@ -85,7 +85,7 @@ fn sending_pointer_packets_allocates_nothing_when_connected_or_not() {
         let phone = TestPhone::start("alloc-offline");
         let before = allocations();
         for _ in 0..100 {
-            assert!(!phone.engine.send_pointer(1, 1, 0, 0, monotonic_nanos()));
+            assert!(!phone.engine.send_pointer(1, 1, 0, 0, monotonic_nanos(), 0));
         }
         assert_eq!(allocations() - before, 0, "the rejected path allocated");
         phone
@@ -98,10 +98,12 @@ fn sending_pointer_packets_allocates_nothing_when_connected_or_not() {
     let _session = host.accept_session();
 
     // Warm up anything lazily initialised (clock epoch, thread locals) before counting.
-    assert!(phone.engine.send_pointer(1, 1, 0, 0, monotonic_nanos()));
+    assert!(phone.engine.send_pointer(1, 1, 0, 0, monotonic_nanos(), 0));
     let before = allocations();
     for i in 0..500i16 {
-        assert!(phone.engine.send_pointer(i, -i, 0, 120, monotonic_nanos()));
+        assert!(phone
+            .engine
+            .send_pointer(i, -i, 0, 120, monotonic_nanos(), 0));
     }
     let during = allocations() - before;
     assert_eq!(

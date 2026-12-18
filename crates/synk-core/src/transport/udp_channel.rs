@@ -226,6 +226,7 @@ mod tests {
         InputState {
             buttons: (i % 8) as u8,
             press: [i as u8, (i >> 2) as u8, 0],
+            modifiers: 0,
             dx: i as i16,
             dy: -(i as i16),
             wheel_y: 120,

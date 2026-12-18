@@ -73,6 +73,7 @@ fn local(id: &str, name: &str, udp_port: u16) -> LocalInfo {
         device_id: id.into(),
         device_name: name.into(),
         udp_port,
+        features: 0,
     }
 }
 
