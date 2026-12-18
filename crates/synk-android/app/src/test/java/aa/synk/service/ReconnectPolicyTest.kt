@@ -143,7 +143,7 @@ class ReconnectPolicyTest {
         assertFalse(ReconnectPolicy.shouldToast("protocol", automaticAttempt = true))
         assertTrue(ReconnectPolicy.shouldToast("pairing_required", automaticAttempt = true))
         assertTrue(ReconnectPolicy.shouldToast("handshake_rejected", automaticAttempt = true))
-        assertTrue(ReconnectPolicy.shouldToast("peer_mismatch", automaticAttempt = true))
+        assertFalse(ReconnectPolicy.shouldToast("peer_mismatch", automaticAttempt = true))
         assertTrue(ReconnectPolicy.shouldToast("io", automaticAttempt = false))
     }
 
@@ -166,5 +166,43 @@ class ReconnectPolicyTest {
         policy.onDisconnected("timeout")
         assertNull(policy.onAttemptFailed("peer_mismatch"))
         assertFalse(policy.armed)
+    }
+
+    @Test
+    fun aClosedPairingIsNeverRetriedByTheReconnectPolicy() {
+        val p = policy()
+        p.onConnected()
+        assertNull(p.onAttemptFailed("pairing_closed"))
+        assertTrue(ReconnectPolicy.shouldToast("pairing_closed", automaticAttempt = true))
+    }
+
+    @Test
+    fun aClosedPairingShownAsConnectionHelpIsNotAlsoAToast() {
+        assertFalse(ReconnectPolicy.shouldToast("pairing_closed", automaticAttempt = false, shownAsHelp = true))
+        // Only if the help could not show it does the toast say it.
+        assertTrue(ReconnectPolicy.shouldToast("pairing_closed", automaticAttempt = false, shownAsHelp = false))
+    }
+
+    @Test
+    fun aBeaconFollowIdentityFailureKeepsReconnectingAndStaysSilent() {
+        for (code in listOf("peer_mismatch", "handshake_rejected")) {
+            val p = policy()
+            p.onConnected()
+            p.onDisconnected("timeout")
+            val delay = p.onAttemptFailed(code, beaconFollow = true)
+            assertTrue("$code on beacon follow must stay armed", p.armed)
+            assertEquals("$code on beacon follow must back off normally", 2000L, delay)
+            assertFalse("$code on beacon follow must stay silent", ReconnectPolicy.shouldToast(code, automaticAttempt = true, beaconFollow = true))
+        }
+        assertFalse(
+            "identity warning must never show on automatic reconnect",
+            ReconnectPolicy.shouldToast("peer_mismatch", automaticAttempt = true),
+        )
+    }
+
+    @Test
+    fun aUserConnectPeerMismatchShowsIdentityMessage() {
+        assertTrue(ReconnectPolicy.shouldToast("peer_mismatch", automaticAttempt = false))
+        assertTrue(ErrorText.describe("peer_mismatch", "").contains("This PC's identity changed"))
     }
 }

@@ -2,9 +2,16 @@ package aa.synk.files
 
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotSame
 import org.junit.Assert.assertNull
+import org.junit.Assert.assertSame
 import org.junit.Assert.assertTrue
 import org.junit.Test
+import java.util.concurrent.ConcurrentLinkedQueue
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.Executors
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicReference
 
 class TransferBookTest {
 
@@ -718,5 +725,133 @@ class TransferBookTest {
         book.onStatus(true, 10L, "done", "", false, "content://media/2")
         assertEquals(TransferState.DONE, row(folder).state)
         assertEquals(2, book.rows().size)
+    }
+
+    @Test
+    fun ac11FinishingAFolderGroupRunsFinishGroupOffMainThreadAndUpdatesUiOnCompletion() {
+        val mainThread = Thread.currentThread()
+
+        // Positive control: a synchronous TransferEngine runs finishGroup on the caller thread.
+        val syncThread = AtomicReference<Thread>()
+        val syncBook = TransferBook(
+            engine = object : TransferEngine by FakeEngine() {
+                override fun finishGroup(groupKey: String) {
+                    syncThread.set(Thread.currentThread())
+                }
+            },
+            nowMs = { now },
+            firstTransferId = 1L,
+            onChange = {},
+            onWaiting = {},
+        )
+        syncBook.onConnected("Desk")
+        syncBook.onIncoming(1L, "k1", false, "a", "Folders/Sync/a", Category.FOLDERS, 10L, 0L, "g-sync", "Sync", 1L, 10L)
+        syncBook.onStatus(true, 1L, "done", "", false, "content://media/1")
+        assertSame("positive control must observe caller thread", mainThread, syncThread.get())
+
+        val diskStarted = CountDownLatch(1)
+        val allowDiskFinish = CountDownLatch(1)
+        val mainPosted = CountDownLatch(1)
+        val diskThread = AtomicReference<Thread>()
+        val finishedKeys = ConcurrentLinkedQueue<String>()
+        val mainQueue = ConcurrentLinkedQueue<Runnable>()
+        val uiUpdated = ArrayList<String>()
+
+        val slowDiskEngine = object : TransferEngine by FakeEngine() {
+            override fun finishGroup(groupKey: String) {
+                diskThread.set(Thread.currentThread())
+                finishedKeys += groupKey
+                diskStarted.countDown()
+                check(allowDiskFinish.await(5, TimeUnit.SECONDS)) { "timed out waiting for test latch" }
+            }
+        }
+        val asyncEngine = SynkTransferHub.AsyncFinishEngine(
+            delegate = slowDiskEngine,
+            onMain = { task ->
+                mainQueue.add(task)
+                mainPosted.countDown()
+            },
+            onGroupFinished = { key -> uiUpdated += key },
+        )
+        val asyncBook = TransferBook(asyncEngine, { now }, 1L, {}, {})
+        asyncBook.onConnected("Desk")
+        asyncBook.onIncoming(2L, "k2", false, "b", "Folders/Async/b", Category.FOLDERS, 10L, 0L, "g-done", "Async", 1L, 10L)
+
+        // Main thread returns immediately while disk fsync is still blocked.
+        asyncBook.onStatus(true, 2L, "done", "", false, "content://media/2")
+        assertTrue("finishGroup must start on background thread", diskStarted.await(5, TimeUnit.SECONDS))
+        assertNotSame("finishGroup must not run on the main thread", mainThread, diskThread.get())
+        assertTrue("UI completion callback must wait until disk finishes", uiUpdated.isEmpty())
+
+        allowDiskFinish.countDown()
+        assertTrue("UI update must be posted on completion", mainPosted.await(5, TimeUnit.SECONDS))
+        while (true) {
+            val task = mainQueue.poll() ?: break
+            task.run()
+        }
+        assertEquals(listOf("g-done"), finishedKeys.toList())
+        assertEquals(listOf("g-done"), uiUpdated)
+
+        // Cancelling an incoming folder also runs finishGroup off the main thread.
+        val cancelStarted = CountDownLatch(1)
+        val cancelMainPosted = CountDownLatch(1)
+        val cancelThread = AtomicReference<Thread>()
+        val cancelEngine = SynkTransferHub.AsyncFinishEngine(
+            delegate = object : TransferEngine by FakeEngine() {
+                override fun finishGroup(groupKey: String) {
+                    cancelThread.set(Thread.currentThread())
+                    finishedKeys += groupKey
+                    cancelStarted.countDown()
+                }
+            },
+            onMain = { task ->
+                mainQueue.add(task)
+                cancelMainPosted.countDown()
+            },
+            onGroupFinished = { key -> uiUpdated += key },
+        )
+        val cancelBook = TransferBook(cancelEngine, { now }, 1L, {}, {})
+        cancelBook.onConnected("Desk")
+        cancelBook.onIncoming(3L, "k3", false, "c", "Folders/Cancel/c", Category.FOLDERS, 10L, 0L, "g-cancel", "Cancel", 2L, 20L)
+        val cancelRowId = cancelBook.rows().single().id
+        cancelBook.act(cancelRowId, TransferAction.CANCEL)
+        assertTrue(cancelStarted.await(5, TimeUnit.SECONDS))
+        assertNotSame("cancelled finishGroup must not run on main thread", mainThread, cancelThread.get())
+        assertTrue(cancelMainPosted.await(5, TimeUnit.SECONDS))
+        while (true) {
+            val task = mainQueue.poll() ?: break
+            task.run()
+        }
+        assertEquals(listOf("g-done", "g-cancel"), finishedKeys.toList())
+        assertEquals(listOf("g-done", "g-cancel"), uiUpdated)
+    }
+
+    @Test
+    fun ac19AFolderFinishIsNotQueuedBehindALongWalkOnTheHubsIoThread() {
+        val io = Executors.newSingleThreadExecutor()
+        val walkRunning = CountDownLatch(1)
+        val endWalk = CountDownLatch(1)
+        try {
+            // A long folder walk holds the hub's io thread.
+            io.execute {
+                walkRunning.countDown()
+                endWalk.await(10, TimeUnit.SECONDS)
+            }
+            assertTrue(walkRunning.await(5, TimeUnit.SECONDS))
+
+            val finished = CountDownLatch(1)
+            val engine = SynkTransferHub.AsyncFinishEngine(
+                delegate = object : TransferEngine by FakeEngine() {
+                    override fun finishGroup(groupKey: String) = finished.countDown()
+                },
+                onMain = { it.run() },
+                onGroupFinished = {},
+            )
+            engine.finishGroup("g-1")
+            assertTrue("the folder's finish waited for the walk on io", finished.await(2, TimeUnit.SECONDS))
+        } finally {
+            endWalk.countDown()
+            io.shutdownNow()
+        }
     }
 }

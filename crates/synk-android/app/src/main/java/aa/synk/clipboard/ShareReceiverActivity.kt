@@ -90,7 +90,7 @@ class ShareReceiverActivity : Activity() {
 
     private fun sendText(text: String) {
         val outcome = (application as SynkApp).outbound.send(Outgoing.Text(text, OtpExtractor.looksLikeOtp(text)))
-        Toasts.show(this, ShareSummary.text(outcome, "Text sent to PC"))
+        Toasts.show(this, ShareSummary.text(outcome))
     }
 
     private fun streamUris(shared: Intent): List<Uri> =

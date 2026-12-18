@@ -26,7 +26,7 @@ class ScrollInertiaTest {
     fun aFastScrollKeepsCoastingAfterTheLift() {
         val inertia = ScrollInertia()
         val last = scroll(inertia, 5_000.0, 200)
-        assertTrue(inertia.start(last + 10 * ms))
+        assertTrue(inertia.start(last + 10 * ms, last + 10 * ms))
         assertTrue(inertia.active)
         assertTrue(inertia.step(last + 26 * ms) > 0.0)
     }
@@ -35,7 +35,7 @@ class ScrollInertiaTest {
     fun aSlowScrollDoesNotCoast() {
         val inertia = ScrollInertia()
         val last = scroll(inertia, 1_000.0, 200)
-        assertFalse(inertia.start(last))
+        assertFalse(inertia.start(last, last))
         assertFalse(inertia.active)
         assertEquals(0.0, inertia.step(last + 16 * ms), 0.0)
     }
@@ -44,14 +44,14 @@ class ScrollInertiaTest {
     fun pausingBeforeTheLiftDoesNotCoast() {
         val inertia = ScrollInertia()
         val last = scroll(inertia, 8_000.0, 200)
-        assertFalse(inertia.start(last + ScrollInertia.STALE_NS + ms))
+        assertFalse(inertia.start(last + ScrollInertia.STALE_NS + ms, last + ScrollInertia.STALE_NS + ms))
     }
 
     @Test
     fun speedDecaysExponentiallyAndTheDistanceMatchesTheMaths() {
         val inertia = ScrollInertia()
         val last = scroll(inertia, 6_000.0, 240)
-        assertTrue(inertia.start(last))
+        assertTrue(inertia.start(last, last))
         var t = last
         var total = 0.0
         var previous = Double.MAX_VALUE
@@ -72,7 +72,7 @@ class ScrollInertiaTest {
     fun coastingStopsWhenTheSpeedFallsBelowTheThreshold() {
         val inertia = ScrollInertia()
         val last = scroll(inertia, 3_000.0, 200)
-        assertTrue(inertia.start(last))
+        assertTrue(inertia.start(last, last))
         var t = last
         var steps = 0
         while (inertia.active && steps < 1_000) {
@@ -90,7 +90,7 @@ class ScrollInertiaTest {
     fun coastingNeverLastsLongerThanAboutOneAndAHalfSeconds() {
         val inertia = ScrollInertia()
         val last = scroll(inertia, 60_000.0, 200)
-        assertTrue(inertia.start(last))
+        assertTrue(inertia.start(last, last))
         var t = last
         while (inertia.active) {
             t += 16 * ms
@@ -103,7 +103,7 @@ class ScrollInertiaTest {
     fun aNewTouchStopsCoastingAtOnce() {
         val inertia = ScrollInertia()
         val last = scroll(inertia, 8_000.0, 200)
-        assertTrue(inertia.start(last))
+        assertTrue(inertia.start(last, last))
         inertia.step(last + 16 * ms)
         inertia.stop()
         assertFalse(inertia.active)
@@ -114,7 +114,7 @@ class ScrollInertiaTest {
     fun scrollingBackwardsCoastsBackwards() {
         val inertia = ScrollInertia()
         val last = scroll(inertia, -5_000.0, 200)
-        assertTrue(inertia.start(last))
+        assertTrue(inertia.start(last, last))
         assertTrue(inertia.step(last + 16 * ms) < 0.0)
     }
 
@@ -122,6 +122,17 @@ class ScrollInertiaTest {
     fun theFirstSampleOnlySetsTheBaseline() {
         val inertia = ScrollInertia()
         inertia.track(500.0, 1_000 * ms)
-        assertFalse(inertia.start(1_001 * ms))
+        assertFalse(inertia.start(1_001 * ms, 1_001 * ms))
+    }
+
+    @Test
+    fun freshnessIsJudgedAtTheLastContact() {
+        val inertia = ScrollInertia()
+        val last = scroll(inertia, 5_000.0, 200)
+        assertTrue(inertia.start(last + 120 * ms, last + 10 * ms))
+
+        val stale = ScrollInertia()
+        val end = scroll(stale, 5_000.0, 200)
+        assertFalse(stale.start(end + 120 * ms, end + 120 * ms))
     }
 }

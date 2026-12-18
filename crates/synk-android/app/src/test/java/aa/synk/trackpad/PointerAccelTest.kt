@@ -16,7 +16,7 @@ class PointerAccelTest {
     private class Sent {
         val packets = mutableListOf<List<Int>>()
         var refuse = false
-        val sink = PointerSink { x, y, wx, wy, _ ->
+        val sink = PointerSink { x, y, wx, wy, _, _ ->
             if (!refuse) packets += listOf(x.toInt(), y.toInt(), wx.toInt(), wy.toInt())
             !refuse
         }
@@ -36,9 +36,9 @@ class PointerAccelTest {
     private fun unitsFor(mm: List<Double>, rate: Int, accel: AccelPreset?): Int {
         val sent = Sent()
         val g = gestures(sent)
-        g.down((mm[0] * pxPerMm).toFloat(), 0f, 0, 0, accel)
+        g.down((mm[0] * pxPerMm).toFloat(), 0f, 0, 0, accel, scrollSpeed = ScrollSpeed.NORMAL)
         for (i in 1 until mm.size) {
-            g.move((mm[i] * pxPerMm).toFloat(), 0f, 1, true, nanosAt(i, rate))
+            g.move((mm[i] * pxPerMm).toFloat(), 0f, 1, 0f, true, nanosAt(i, rate))
         }
         return sent.dx
     }
@@ -122,8 +122,8 @@ class PointerAccelTest {
         // A whole 75 mm pad crossed in one sample at the 4 ms minimum span (18750 mm/s) reads the cap: 75 mm * 70 px/mm * 3.2.
         val sent = Sent()
         val g = gestures(sent)
-        g.down(0f, 0f, 0, 0, accel = AccelPreset.STRONG)
-        g.move((75 * pxPerMm).toFloat(), 0f, 1, true, 1_000_000)
+        g.down(0f, 0f, 0, 0, accel = AccelPreset.STRONG, scrollSpeed = ScrollSpeed.NORMAL)
+        g.move((75 * pxPerMm).toFloat(), 0f, 1, 0f, true, 1_000_000)
         assertTrue("packet ${sent.biggest}", sent.biggest in 16_000 until Short.MAX_VALUE.toInt())
     }
 
@@ -156,8 +156,8 @@ class PointerAccelTest {
         // 2000 mm/s at 120 Hz: 16.7 mm per sample at the 70 px/mm cap, about 3740 units.
         val sent = Sent()
         val g = gestures(sent)
-        g.down(0f, 0f, 0, 0, accel = AccelPreset.STRONG)
-        repeat(200) { g.move(((it + 1) * 16.7 * pxPerMm).toFloat(), 0f, 1, true, nanosAt(it + 1, 120)) }
+        g.down(0f, 0f, 0, 0, accel = AccelPreset.STRONG, scrollSpeed = ScrollSpeed.NORMAL)
+        repeat(200) { g.move(((it + 1) * 16.7 * pxPerMm).toFloat(), 0f, 1, 0f, true, nanosAt(it + 1, 120)) }
         assertTrue(sent.biggest in 1..Short.MAX_VALUE)
         assertTrue(sent.biggest < 4000)
     }
@@ -192,26 +192,30 @@ class PointerAccelTest {
     @Test
     fun aRestingTouchDownGetsTheLowGainNotASpike() {
         // The first sample after down is a 0.1 mm step 1 ms later: 25 mm/s at worst, never the flick gain.
+        // It is held back; a second 0.1 mm step goes out with it once the 60 ms motion hold is over.
         val sent = Sent()
         val g = gestures(sent)
-        g.down(0f, 0f, 0, 0, accel = AccelPreset.STRONG)
-        g.move((0.1 * pxPerMm).toFloat(), 0f, 1, true, 1_000_000)
-        assertTrue(sent.dx <= (0.1 * 3.2 * PointerAccel.gain(25.0, AccelPreset.STRONG)).toInt() + 1)
+        g.down(0f, 0f, 0, 0, accel = AccelPreset.STRONG, scrollSpeed = ScrollSpeed.NORMAL)
+        g.move((0.1 * pxPerMm).toFloat(), 0f, 1, 0f, true, 1_000_000)
+        assertEquals(0, sent.dx)
+        g.move((0.2 * pxPerMm).toFloat(), 0f, 1, 0f, true, TrackpadGestures.MOTION_HOLD_MS * 1_000_000)
+        assertTrue(sent.dx > 0)
+        assertTrue(sent.dx <= (0.2 * 3.2 * PointerAccel.gain(25.0, AccelPreset.STRONG)).toInt() + 1)
     }
 
     @Test
     fun aPauseDropsTheGainBackToTheBase() {
         val sent = Sent()
         val g = gestures(sent)
-        g.down(0f, 0f, 0, 0, accel = AccelPreset.STRONG)
+        g.down(0f, 0f, 0, 0, accel = AccelPreset.STRONG, scrollSpeed = ScrollSpeed.NORMAL)
         var x = 0f
         for (i in 1..20) {
             x += 40f
-            g.move(x, 0f, 1, true, i * 8_000_000L)
+            g.move(x, 0f, 1, 0f, true, i * 8_000_000L)
         }
         val before = sent.dx
         x += 18.9f
-        g.move(x, 0f, 1, true, 500_000_000)
+        g.move(x, 0f, 1, 0f, true, 500_000_000)
         // 1 mm after a long pause is 1 mm / 340 ms, about 2.9 mm/s: gain 9.7 px/mm, 31 wire units.
         assertTrue(sent.dx - before in 30..32)
     }
@@ -220,11 +224,11 @@ class PointerAccelTest {
 
     /** One finger at about 265 mm/s along x for 80 ms from (100, 100): returns the last x. */
     private fun flingOneFinger(g: TrackpadGestures): Float {
-        g.down(100f, 100f, 0, 0, accel = AccelPreset.STRONG)
+        g.down(100f, 100f, 0, 0, accel = AccelPreset.STRONG, scrollSpeed = ScrollSpeed.NORMAL)
         var x = 100f
         for (i in 1..10) {
             x += 40f
-            g.move(x, 100f, 1, true, i * 8 * ms)
+            g.move(x, 100f, 1, 0f, true, i * 8 * ms)
         }
         return x
     }
@@ -234,13 +238,15 @@ class PointerAccelTest {
         val sent = Sent()
         val g = gestures(sent)
         val x = flingOneFinger(g)
-        g.pointerCountChanged(x + 300f, 100f, count = 2, inside = true, timeNanos = 88 * ms)
-        g.pointerCountChanged(x + 300f, 100f, count = 1, inside = true, timeNanos = 96 * ms)
+        g.pointerCountChanged(x + 300f, 100f, count = 2, span = 0f, inside = true, timeNanos = 88 * ms)
+        g.pointerCountChanged(x + 300f, 100f, count = 1, span = 0f, inside = true, timeNanos = 96 * ms)
         val before = sent.dx
-        // 1 px in 8 ms is about 6.6 mm/s: the floor gain gives 1 unit at most. A centroid jump
-        // counted as speed would read as 600 mm/s and give about 12.
-        g.move(x + 301f, 100f, 1, true, 104 * ms)
-        assertTrue(sent.dx - before <= 1)
+        // The finger points again from where it is once the count-drop debounce is over. 1 px over the
+        // 60 ms motion hold is about 0.9 mm/s: the floor gain gives 1 unit. A centroid jump counted as
+        // speed would read as about 70 mm/s and give 4.
+        g.move(x + 300f, 100f, 1, 0f, true, (96 + TrackpadGestures.SCROLL_LIFT_MS) * ms)
+        g.move(x + 301f, 100f, 1, 0f, true, (96 + TrackpadGestures.SCROLL_LIFT_MS + TrackpadGestures.MOTION_HOLD_MS) * ms)
+        assertEquals(1, sent.dx - before)
     }
 
     @Test
@@ -248,10 +254,10 @@ class PointerAccelTest {
         val sent = Sent()
         val g = gestures(sent)
         val x = flingOneFinger(g)
-        g.move(x + 500f, 100f, 1, false, 88 * ms)
-        g.move(x + 300f, 100f, 1, true, 96 * ms)
+        g.move(x + 500f, 100f, 1, 0f, false, 88 * ms)
+        g.move(x + 300f, 100f, 1, 0f, true, 96 * ms)
         val before = sent.dx
-        g.move(x + 301f, 100f, 1, true, 104 * ms)
+        g.move(x + 301f, 100f, 1, 0f, true, 104 * ms)
         assertTrue(sent.dx - before <= 1)
     }
 
@@ -260,12 +266,12 @@ class PointerAccelTest {
         fun run(accel: AccelPreset?): List<List<Int>> {
             val sent = Sent()
             val g = gestures(sent)
-            g.down(100f, 100f, 0, 0, accel)
-            g.pointerCountChanged(100f, 100f, count = 2, inside = true, timeNanos = 0)
+            g.down(100f, 100f, 0, 0, accel, scrollSpeed = ScrollSpeed.NORMAL)
+            g.pointerCountChanged(100f, 100f, count = 2, span = 0f, inside = true, timeNanos = 0)
             var y = 100f
             for (i in 1..25) {
                 y += 20f
-                g.move(100f, y, 2, true, i * 8 * ms)
+                g.move(100f, y, 2, 0f, true, i * 8 * ms)
             }
             g.up(200, cancelled = false, inside = true)
             check(g.startFling(208 * ms))
@@ -284,12 +290,12 @@ class PointerAccelTest {
     fun tapsAndDoubleTapsClickTheSameWithAccelerationOn() {
         val masks = mutableListOf<Int>()
         val g = gestures(Sent(), ButtonState { masks += it })
-        g.down(100f, 100f, 0, 0, accel = AccelPreset.STRONG)
+        g.down(100f, 100f, 0, 0, accel = AccelPreset.STRONG, scrollSpeed = ScrollSpeed.NORMAL)
         assertTrue(g.up(100, cancelled = false, inside = true))
-        g.down(100f, 100f, 200, 200 * ms, accel = AccelPreset.STRONG)
+        g.down(100f, 100f, 200, 200 * ms, accel = AccelPreset.STRONG, scrollSpeed = ScrollSpeed.NORMAL)
         assertTrue(g.up(260, cancelled = false, inside = true))
-        g.down(300f, 300f, 2000, 2000 * ms, accel = AccelPreset.STRONG)
-        g.pointerCountChanged(300f, 300f, count = 2, inside = true, timeNanos = 2010 * ms)
+        g.down(300f, 300f, 2000, 2000 * ms, accel = AccelPreset.STRONG, scrollSpeed = ScrollSpeed.NORMAL)
+        g.pointerCountChanged(300f, 300f, count = 2, span = 0f, inside = true, timeNanos = 2010 * ms)
         assertTrue(g.up(2060, cancelled = false, inside = true))
         assertEquals(listOf(1, 0, 1, 0, 2, 0), masks)
     }
@@ -299,10 +305,10 @@ class PointerAccelTest {
         fun drag(accel: AccelPreset?): Int {
             val sent = Sent()
             val g = gestures(sent)
-            g.down(100f, 100f, 0, 0, accel)
+            g.down(100f, 100f, 0, 0, accel, scrollSpeed = ScrollSpeed.NORMAL)
             g.up(50, cancelled = false, inside = true)
-            g.down(100f, 100f, 150, 150 * ms, accel)
-            for (i in 1..10) g.move(100f + 40f * i, 100f, 1, true, (150 + i * 8) * ms)
+            g.down(100f, 100f, 150, 150 * ms, accel, scrollSpeed = ScrollSpeed.NORMAL)
+            for (i in 1..10) g.move(100f + 40f * i, 100f, 1, 0f, true, (150 + i * 8) * ms)
             return sent.dx
         }
         // 400 px in 80 ms is about 265 mm/s, far above the speed where the curve matches the linear mapping.
@@ -327,7 +333,7 @@ class PointerAccelTest {
             x += random.nextInt(-25, 26) * 0.37f
             y += random.nextInt(-25, 26) * 0.37f
             t += random.nextLong(4, 13) * ms
-            g.move(x, y, count, inside, t)
+            g.move(x, y, count, 0f, inside, t)
         }
         down(x, y, 0)
         for (i in 1..25) {
@@ -351,20 +357,21 @@ class PointerAccelTest {
         offScenario(
             sent,
             g,
-            down = { x, y, t -> g.down(x, y, t / ms, t, accel = null) },
-            countChanged = { x, y, n, t -> g.pointerCountChanged(x, y, n, inside = true, timeNanos = t) },
+            down = { x, y, t -> g.down(x, y, t / ms, t, accel = null, scrollSpeed = ScrollSpeed.NORMAL) },
+            countChanged = { x, y, n, t -> g.pointerCountChanged(x, y, n, span = 0f, inside = true, timeNanos = t) },
         )
-        // Captured by running this scenario against the commit before acceleration existed.
+        // Captured by running this scenario against the commit before acceleration existed; the wheel
+        // packets since follow the Normal scroll speed and the scroll-or-pinch decision. Since the motion
+        // start hold the first two packets go out as one, and every one-finger sample after the count
+        // drop (at 266 ms; the last is at 415 ms) falls inside the 150 ms debounce.
         assertEquals(OFF_PACKETS, sent.encoded())
     }
 
     private companion object {
         const val OFF_PACKETS =
-            "-16,8,0,0;-1,11,0,0;13,4,0,0;-18,-17,0,0;-4,24,0,0;-13,-10,0,0;9,20,0,0;-21,2,0,0;" +
+            "-17,19,0,0;13,4,0,0;-18,-17,0,0;-4,24,0,0;-13,-10,0,0;9,20,0,0;-21,2,0,0;" +
                 "20,-24,0,0;13,-77,0,0;-14,19,0,0;1,-18,0,0;21,0,0,0;5,13,0,0;11,11,0,0;-12,8,0,0;" +
-                "22,19,0,0;-23,6,0,0;19,8,0,0;-12,0,0,0;-20,-4,0,0;-24,18,0,0;0,0,0,-30;0,0,0,3;" +
-                "0,0,0,-25;0,0,0,-1;0,0,0,-25;0,0,0,15;0,0,0,23;0,0,0,-23;0,0,0,-13;22,-18,0,0;" +
-                "-3,10,0,0;-11,-2,0,0;15,-12,0,0;-13,0,0,0;11,-20,0,0;20,17,0,0;-16,-20,0,0;-16,23,0,0;" +
-                "-6,-2,0,0;24,5,0,0;-6,11,0,0;-9,18,0,0;14,24,0,0;-5,18,0,0;-23,3,0,0;23,9,0,0"
+                "22,19,0,0;-23,6,0,0;19,8,0,0;-12,0,0,0;-20,-4,0,0;-24,18,0,0;0,0,0,-44;0,0,0,-1;" +
+                "0,0,0,-21;0,0,0,13;0,0,0,19;0,0,0,-19;0,0,0,-12"
     }
 }

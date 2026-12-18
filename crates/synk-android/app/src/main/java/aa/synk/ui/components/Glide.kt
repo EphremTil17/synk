@@ -67,6 +67,28 @@ class Glide {
         }
     }
 
+    /**
+     * Replaces the spans with [next] and moves the pill to option [index] of them, gliding from
+     * where it is drawn now unless [animate] is false: for a bar whose options change width with
+     * the selection, where the new spans are known before the options reach them.
+     */
+    fun reflow(next: List<Span>, index: Int, animate: Boolean) {
+        if (next.isEmpty()) return
+        val from = left
+        spans = next
+        lowest = next.minOf { it.left }
+        highest = next.maxOf { it.right }
+        selected = index
+        if (!animate) {
+            snap()
+            return
+        }
+        val target = next[index]
+        val movingRight = target.left > from
+        leftEdge.retarget(target.left, if (movingRight) TRAIL_STIFFNESS else LEAD_STIFFNESS)
+        rightEdge.retarget(target.right, if (movingRight) LEAD_STIFFNESS else TRAIL_STIFFNESS)
+    }
+
     /** Advances the springs by [dt] seconds (capped at [MAX_DT]) and tells whether they still move. */
     fun step(dt: Float): Boolean {
         val capped = dt.coerceIn(0f, MAX_DT)

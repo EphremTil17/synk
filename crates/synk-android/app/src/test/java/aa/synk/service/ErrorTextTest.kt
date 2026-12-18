@@ -9,7 +9,6 @@ class ErrorTextTest {
     @Test
     fun everyCodeKeepsItsOwnTextAndCode() {
         val codes = listOf(
-            "handshake_rejected",
             "pairing_required",
             "not_connected",
             "io",
@@ -24,10 +23,11 @@ class ErrorTextTest {
     }
 
     @Test
-    fun handshakeRejectedOnlyBlamesThePcRefusingThePhone() {
+    fun handshakeRejectedOnlySaysThePcNoLongerTrustsThePhone() {
+        assertEquals("This PC no longer trusts this phone. Pair again.", ErrorText.describe("handshake_rejected", ""))
         assertEquals(
-            "The PC refused this phone: it is not trusted there, or the PC is not in pairing mode. [handshake_rejected]",
-            ErrorText.describe("handshake_rejected", ""),
+            "This PC no longer trusts this phone. Pair again.",
+            ErrorText.describe("handshake_rejected", "the peer rejected the TLS handshake"),
         )
     }
 
@@ -56,5 +56,25 @@ class ErrorTextTest {
     @Test
     fun unknownCodeStillShowsTheCode() {
         assertEquals("Synk error [weird]", ErrorText.describe("weird", ""))
+    }
+
+    @Test
+    fun aClosedPairingSaysWhatToDoOnThePcAndNeverBlamesTheNetwork() {
+        val text = ErrorText.describe("pairing_closed", "the PC is not in pairing mode")
+        assertEquals("Your PC isn't accepting new phones yet. In Synk on the PC, click Pair new phone.", text)
+        assertTrue(!text.contains("network", ignoreCase = true))
+    }
+
+    @Test
+    fun ac10Truth11EveryPairingInstructionNamesPairNewPhone() {
+        val texts = listOf(
+            ErrorText.PAIRING_CLOSED,
+            ErrorText.notPaired("Studio PC"),
+            ErrorText.describe("pairing_required", ""),
+        )
+        for (text in texts) {
+            assertTrue("expected 'Pair new phone' in: $text", text.contains("Pair new phone"))
+            assertTrue("unexpected 'Pair a phone' in: $text", !text.contains("Pair a phone"))
+        }
     }
 }

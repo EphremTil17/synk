@@ -16,14 +16,22 @@ object SynkNative {
     external fun getSnapshotJson(): String
     external fun waitNextEventJson(): String
 
-    external fun connectHost(ip: String, port: Int, pairingMode: Boolean)
+    external fun connectHost(ip: String, port: Int, pairingMode: Boolean, userInitiated: Boolean)
     external fun respondPairing(approve: Boolean)
     external fun disconnectHost()
     external fun forgetHost(deviceId: String)
     external fun setClipboardReceive(enabled: Boolean)
 
-    // Hot path, safe to call from onTouchEvent.
-    external fun sendPointer(dx8: Short, dy8: Short, wheelX: Short, wheelY: Short, eventTimeNanos: Long): Boolean
+    // Hot path, safe to call from onTouchEvent. `modifiers` bit 0 (MODIFIER_CTRL) holds Ctrl on the
+    // PC for this packet's wheel (pinch to zoom); other bits must be 0.
+    external fun sendPointer(
+        dx8: Short,
+        dy8: Short,
+        wheelX: Short,
+        wheelY: Short,
+        eventTimeNanos: Long,
+        modifiers: Int,
+    ): Boolean
     external fun setButtons(mask: Int): Boolean
 
     // Reliable control channel.
@@ -73,4 +81,5 @@ object SynkNative {
     const val BUTTON_LEFT = 1
     const val BUTTON_RIGHT = 2
     const val BUTTON_MIDDLE = 4
+    const val MODIFIER_CTRL = 1
 }

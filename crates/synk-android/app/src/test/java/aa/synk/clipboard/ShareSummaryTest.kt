@@ -1,5 +1,6 @@
 package aa.synk.clipboard
 
+import aa.synk.service.Outbound
 import aa.synk.service.Outbound.Outcome
 import org.junit.Assert.assertEquals
 import org.junit.Test
@@ -27,5 +28,13 @@ class ShareSummaryTest {
         assertEquals("Not connected to your PC", ShareSummary.text(Outcome.NO_PC, "x"))
         assertEquals("Couldn't send to PC", ShareSummary.text(Outcome.REJECTED, "x"))
         assertEquals("Couldn't send to PC", ShareSummary.text(Outcome.TOO_LARGE, "x"))
+    }
+
+    @Test
+    fun ac10Truth13ClipboardToastSaysSentWithoutClaimingPcKeptIt() {
+        assertEquals("Sent", ShareSummary.SENT_TEXT)
+        assertEquals("Sent", ShareSummary.text(Outcome.SENT))
+        assertEquals("Sent", Outbound.queuedSummary(total = 1, failed = 0))
+        assertEquals("Couldn't send 1 of 2 to the PC", Outbound.queuedSummary(total = 2, failed = 1))
     }
 }

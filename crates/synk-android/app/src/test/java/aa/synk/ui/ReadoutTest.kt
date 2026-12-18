@@ -35,13 +35,4 @@ class ReadoutTest {
         assertEquals(listOf(9, 11, 16), Readout.widenedSpaces(listOf(num("41.6 MB/s"), SEP, num("51 s"), word(" left"))))
         assertEquals(listOf(6, 8), Readout.widenedSpaces(listOf(word("Pinned"), SEP, word("9b41e820f3c7"))))
     }
-
-    @Test
-    fun theLatencyPillSetsItsFiguresInMono() {
-        val parts = Readout.latency(1_400, 3_210)
-        assertEquals("1.4 / 3.2 ms", Readout.plain(parts))
-        assertEquals(listOf("1.4", "3.2 ms"), parts.filter { it.mono }.map { it.text })
-        assertEquals("-- / -- ms", Readout.plain(Readout.latency(0, 0)))
-        assertEquals(listOf(num("12.5 ms")), Readout.rtt(12_480))
-    }
 }

@@ -1,11 +1,14 @@
 package aa.synk.service
 
+import aa.synk.ConnectHelp
+import aa.synk.HostNotice
 import aa.synk.PairingInfo
 import aa.synk.R
 import aa.synk.SynkApp
 import aa.synk.clipboard.ClipboardGrabActivity
 import aa.synk.clipboard.IncomingClipboard
 import aa.synk.nativebridge.SynkNative
+import aa.synk.trackpad.Buttons
 import aa.synk.ui.MainActivity
 import android.app.Notification
 import android.app.NotificationChannel
@@ -33,8 +36,9 @@ import org.json.JSONObject
  * - the `connectedDevice` foreground notification with a "Send Clipboard" action;
  * - one event thread blocked in `waitNextEventJson` (no polling), which writes incoming PC
  *   clipboard items itself and forwards everything else to the main thread;
- * - reconnecting to the last host after a timeout or error, with backoff, and immediately when
- *   Wi-Fi comes back;
+ * - reconnecting to the last host after a timeout or error, with backoff, and immediately when a
+ *   Wi-Fi or Ethernet network comes back or the PC is heard (at its address, old or new);
+ * - feeding the pairing retry and the "no PC found" watch behind [SynkApp.connectHelp];
  * - feeding transfer events to the transfer list ([SynkApp.hub]), which posts their
  *   notifications, and error toasts.
  *
@@ -53,6 +57,27 @@ class SynkForegroundService : Service() {
         const val ACTION_CONNECT_FOR_SEND = "aa.synk.action.CONNECT_FOR_SEND"
 
         private const val HOSTS_REFRESH_MS = 500L
+        private const val LISTENING = "Looking for your PC on this network"
+        private const val NOT_CONNECTED = "Not connected · Open Synk to connect"
+        private const val NO_LOCAL_NETWORK = "No local network"
+
+        /**
+         * Ongoing notification line that is true in the current link, reconnect and network state.
+         * [inUse]: the last PC said it is connected to another phone.
+         */
+        fun notificationText(
+            connectedHost: String?,
+            reconnecting: Boolean,
+            noLocalNetwork: Boolean,
+            lastHostName: String? = null,
+            inUse: Boolean = false,
+        ): String = when {
+            !connectedHost.isNullOrBlank() -> "Connected to $connectedHost"
+            noLocalNetwork -> NO_LOCAL_NETWORK
+            reconnecting && inUse -> "${lastHostName?.takeIf { it.isNotBlank() } ?: "Your PC"} is connected to another phone"
+            reconnecting -> if (!lastHostName.isNullOrBlank()) "Looking for $lastHostName" else LISTENING
+            else -> NOT_CONNECTED
+        }
 
         /** Set by MainActivity while it is resumed; receives every engine event on the main thread. */
         @Volatile
@@ -78,21 +103,34 @@ class SynkForegroundService : Service() {
     }
 
     private val main = Handler(Looper.getMainLooper())
-    private val policy = ReconnectPolicy()
     private val hostsGate = RefreshGate(HOSTS_REFRESH_MS, SystemClock::elapsedRealtime)
+    private val noticeGate = HostNoticeGate()
     private lateinit var app: SynkApp
     private var engineUp = false
     private var reconnect: Runnable? = null
-    private var attemptInFlight = false
     private var mismatchToasted = false
     private var networkCallback: ConnectivityManager.NetworkCallback? = null
+    private var seenEndpoints = emptyMap<String, Pair<String, Int>>()
+    private lateinit var auto: AutoConnect
 
     override fun onCreate() {
         super.onCreate()
         app = application as SynkApp
+        auto = AutoConnect(
+            hostStatus = app.hostStatus,
+            nowMs = SystemClock::elapsedRealtime,
+            lastHost = { app.lastHostIp?.let { HostFollow.Endpoint(it, app.lastHostPort) } },
+            lastHostId = { app.lastHostId },
+            connected = { app.connectedHost != null },
+            schedule = ::scheduleReconnect,
+            connect = { owner, target ->
+                mismatchToasted = false
+                app.connect(target.ip, target.port, false, owner = owner, deviceId = app.lastHostId)
+            },
+        )
         createNotificationChannel()
         try {
-            startForeground(NOTIF_ID, buildNotification("Listening on LAN"), ServiceInfo.FOREGROUND_SERVICE_TYPE_CONNECTED_DEVICE)
+            startForeground(NOTIF_ID, buildNotification(NOT_CONNECTED), ServiceInfo.FOREGROUND_SERVICE_TYPE_CONNECTED_DEVICE)
         } catch (_: IllegalStateException) {
             // Android refused a foreground start from the background (ForegroundServiceStartNotAllowedException).
             stopSelf()
@@ -112,6 +150,7 @@ class SynkForegroundService : Service() {
         app.serviceWanted = true
 
         app.onUserConnect = ::onUserConnect
+        app.onHelpChanged = ::refreshNotification
         registerNetworkCallback()
         Thread(::pumpEvents, "synk-events").apply {
             isDaemon = true
@@ -119,10 +158,8 @@ class SynkForegroundService : Service() {
         }
 
         // After a process restart, rejoin the PC that was connected last.
-        if (app.lastHostIp != null) {
-            policy.arm()
-            scheduleReconnect(0L)
-        }
+        if (app.lastHostIp != null) auto.resume()
+        refreshNotification()
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
@@ -138,6 +175,7 @@ class SynkForegroundService : Service() {
 
     override fun onDestroy() {
         app.onUserConnect = null
+        app.onHelpChanged = null
         cancelReconnect()
         networkCallback?.let {
             try {
@@ -175,20 +213,26 @@ class SynkForegroundService : Service() {
                     "IncomingClipboardImage" -> if (app.receiveWinClipboardEnabled) {
                         IncomingClipboard.setImage(this, event.optString("path"))
                     }
-                    // Only a visible MainActivity shows these. Without one nothing is posted, and a
-                    // burst of beacons is one refresh at most every HOSTS_REFRESH_MS.
+                    // Only a visible MainActivity shows latency. A burst of beacons is one refresh
+                    // at most every HOSTS_REFRESH_MS, also without a UI, so a PC that moved is followed.
                     "LatencySample" -> if (uiEventListener != null) main.post { onEvent(event) }
-                    "HostsChanged" -> if (uiEventListener == null) {
-                        app.uiStale = true
-                    } else {
-                        hostsGate.request()?.let { delay ->
-                            main.postDelayed({
-                                hostsGate.ran()
-                                onEvent(event)
-                            }, delay)
+                    "HostNotice" -> {
+                        val notice = HostNotice.of(event.optInt("input_block", HostNotice.UAC_PROMPT), event.optBoolean("helper_on"))
+                        noticeGate.deliver(notice, { main.post(it) }) { next ->
+                            if (app.link.onHostNotice(next.inputBlock, next.helperOn)) app.announce(SynkApp.HOST_NOTICE_CHANGED)
                         }
                     }
-                    else -> main.post { onEvent(event) }
+                    "HostsChanged" -> hostsGate.request()?.let { delay ->
+                        main.postDelayed({
+                            hostsGate.ran()
+                            onEvent(event)
+                        }, delay)
+                    }
+                    else -> {
+                        if (event.optString("type") == "Disconnected") noticeGate.reset()
+                        val token = app.attempts.current
+                        main.post { onEvent(event, token) }
+                    }
                 }
             } catch (_: RuntimeException) {
                 // One bad event must not stop the stream.
@@ -196,37 +240,56 @@ class SynkForegroundService : Service() {
         }
     }
 
-    private fun onEvent(event: JSONObject) {
-        when (event.optString("type")) {
+    private fun onEvent(event: JSONObject, token: AttemptToken? = null) {
+        val fields = JsonFields(event)
+        val type = fields.string("type")
+        if (type == "Connected" && token != null && app.attempts.onConnected(token) == null) return
+        if (type == "Disconnected" && token != null && app.attempts.current != null && app.attempts.current != token && app.connectedHost == null) return
+        if (app.link.onEvent(type, fields)) app.announce(SynkApp.HOST_NOTICE_CHANGED)
+        when (type) {
             "Connected" -> {
+                if (token == null) app.attempts.onConnected(null)
                 val host = event.optString("host_name", "Windows PC")
+                val hostIp = event.optString("host_ip")
                 app.connectedHost = host
-                app.onConnected()
+                app.onConnected(hostIp, host)
+                auto.onConnected(app.lastHostId, hostIp)
+                app.pairingRetry.cancel()
+                app.detectWatch.onConnected()
                 app.netLocks.setConnected(true)
-                attemptInFlight = false
                 mismatchToasted = false
-                policy.onConnected()
-                cancelReconnect()
-                updateNotification("Connected to $host")
+                refreshNotification()
                 app.outbound.flush()
                 app.hub.onConnected(host)
             }
             "Disconnected" -> {
+                val code = event.optString("code")
+                // A drag or pinch in progress must not carry its held button into the next session.
+                Buttons.state.releaseAll()
+                val previousHost = app.connectedHost
                 app.connectedHost = null
                 app.netLocks.setConnected(false)
-                attemptInFlight = false
+                app.attempts.onDisconnected(token, code)
                 app.hub.onDisconnected()
-                updateNotification("Listening on LAN")
-                val code = event.optString("code")
                 if (code == "user") app.forgetLastHost()
-                if (code == "host_closed" || code == "peer_mismatch") toastError(code, event.optString("reason"))
-                scheduleReconnect(policy.onDisconnected(code))
+                if (code == "replaced") {
+                    val msg = app.hostStatus.markReplaced(app.lastHostId, app.lastHostIp, previousHost.orEmpty(), SystemClock.elapsedRealtime())
+                    showToast(msg)
+                }
+                if (code == "host_closed") toastError(code, event.optString("reason"))
+                auto.onDisconnected(code)
+                refreshNotification()
             }
-            "PairingPrompt" -> app.pendingPairing = PairingInfo(
-                hostName = event.optString("host_name", "Windows PC"),
-                sasCode = event.optString("sas_code", "------"),
-                fingerprintShort = event.optString("fingerprint_short", ""),
-            )
+            "HostsChanged" -> onHostsChanged()
+            "PairingPrompt" -> {
+                // The PC is in pairing mode now: the retry's attempt got through.
+                app.pairingRetry.cancel()
+                app.pendingPairing = PairingInfo(
+                    hostName = event.optString("host_name", "Windows PC"),
+                    sasCode = event.optString("sas_code", "------"),
+                    fingerprintShort = event.optString("fingerprint_short", ""),
+                )
+            }
             "PairingResolved" -> app.pendingPairing = null
             "IncomingTransfer", "TransferProgress", "TransferAsked", "TransferUnavailable" -> app.hub.onEngineEvent(event)
             "TransferStatus" -> if (!app.hub.onEngineEvent(event) && event.optString("state") == "failed") {
@@ -235,14 +298,52 @@ class SynkForegroundService : Service() {
                 showToast("Transfer failed: ${event.optString("file_name")}${if (reason.isBlank()) "" else " ($reason)"}")
             }
             "Error" -> {
-                val code = event.optString("code")
-                val fromAttempt = attemptInFlight && ReconnectPolicy.endsConnectAttempt(code)
-                if (ReconnectPolicy.shouldToast(code, fromAttempt)) {
-                    toastError(code, event.optString("message"))
-                }
-                if (fromAttempt) {
-                    attemptInFlight = false
-                    scheduleReconnect(policy.onAttemptFailed(code))
+                val (code, message) = ErrorText.read(fields)
+                val connected = app.connectedHost != null
+                if (!ReconnectPolicy.endsConnectAttempt(code)) {
+                    if (ReconnectPolicy.shouldToast(code, automaticAttempt = false)) toastError(code, message)
+                } else if (token != null) {
+                    when (val owner = app.attempts.onError(token, code)) {
+                        null -> {}
+                        AttemptOwner.PAIRING_RETRY -> {
+                            app.pairingRetry.onEngineError(code)
+                            if (!connected && app.pairingRetry.state != null) {
+                                app.detectWatch.onAttemptFailed(network = code == "io")
+                            }
+                        }
+                        AttemptOwner.USER_CONNECT -> {
+                            if (!connected) app.detectWatch.onAttemptFailed(network = code == "io")
+                            if (code == "pairing_closed") {
+                                startPairingRetry()
+                                if (ReconnectPolicy.shouldToast(code, automaticAttempt = false, shownAsHelp = app.connectHelp is ConnectHelp.PairingClosed)) {
+                                    toastError(code, message)
+                                }
+                            } else if (ReconnectPolicy.shouldToast(code, automaticAttempt = false)) {
+                                toastError(code, message)
+                            }
+                        }
+                        AttemptOwner.BEACON_FOLLOW, AttemptOwner.AUTO_RECONNECT, AttemptOwner.CONNECT_FOR_SEND -> {
+                            val failure = auto.onAttemptFailed(owner, code, message, app.attemptTargetId ?: app.lastHostId, app.attemptAddress?.first)
+                            if (failure.hostStatusChanged) app.announce(SynkApp.HOST_STATUS_CHANGED)
+                            if (failure.countsAsMiss && !connected) app.detectWatch.onAttemptFailed(network = code == "io")
+                            if (failure.toast) toastError(code, message)
+                            refreshNotification()
+                        }
+                    }
+                } else if (app.pairingRetry.onEngineError(code)) {
+                    if (!connected && app.pairingRetry.state != null) {
+                        app.detectWatch.onAttemptFailed(network = code == "io")
+                    }
+                } else {
+                    if (!connected) app.detectWatch.onAttemptFailed(network = code == "io")
+                    if (code == "pairing_closed") {
+                        startPairingRetry()
+                        if (ReconnectPolicy.shouldToast(code, automaticAttempt = false, shownAsHelp = app.connectHelp is ConnectHelp.PairingClosed)) {
+                            toastError(code, message)
+                        }
+                    } else if (ReconnectPolicy.shouldToast(code, automaticAttempt = false)) {
+                        toastError(code, message)
+                    }
                 }
             }
         }
@@ -255,10 +356,54 @@ class SynkForegroundService : Service() {
         }
     }
 
+    // The PC refused a pairing because it is not in pairing mode: retry quietly while the user opens it there.
+    private fun startPairingRetry() {
+        val (ip, port) = app.attemptAddress ?: return
+        if (!app.consumeAttemptPairing()) return
+        val name = discovered().firstOrNull { it.ip == ip }?.name?.ifEmpty { ip } ?: ip
+        app.pairingRetry.start(PairingRetry.Target(ip, port, name))
+    }
+
+    private fun discovered(): List<HostFollow.Seen> {
+        val hosts = try {
+            JSONObject(SynkNative.getSnapshotJson()).optJSONArray("discovered_hosts")
+        } catch (_: JSONException) {
+            null
+        } ?: return emptyList()
+        return (0 until hosts.length()).mapNotNull { hosts.optJSONObject(it) }.map {
+            HostFollow.Seen(
+                deviceId = it.optString("device_id"),
+                ip = it.optString("ip"),
+                port = it.optInt("control_port"),
+                trusted = it.optBoolean("is_trusted"),
+                compatible = it.optString("update_needed").isEmpty(),
+                name = it.optString("device_name", "your PC"),
+            )
+        }
+    }
+
+    private fun onHostsChanged() {
+        val seen = discovered()
+        val targetId = app.lastHostId
+        val targetIp = app.attemptAddress?.first
+        val targetBeacon = seen.any { host ->
+            val isTarget = if (targetId != null) host.deviceId == targetId else targetIp != null && host.ip == targetIp
+            isTarget && seenEndpoints[host.deviceId] != (host.ip to host.port)
+        }
+        seenEndpoints = seen.associate { it.deviceId to (it.ip to it.port) }
+        app.detectWatch.onHosts(seen.size, targetBeacon)
+        if (auto.onHosts(seen, idle = app.connectedHost == null && !app.attempts.inFlight && app.pairingRetry.state == null)) {
+            app.announce(SynkApp.HOST_STATUS_CHANGED)
+        }
+    }
+
     private fun scheduleReconnect(delayMs: Long?) {
         cancelReconnect()
         if (delayMs == null) return
-        val task = Runnable { attemptReconnect() }
+        val task = Runnable {
+            reconnect = null
+            auto.attempt(AttemptOwner.AUTO_RECONNECT)
+        }
         reconnect = task
         main.postDelayed(task, delayMs)
     }
@@ -280,29 +425,18 @@ class SynkForegroundService : Service() {
     }
 
     private fun dropAutomaticReconnect() {
-        cancelReconnect()
-        policy.disarm()
-        attemptInFlight = false
+        auto.onUserConnect()
         mismatchToasted = false
+        refreshNotification()
     }
 
     // Something is waiting in Outbound: connect now instead of after the backoff, even if an
     // earlier failure had stopped the automatic reconnect. Nothing happens while an attempt or a
     // session is already there.
     private fun connectForSend() {
-        if (app.connectedHost != null || attemptInFlight) return
-        policy.arm()
-        cancelReconnect()
-        attemptReconnect()
-    }
-
-    private fun attemptReconnect() {
-        reconnect = null
-        val ip = app.lastHostIp ?: return
-        if (!policy.armed || app.connectedHost != null) return
-        attemptInFlight = true
-        mismatchToasted = false
-        app.connect(ip, app.lastHostPort, false, userInitiated = false)
+        if (app.connectedHost != null || app.attempts.inFlight) return
+        auto.connectForSend()
+        refreshNotification()
     }
 
     private fun registerNetworkCallback() {
@@ -310,15 +444,26 @@ class SynkForegroundService : Service() {
         val callback = object : ConnectivityManager.NetworkCallback() {
             override fun onAvailable(network: Network) {
                 main.post {
-                    if (policy.armed && app.connectedHost == null && !attemptInFlight) {
-                        cancelReconnect()
-                        attemptReconnect()
+                    app.detectWatch.refresh()
+                    refreshNotification()
+                    if (app.connectedHost == null && !app.attempts.inFlight && app.pairingRetry.state == null) {
+                        auto.onNetworkAvailable()
                     }
                 }
             }
+
+            override fun onLost(network: Network) {
+                main.post {
+                    app.detectWatch.refresh()
+                    refreshNotification()
+                }
+            }
         }
+        // Any Wi-Fi or Ethernet network, also one without internet access (a router with no uplink is a fine LAN).
         val request = NetworkRequest.Builder()
             .addTransportType(NetworkCapabilities.TRANSPORT_WIFI)
+            .addTransportType(NetworkCapabilities.TRANSPORT_ETHERNET)
+            .removeCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
             .build()
         cm.registerNetworkCallback(request, callback)
         networkCallback = callback
@@ -340,8 +485,8 @@ class SynkForegroundService : Service() {
     private fun createNotificationChannel() {
         val manager = getSystemService(NotificationManager::class.java) ?: return
         manager.createNotificationChannel(
-            NotificationChannel(CHANNEL_ID, "Synk LAN Link", NotificationManager.IMPORTANCE_LOW).apply {
-                description = "Keeps Synk connected to your Windows PC on local Wi-Fi"
+            NotificationChannel(CHANNEL_ID, "Synk Link", NotificationManager.IMPORTANCE_LOW).apply {
+                description = "Keeps Synk connected to your Windows PC on your Wi-Fi or this phone's hotspot"
                 setShowBadge(false)
             },
         )
@@ -356,6 +501,12 @@ class SynkForegroundService : Service() {
             .setContentIntent(openAppIntent())
             .build()
         getSystemService(NotificationManager::class.java)?.notify(FAILURE_NOTIF_ID, notification)
+    }
+
+    private fun refreshNotification() {
+        val noLocal = app.connectedHost == null &&
+            (app.detectWatch.reason == ConnectHelp.Reason.NO_LOCAL_NETWORK || !app.hasLocalNetwork())
+        updateNotification(auto.notificationText(app.connectedHost, noLocal, app.lastHostName))
     }
 
     private fun updateNotification(text: String) {

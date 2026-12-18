@@ -16,18 +16,34 @@ class ReconnectPolicy(private val nowMs: () -> Long = { System.nanoTime() / 1_00
 
     companion object {
         private const val MAX_DELAY_MS = 30_000L
+        const val BUSY_DELAY_MS = 60_000L
         private const val STABLE_LINK_MS = 10_000L
         private const val NOT_UP = -1L
 
         // Errors that need the user to act; retrying cannot fix them.
-        private val NEEDS_USER = setOf("pairing_required", "handshake_rejected", "pairing_failed", "peer_mismatch")
+        private val NEEDS_USER = setOf("pairing_required", "handshake_rejected", "pairing_closed", "pairing_failed", "peer_mismatch")
+
+        /** Whether [code] indicates the reached endpoint failed pinned-certificate verification. */
+        fun isIdentityMismatch(code: String): Boolean = code == "peer_mismatch" || code == "handshake_rejected"
 
         /**
          * Whether an engine error is worth a toast. Errors from our own background retries stay
-         * silent (the PC is usually just off or asleep) unless they need the user to act.
+         * silent (the PC is usually just off or asleep) unless they need the user to act, and an
+         * error the connection help already explains on screen ([shownAsHelp]) is said there only.
+         * Identity warnings (`peer_mismatch`) appear only for a user-started connect, and a
+         * beacon-triggered identity mismatch is always silent.
          */
-        fun shouldToast(code: String, automaticAttempt: Boolean): Boolean =
-            !automaticAttempt || code in NEEDS_USER
+        fun shouldToast(
+            code: String,
+            automaticAttempt: Boolean,
+            shownAsHelp: Boolean = false,
+            beaconFollow: Boolean = false,
+        ): Boolean {
+            if (shownAsHelp) return false
+            if (code == "peer_mismatch") return !automaticAttempt
+            if (beaconFollow && code == "handshake_rejected") return false
+            return !automaticAttempt || code in NEEDS_USER
+        }
 
         /**
          * Whether an engine error ends a connection attempt. Others (a clipboard send while
@@ -65,8 +81,17 @@ class ReconnectPolicy(private val nowMs: () -> Long = { System.nanoTime() / 1_00
         return nextDelay()
     }
 
-    /** An attempt we started failed with an engine error code; same rules as [onDisconnected]. */
-    fun onAttemptFailed(code: String): Long? {
+    /**
+     * An attempt we started failed with an engine error code; same rules as [onDisconnected], except
+     * a beacon-follow attempt that hit an unverified endpoint (`peer_mismatch` /
+     * `handshake_rejected`) keeps reconnecting armed.
+     */
+    fun onAttemptFailed(code: String, beaconFollow: Boolean = false): Long? {
+        if (code == "host_busy") {
+            val delay = nextDelay() ?: return null
+            return maxOf(delay, BUSY_DELAY_MS)
+        }
+        if (beaconFollow && isIdentityMismatch(code)) return nextDelay()
         if (code in NEEDS_USER) {
             armed = false
             return null

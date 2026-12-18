@@ -1,6 +1,7 @@
 package aa.synk.service
 
 import aa.synk.R
+import aa.synk.files.Category
 import aa.synk.files.RowView
 import aa.synk.files.TransferState
 import aa.synk.ui.MainActivity
@@ -18,9 +19,14 @@ import android.os.SystemClock
  * the result once it ends ("Received <name>", which opens the file when tapped). Progress is
  * posted at most once a second per row, and the result is a new notification under its own id
  * (the progress one is cancelled first), so Android's limit on notification updates can never
- * swallow it or leave a "Transferring" notification behind. Main thread only.
+ * swallow it or leave a "Transferring" notification behind. While [appLock] is on (Synk's "Lock
+ * when the screen turns off"), no text names a file or folder, because Android shows notifications
+ * in full on the lock screen by default, and a received file opens through Synk. Main thread only.
  */
-class TransferNotifier(private val context: Context) {
+class TransferNotifier(
+    private val context: Context,
+    private val appLock: () -> Boolean,
+) {
 
     companion object {
         private const val CHANNEL_ID = "synk_transfers"
@@ -30,8 +36,43 @@ class TransferNotifier(private val context: Context) {
         private const val SENT_TIMEOUT_MS = 8_000L
         private const val PROGRESS_INTERVAL_MS = 1_000L
 
+        /** A transfer notification's text, and whether tapping a received file opens it directly. */
+        data class Content(val title: String, val text: String?, val openFileDirectly: Boolean)
+
         /** Whether notification [id] is a transfer's progress (not its result, nor another of the app's). */
         fun isProgress(id: Int): Boolean = id in BASE_ID until BASE_ID + SLOTS
+
+        /** Progress text; with [appLock] on it names no file or folder. */
+        fun progressContent(row: RowView, percent: Int, appLock: Boolean): Content {
+            val what = if (appLock) count(row) else row.name
+            return Content(if (row.outgoing) "Sending $what" else "Receiving $what", "$percent%", openFileDirectly = false)
+        }
+
+        /** Result text; with [appLock] on it names no file or folder, and a tap opens Synk first. */
+        fun resultContent(row: RowView, appLock: Boolean): Content {
+            val ok = row.state == TransferState.DONE
+            return when {
+                !ok -> Content(
+                    title = "Transfer failed",
+                    text = when {
+                        appLock -> count(row)
+                        row.reason.isNullOrBlank() -> row.name
+                        else -> "${row.name}: ${row.reason}"
+                    },
+                    openFileDirectly = false,
+                )
+                row.outgoing -> Content(title = "Sent ${if (appLock) count(row) else row.name}", text = null, openFileDirectly = false)
+                appLock -> Content(title = "Received ${count(row)}", text = "Tap to open Synk", openFileDirectly = false)
+                else -> Content(title = "Received ${row.name}", text = row.reason ?: "Tap to open", openFileDirectly = row.uri != null)
+            }
+        }
+
+        // "1 folder", "1 file", "3 files": what a row moves, without its name.
+        private fun count(row: RowView): String = when {
+            row.category == Category.FOLDERS -> "1 folder"
+            row.files == 1 -> "1 file"
+            else -> "${row.files} files"
+        }
     }
 
     private val manager = context.getSystemService(NotificationManager::class.java)
@@ -75,9 +116,10 @@ class TransferNotifier(private val context: Context) {
     private fun progress(id: Int, row: RowView) {
         if (!progressUp.allow(id)) return
         val percent = if (row.totalBytes > 0) (row.doneBytes * 100 / row.totalBytes).toInt().coerceIn(0, 100) else 0
+        val content = progressContent(row, percent, appLock())
         val notification = builder()
-            .setContentTitle(if (row.outgoing) "Sending ${row.name}" else "Receiving ${row.name}")
-            .setContentText("$percent%")
+            .setContentTitle(content.title)
+            .setContentText(content.text)
             .setProgress(100, percent, row.totalBytes <= 0)
             .setOngoing(true)
             .setOnlyAlertOnce(true)
@@ -93,18 +135,15 @@ class TransferNotifier(private val context: Context) {
 
     private fun result(id: Int, row: RowView) {
         val ok = row.state == TransferState.DONE
-        val builder = builder().setAutoCancel(true)
-        when {
-            !ok -> builder.setContentTitle("Transfer failed")
-                .setContentText(if (row.reason.isNullOrBlank()) row.name else "${row.name}: ${row.reason}")
-                .setContentIntent(openApp(id))
-            row.outgoing -> builder.setContentTitle("Sent ${row.name}")
-                .setTimeoutAfter(SENT_TIMEOUT_MS)
-                .setContentIntent(openApp(id))
-            else -> builder.setContentTitle("Received ${row.name}")
-                .setContentText(row.reason ?: "Tap to open")
-                .setContentIntent(row.uri?.let { open(id, Uri.parse(it)) } ?: openApp(id))
-        }
+        val content = resultContent(row, appLock())
+        val builder = builder()
+            .setAutoCancel(true)
+            .setContentTitle(content.title)
+            .setContentIntent(
+                if (content.openFileDirectly) row.uri?.let { open(id, Uri.parse(it)) } ?: openApp(id) else openApp(id),
+            )
+        content.text?.let { builder.setContentText(it) }
+        if (ok && row.outgoing) builder.setTimeoutAfter(SENT_TIMEOUT_MS)
         manager?.notify(id + RESULT_ID_OFFSET, builder.build())
     }
 

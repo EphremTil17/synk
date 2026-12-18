@@ -1,7 +1,5 @@
 package aa.synk.ui
 
-import java.util.Locale
-
 /** A piece of a readout: words (set in Outfit) or a number with its unit (set in JetBrains Mono). */
 data class Part(val text: String, val mono: Boolean)
 
@@ -37,17 +35,4 @@ object Readout {
         }
         return out
     }
-
-    /** The header pill on the trackpad: p50 and p99 touch-to-wire latency, dashes until there is a sample. */
-    fun latency(p50Us: Long, p99Us: Long): List<Part> =
-        if (p50Us == 0L && p99Us == 0L) {
-            listOf(num("--"), word(" / "), num("-- ms"))
-        } else {
-            listOf(num(ms(p50Us)), word(" / "), num("${ms(p99Us)} ms"))
-        }
-
-    /** The header pill elsewhere: the link's round-trip time. */
-    fun rtt(us: Long): List<Part> = listOf(num("${ms(us)} ms"))
-
-    private fun ms(us: Long): String = String.format(Locale.US, "%.1f", us / 1000.0)
 }

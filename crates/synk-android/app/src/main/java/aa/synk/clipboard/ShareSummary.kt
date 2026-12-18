@@ -8,8 +8,11 @@ object ShareSummary {
     /** No session and nothing to connect to: nothing is paired, or the user disconnected on purpose. */
     const val NOT_CONNECTED = "Not connected to your PC"
 
+    /** Shown when clipboard text was queued for the PC (the phone cannot know the PC kept it). */
+    const val SENT_TEXT = "Sent"
+
     /** The message for one piece of text; [sent] is shown when it went out. */
-    fun text(outcome: Outbound.Outcome, sent: String): String = when (outcome) {
+    fun text(outcome: Outbound.Outcome, sent: String = SENT_TEXT): String = when (outcome) {
         Outbound.Outcome.SENT -> sent
         Outbound.Outcome.PENDING -> "Connecting to the PC to send it"
         Outbound.Outcome.NO_PC -> NOT_CONNECTED

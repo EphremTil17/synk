@@ -17,11 +17,13 @@ import android.graphics.RadialGradient
 import android.graphics.RectF
 import android.graphics.Shader
 import android.os.Build
+import android.os.SystemClock
 import android.view.Choreographer
 import android.view.HapticFeedbackConstants
 import android.view.MotionEvent
 import android.view.View
 import kotlin.math.ceil
+import kotlin.math.hypot
 
 /**
  * Matte-black touch surface. Every digitizer sample, including the historical ones batched
@@ -32,31 +34,56 @@ import kotlin.math.ceil
  * Motion is strictly bound to the pad rectangle: sliding past an edge cuts input off, and
  * re-entering re-anchors without a jump. A fast two-finger scroll keeps coasting, one step per
  * frame, until it slows down, a touch starts, the link refuses a packet or the view goes away.
+ * A drag held after its lift is let go after [TrackpadGestures.DRAG_HOLD_MS]; a light haptic marks
+ * the drag grabbing and letting go. A tap's press is let go after [TrackpadGestures.TAP_RELEASE_MS]
+ * unless a touch comes first. While attached, [Buttons.state]'s `releaseAll` (the app
+ * pausing, the link dropping) also aborts the gesture.
  */
 class TrackpadView(context: Context) : View(context) {
 
-    private companion object {
-        const val HINT_FADE_MS = 160L
-        const val HINT_ICON_ALPHA = 128
-        const val MAX_FINGERS = 5
+    companion object {
+        private const val HINT_FADE_MS = 160L
+        private const val HINT_ICON_ALPHA = 128
+        private const val MAX_FINGERS = 5
 
         // The offline banner covers the top 12 + 48 dp of the pad; the hint stays below it.
-        const val HINT_TOP_RESERVE_DP = 68
-        const val HINT_ICON_GAP_DP = 20
-        const val HINT_TEXT_BELOW_TITLE_DP = 50
+        const val HINT_TOP_RESERVE_DP = 68f
+        private const val HINT_ICON_GAP_DP = 20
+        private const val HINT_TEXT_BELOW_TITLE_DP = 50
+
+        internal fun acceptDown(inside: Boolean, stopFling: () -> Unit, cancelTimeouts: () -> Unit): Boolean {
+            stopFling()
+            if (!inside) return false
+            cancelTimeouts()
+            return true
+        }
     }
 
     private val density = resources.displayMetrics.density
+    private val app = context.applicationContext as SynkApp
     private val pointerAccel: AccelPreset?
-        get() = (context.applicationContext as SynkApp).let { if (it.pointerAccel) it.pointerAccelPreset else null }
+        get() = if (app.pointerAccel) app.pointerAccelPreset else null
 
     private val gestures = TrackpadGestures(
         density,
-        PointerSink { dx8, dy8, wheelX, wheelY, timeNanos ->
-            SynkNative.sendPointer(dx8, dy8, wheelX, wheelY, timeNanos)
+        PointerSink { dx8, dy8, wheelX, wheelY, timeNanos, modifiers ->
+            SynkNative.sendPointer(dx8, dy8, wheelX, wheelY, timeNanos, modifiers)
         },
         Buttons.state,
+        DragListener { grabbed ->
+            performHapticFeedback(if (grabbed) HapticFeedbackConstants.GESTURE_START else HapticFeedbackConstants.GESTURE_END)
+        },
     )
+
+    private val holdTimeout = Runnable { gestures.holdExpired() }
+
+    // Handler callbacks run on the SystemClock.uptimeMillis clock, the one MotionEvent.eventTime uses.
+    private val tapTimeout = Runnable { gestures.tapReleaseDue(SystemClock.uptimeMillis()) }
+    private val abortGesture = Runnable {
+        removeTimeouts()
+        Choreographer.getInstance().removeFrameCallback(flingFrame)
+        gestures.abort()
+    }
 
     private val flingFrame = object : Choreographer.FrameCallback {
         override fun doFrame(frameTimeNanos: Long) {
@@ -123,6 +150,7 @@ class TrackpadView(context: Context) : View(context) {
     private val hintIcon = resources.getDrawable(R.drawable.ic_hand, context.theme).mutate().apply { setTint(SynkTheme.TEXT_MUTED) }
     private var hintAlpha = 1f
     private var hintFade: ValueAnimator? = null
+    private var hintTopReserveDp = HINT_TOP_RESERVE_DP
 
     private var activeTouch = false
     private var outOfBounds = false
@@ -134,6 +162,11 @@ class TrackpadView(context: Context) : View(context) {
 
     init {
         isSoundEffectsEnabled = false
+    }
+
+    override fun onAttachedToWindow() {
+        super.onAttachedToWindow()
+        Buttons.state.onReleaseAll = abortGesture
     }
 
     override fun onSizeChanged(w: Int, h: Int, oldw: Int, oldh: Int) {
@@ -174,9 +207,9 @@ class TrackpadView(context: Context) : View(context) {
     }
 
     // The icon (when there is room for it) and three lines of text, centred in the pad below the strip
-    // the offline banner covers, so nothing overlaps the banner or is cut off on a short pad.
+    // the active banner or overlay covers, so nothing overlaps it or is cut off on a short pad.
     private fun drawHint(canvas: Canvas) {
-        val bannerStrip = SynkTheme.dp(context, HINT_TOP_RESERVE_DP)
+        val bannerStrip = (hintTopReserveDp * density).toInt()
         val room = height - bannerStrip
         val iconHeight = hintIcon.intrinsicHeight
         val titleAscent = SynkTheme.dp(context, 18)
@@ -222,8 +255,7 @@ class TrackpadView(context: Context) : View(context) {
     override fun onTouchEvent(event: MotionEvent): Boolean {
         when (event.actionMasked) {
             MotionEvent.ACTION_DOWN -> {
-                stopFling()
-                if (!isInsideBounds(event.x, event.y)) {
+                if (!acceptDown(isInsideBounds(event.x, event.y), ::stopFling, ::removeTimeouts)) {
                     activeTouch = false
                     outOfBounds = true
                     return false
@@ -233,7 +265,15 @@ class TrackpadView(context: Context) : View(context) {
                 fadeHint(visible = false)
                 outOfBounds = false
                 trackFingers(event, skip = -1)
-                gestures.down(event.x, event.y, event.eventTime, currentNanos(event), pointerAccel)
+                gestures.down(
+                    event.x,
+                    event.y,
+                    event.eventTime,
+                    currentNanos(event),
+                    pointerAccel,
+                    app.choices.scrollSpeed,
+                    app.choices.pinchToZoom,
+                )
                 parent?.requestDisallowInterceptTouchEvent(true)
                 invalidate()
                 return true
@@ -258,9 +298,17 @@ class TrackpadView(context: Context) : View(context) {
                         sumX += event.getHistoricalX(p, h)
                         sumY += event.getHistoricalY(p, h)
                     }
-                    sample(sumX / count, sumY / count, count, historicalNanos(event, h))
+                    val cx = sumX / count
+                    val cy = sumY / count
+                    var spread = 0f
+                    if (count >= 2) {
+                        for (p in 0 until count) spread += hypot(event.getHistoricalX(p, h) - cx, event.getHistoricalY(p, h) - cy)
+                    }
+                    sample(cx, cy, count, 2f * spread / count, historicalNanos(event, h))
                 }
-                sample(centroidX(event, -1), centroidY(event, -1), count, currentNanos(event))
+                val cx = centroidX(event, -1)
+                val cy = centroidY(event, -1)
+                sample(cx, cy, count, span(event, -1, cx, cy), currentNanos(event))
                 trackFingers(event, skip = -1)
 
                 invalidate()
@@ -269,13 +317,16 @@ class TrackpadView(context: Context) : View(context) {
 
             MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
                 val cancelled = event.actionMasked == MotionEvent.ACTION_CANCEL
+                val nanos = currentNanos(event)
                 activeTouch = false
                 fadeHint(visible = true)
-                val clicked = gestures.up(event.eventTime, cancelled, isInsideBounds(event.x, event.y))
+                val clicked = gestures.up(event.eventTime, cancelled, isInsideBounds(event.x, event.y), nanos)
                 outOfBounds = false
-                if (!cancelled && gestures.startFling(currentNanos(event))) {
+                if (!cancelled && gestures.startFling(nanos)) {
                     Choreographer.getInstance().postFrameCallback(flingFrame)
                 }
+                if (gestures.dragHeldAfterLift) postDelayed(holdTimeout, TrackpadGestures.DRAG_HOLD_MS)
+                if (gestures.tapPending) postDelayed(tapTimeout, TrackpadGestures.TAP_RELEASE_MS)
                 if (clicked) {
                     performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK)
                     performClick()
@@ -289,11 +340,24 @@ class TrackpadView(context: Context) : View(context) {
 
     override fun performClick(): Boolean = super.performClick()
 
+    /** Reserves [dp] at the top of the pad so the hint stays below the active banner or overlay. */
+    fun setHintTopReserveDp(dp: Float) {
+        val clamped = dp.coerceAtLeast(0f)
+        if (hintTopReserveDp == clamped) return
+        hintTopReserveDp = clamped
+        invalidate()
+    }
+
     override fun onDetachedFromWindow() {
         hintFade?.cancel()
-        Choreographer.getInstance().removeFrameCallback(flingFrame)
-        gestures.abort()
+        if (Buttons.state.onReleaseAll === abortGesture) Buttons.state.onReleaseAll = null
+        abortGesture.run()
         super.onDetachedFromWindow()
+    }
+
+    private fun removeTimeouts() {
+        removeCallbacks(holdTimeout)
+        removeCallbacks(tapTimeout)
     }
 
     private fun stopFling() {
@@ -301,10 +365,10 @@ class TrackpadView(context: Context) : View(context) {
         gestures.stopFling()
     }
 
-    private fun sample(x: Float, y: Float, count: Int, timeNanos: Long) {
+    private fun sample(x: Float, y: Float, count: Int, span: Float, timeNanos: Long) {
         val inside = isInsideBounds(x, y)
         outOfBounds = !inside
-        gestures.move(x, y, count, inside, timeNanos)
+        gestures.move(x, y, count, span, inside, timeNanos)
     }
 
     private fun reanchor(event: MotionEvent, skip: Int) {
@@ -314,7 +378,20 @@ class TrackpadView(context: Context) : View(context) {
         val inside = isInsideBounds(x, y)
         outOfBounds = !inside
         trackFingers(event, skip)
-        gestures.pointerCountChanged(x, y, remaining, inside, currentNanos(event))
+        gestures.pointerCountChanged(x, y, remaining, span(event, skip, x, y), inside, currentNanos(event))
+    }
+
+    // How far apart the pointers are, leaving out [skip]: twice their mean distance from the centroid
+    // (cx, cy), which for two fingers is the distance between them; 0 for one finger.
+    private fun span(event: MotionEvent, skip: Int, cx: Float, cy: Float): Float {
+        var sum = 0f
+        var n = 0
+        for (i in 0 until event.pointerCount) {
+            if (i == skip) continue
+            sum += hypot(event.getX(i) - cx, event.getY(i) - cy)
+            n++
+        }
+        return if (n >= 2) 2f * sum / n else 0f
     }
 
     // Records the positions of the pointers still down, leaving out [skip], the one lifting.

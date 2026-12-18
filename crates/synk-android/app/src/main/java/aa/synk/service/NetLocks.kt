@@ -15,6 +15,10 @@ import android.os.PowerManager
  *   Wi-Fi lock, so Wi-Fi stays out of power save. From Android 14 that lock is silently turned into
  *   a low-latency one, which works only while the app is in front with the screen on, so it is
  *   not taken there.
+ *
+ * None of the locks is needed or harmful when the phone is the hotspot: a Wi-Fi lock without a
+ * Wi-Fi connection does nothing. [onSearchingChanged] hears whether the user is looking for a PC
+ * (the multicast condition).
  */
 class NetLocks(context: Context) {
 
@@ -55,6 +59,10 @@ class NetLocks(context: Context) {
     private var discoveryWanted = false
     private var connected = false
     private var transfersActive = false
+    private var searching = false
+
+    /** Called on the caller's thread when [multicastWanted] turns on or off. */
+    var onSearchingChanged: ((Boolean) -> Unit)? = null
 
     @Synchronized
     fun setTrackpadVisible(visible: Boolean) {
@@ -90,7 +98,12 @@ class NetLocks(context: Context) {
 
     private fun refresh() {
         hold(lowLatency, lowLatencyWanted(trackpadVisible, connected))
-        hold(multicast, multicastWanted(discoveryWanted, connected))
+        val nowSearching = multicastWanted(discoveryWanted, connected)
+        hold(multicast, nowSearching)
+        if (nowSearching != searching) {
+            searching = nowSearching
+            onSearchingChanged?.invoke(nowSearching)
+        }
         val transferring = transferWanted(transfersActive, connected)
         transferWifi?.let { hold(it, transferring) }
         if (transferring && !transferCpu.isHeld) transferCpu.acquire() else if (!transferring && transferCpu.isHeld) transferCpu.release()

@@ -52,13 +52,18 @@ object SynkRows {
     }
 
     /** A title and an optional subtitle, stacked; it takes the width the row's other views leave. */
-    fun textStack(ctx: Context, title: String, subtitle: CharSequence): LinearLayout {
+    fun textStack(
+        ctx: Context,
+        title: String,
+        subtitle: CharSequence,
+        titleColor: Int = SynkTheme.TEXT_PRIMARY,
+    ): LinearLayout {
         return LinearLayout(ctx).apply {
             orientation = LinearLayout.VERTICAL
             layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply {
                 marginEnd = SynkTheme.dp(ctx, 12)
             }
-            addView(SynkTheme.text(ctx, title, 16f, SynkTheme.fontMedium(ctx), SynkTheme.TEXT_PRIMARY, TITLE_LINE))
+            addView(SynkTheme.text(ctx, title, 16f, SynkTheme.fontMedium(ctx), titleColor, TITLE_LINE))
             if (subtitle.isNotEmpty()) {
                 addView(
                     SynkTheme.text(ctx, subtitle, 14f, SynkTheme.fontMedium(ctx), SynkTheme.TEXT_SECONDARY, BODY_LINE).apply {
@@ -70,7 +75,15 @@ object SynkRows {
     }
 
     /** An icon, a [textStack] and an optional [trailing] control, at least 56 dp tall (68 dp with a subtitle). */
-    fun row(ctx: Context, iconRes: Int, title: String, subtitle: CharSequence, trailing: View? = null): LinearLayout {
+    fun row(
+        ctx: Context,
+        iconRes: Int,
+        title: String,
+        subtitle: CharSequence,
+        trailing: View? = null,
+        iconTint: Int? = null,
+        titleColor: Int = SynkTheme.TEXT_PRIMARY,
+    ): LinearLayout {
         return LinearLayout(ctx).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
@@ -83,13 +96,14 @@ object SynkRows {
             addView(
                 ImageView(ctx).apply {
                     setImageResource(iconRes)
+                    if (iconTint != null) setColorFilter(iconTint)
                     importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO
                     layoutParams = LinearLayout.LayoutParams(SynkTheme.dp(ctx, 22), SynkTheme.dp(ctx, 22)).apply {
                         marginEnd = SynkTheme.dp(ctx, 16)
                     }
                 },
             )
-            addView(textStack(ctx, title, subtitle))
+            addView(textStack(ctx, title, subtitle, titleColor))
             if (trailing != null) addView(trailing)
         }
     }

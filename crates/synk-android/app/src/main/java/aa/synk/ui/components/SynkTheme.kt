@@ -18,6 +18,7 @@ import android.util.TypedValue
 import android.view.MotionEvent
 import android.view.View
 import android.widget.TextView
+import androidx.core.graphics.toColorInt
 
 /**
  * Design tokens and the bundled type: `Outfit` for words, `JetBrains Mono` for live and measured numbers.
@@ -40,8 +41,15 @@ object SynkTheme {
     val STATUS_GREEN = Color.parseColor("#34D399")
     val STATUS_IDLE = Color.parseColor("#525252")
 
+    /** A control that cannot be used now (no PC connected): its tile and its icon. */
+    val DISABLED_TILE = "#1C1C1C".toColorInt()
+    val DISABLED_INK = "#4D4D4D".toColorInt()
+
     // 7.2:1 on the canvas: failure reasons.
     val TEXT_DANGER = Color.parseColor("#F87171")
+
+    val BORDER_STRONG = "#3A3A3A".toColorInt()
+    val STATUS_AMBER = "#F5A524".toColorInt()
 
     /** Gap between the screen's edges and its content, the same on the left and the right. */
     const val SCREEN_PAD_DP = 20

@@ -3,8 +3,12 @@ package aa.synk.ui.components
 import android.view.Choreographer
 import android.view.View
 
-/** Steps a [Glide] on every frame while it moves, redrawing [view] each time. */
-class GlideRunner(private val view: View, private val glide: Glide) : Choreographer.FrameCallback {
+/** Steps a [Glide] on every frame while it moves, calling [onFrame] after each step and redrawing [view]. */
+class GlideRunner(
+    private val view: View,
+    private val glide: Glide,
+    private val onFrame: () -> Unit = {},
+) : Choreographer.FrameCallback {
 
     private var running = false
     private var lastNanos = 0L
@@ -28,6 +32,7 @@ class GlideRunner(private val view: View, private val glide: Glide) : Choreograp
         val dt = (frameTimeNanos - lastNanos) / 1e9f
         lastNanos = frameTimeNanos
         val moving = glide.step(dt)
+        onFrame()
         view.invalidate()
         if (moving) {
             Choreographer.getInstance().postFrameCallback(this)

@@ -1,8 +1,11 @@
 package aa.synk.ui.views
 
+import aa.synk.HostNotice
 import aa.synk.R
 import aa.synk.nativebridge.SynkNative
 import aa.synk.trackpad.Buttons
+import aa.synk.trackpad.MediaKey
+import aa.synk.trackpad.MediaKeys
 import aa.synk.trackpad.StreamingKeyEditText
 import aa.synk.trackpad.TrackpadView
 import aa.synk.ui.Toasts
@@ -10,6 +13,7 @@ import aa.synk.ui.components.SynkRows
 import aa.synk.ui.components.SynkTheme
 import android.animation.ValueAnimator
 import android.content.Context
+import android.graphics.drawable.Drawable
 import android.graphics.drawable.GradientDrawable
 import android.text.InputType
 import android.view.Gravity
@@ -21,6 +25,7 @@ import android.widget.FrameLayout
 import android.widget.ImageView
 import android.widget.LinearLayout
 import android.widget.Switch
+import android.widget.TextView
 
 /**
  * Full-height precision trackpad, press-and-hold mouse buttons, and a live-streaming keyboard bar.
@@ -38,14 +43,71 @@ object TrackpadScreen {
     private const val TILE_INSET_DP = 2
     private const val CONTAINED_TILE_INSET_DP = 4
     private const val BANNER_FADE_MS = 180L
+    private const val BLOCKED_HINT_TOP_RESERVE_DP = 156f
 
-    /** The screen's [view], and [setConnected] to keep it in step with the link without rebuilding it. */
-    class Built(val view: View, private val offlineBanner: View, private val statusDot: GradientDrawable) {
+    /** Top hint reserve in dp: shifts below the taller blocked-input overlay while it is shown. */
+    fun hintTopReserveDp(blockedVisible: Boolean): Float =
+        if (blockedVisible) BLOCKED_HINT_TOP_RESERVE_DP else TrackpadView.HINT_TOP_RESERVE_DP
+
+    /** What the blocked-input overlay card displays, or null when input reaches Windows. */
+    data class BlockedNotice(val primary: String)
+
+    /** Copy for [notice], or null when nothing is blocking input. */
+    fun blockedNotice(notice: HostNotice?): BlockedNotice? {
+        if (notice == null || notice.inputBlock == 0) return null
+        val block = if (notice.inputBlock in 0..4) notice.inputBlock else HostNotice.UAC_PROMPT
+        val primary = when (block) {
+            1 -> "Windows is blocking Synk: an administrator window is in front."
+            3 -> "Windows is blocking Synk: the PC is locked."
+            4 -> "Remote input is turned off in Synk on the PC."
+            else -> "Windows is blocking Synk: a UAC prompt is up."
+        }
+        return BlockedNotice(primary)
+    }
+
+    /**
+     * The screen's [view], [setConnected] to keep it in step with the link without rebuilding it,
+     * [setHostNotice] for the Windows blocked-input overlay, and [setRows] for the header's media
+     * controls and mouse buttons switches.
+     */
+    class Built(
+        val view: View,
+        private val pad: TrackpadView,
+        private val offlineBanner: View,
+        private val blockedBanner: View,
+        private val blockedPrimary: TextView,
+        private val statusDot: GradientDrawable,
+        private val mediaRow: LinearLayout,
+        private val clickRow: LinearLayout,
+    ) {
         private var bannerShown = offlineBanner.visibility == View.VISIBLE
+        private var shownNotice: HostNotice? = null
+        private var noticeInitialized = false
+
+        fun setRows(media: Boolean, mouse: Boolean) {
+            mediaRow.visibility = if (media) View.VISIBLE else View.GONE
+            clickRow.visibility = if (mouse) View.VISIBLE else View.GONE
+        }
+
+        /** Shows or clears the blocked-input notice at the top of the pad. */
+        fun setHostNotice(notice: HostNotice?) {
+            if (noticeInitialized && notice == shownNotice) return
+            noticeInitialized = true
+            shownNotice = notice
+            val card = blockedNotice(notice)
+            pad.setHintTopReserveDp(hintTopReserveDp(card != null))
+            if (card == null) {
+                blockedBanner.visibility = View.GONE
+                return
+            }
+            blockedPrimary.text = card.primary
+            blockedBanner.visibility = View.VISIBLE
+        }
 
         /** The banner fades in and out while the screen is on display; before that (or with animations off) it just takes its state. */
         fun setConnected(connected: Boolean) {
             statusDot.setColor(if (connected) SynkTheme.STATUS_GREEN else SynkTheme.STATUS_IDLE)
+            enableRows(connected)
             if (bannerShown == !connected) return
             bannerShown = !connected
             offlineBanner.animate().cancel()
@@ -63,12 +125,31 @@ object TrackpadScreen {
                 offlineBanner.animate().alpha(1f).setDuration(BANNER_FADE_MS)
             }
         }
+
+        // Without a PC the rows stay where the user put them, greyed and inert.
+        private fun enableRows(connected: Boolean) {
+            for (i in 0 until mediaRow.childCount) {
+                val button = mediaRow.getChildAt(i) as? ImageView ?: continue
+                button.isEnabled = connected
+                button.setColorFilter(if (connected) button.tag as Int else SynkTheme.DISABLED_INK)
+            }
+            for (i in 0 until clickRow.childCount) {
+                val button = clickRow.getChildAt(i) as ImageView
+                if (!connected) button.isPressed = false
+                button.isEnabled = connected
+                if (connected) button.clearColorFilter() else button.setColorFilter(SynkTheme.DISABLED_INK)
+                button.background = (button.tag as Pair<*, *>).let { (on, off) -> (if (connected) on else off) as Drawable }
+            }
+        }
     }
 
     fun build(
         ctx: Context,
         connected: Boolean,
         privateKeyboard: Boolean,
+        showMedia: Boolean,
+        showMouse: Boolean,
+        hostNotice: HostNotice?,
         onPrivateKeyboardChange: (Boolean) -> Unit,
         onOpenDevices: () -> Unit,
     ): Built {
@@ -147,16 +228,62 @@ object TrackpadScreen {
                 }
             }
         }
+        val blockedPrimary = SynkTheme.text(ctx, "", 15f, SynkTheme.fontMedium(ctx), SynkTheme.TEXT_PRIMARY, 1.4f)
+        val blockedBanner = LinearLayout(ctx).apply {
+            orientation = LinearLayout.HORIZONTAL
+            visibility = View.GONE
+            accessibilityLiveRegion = View.ACCESSIBILITY_LIVE_REGION_POLITE
+            background = SynkTheme.roundedBox(
+                fillColor = SynkTheme.BG_BADGE,
+                strokeColor = SynkTheme.BORDER_STRONG,
+                radiusPx = SynkTheme.dp(ctx, SynkTheme.RADIUS_CARD_DP).toFloat(),
+                strokePx = SynkTheme.dp(ctx, 1),
+            )
+            val vPad = SynkTheme.dp(ctx, 10)
+            val hPad = SynkTheme.dp(ctx, 16)
+            setPadding(hPad, vPad, hPad, vPad)
+            layoutParams = FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT,
+                Gravity.TOP,
+            ).apply {
+                val margin = SynkTheme.dp(ctx, 12)
+                setMargins(margin, margin, margin, 0)
+            }
+            addView(
+                ImageView(ctx).apply {
+                    setImageResource(R.drawable.ic_shieldalert)
+                    setColorFilter(SynkTheme.STATUS_AMBER)
+                    importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO
+                    val size = SynkTheme.dp(ctx, 20)
+                    layoutParams = LinearLayout.LayoutParams(size, size).apply {
+                        marginEnd = SynkTheme.dp(ctx, 12)
+                    }
+                },
+            )
+            addView(
+                LinearLayout(ctx).apply {
+                    orientation = LinearLayout.VERTICAL
+                    layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+                    addView(blockedPrimary)
+                },
+            )
+        }
+
         val padArea = FrameLayout(ctx).apply {
             layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f)
         }
         padArea.addView(pad)
         padArea.addView(offlineBanner)
+        padArea.addView(blockedBanner)
         col.addView(padArea)
+
+        val mediaRow = mediaRow(ctx)
+        col.addView(mediaRow)
 
         val clickRow = LinearLayout(ctx).apply {
             orientation = LinearLayout.HORIZONTAL
-            setPadding(0, SynkTheme.dp(ctx, 8), 0, SynkTheme.dp(ctx, 8))
+            layoutParams = rowParams(ctx)
         }
         clickRow.addView(mouseButton(ctx, R.drawable.ic_mouse_left, "Left click", SynkNative.BUTTON_LEFT, endMargin = 8))
         clickRow.addView(mouseButton(ctx, R.drawable.ic_mouse_middle, "Middle click", SynkNative.BUTTON_MIDDLE, endMargin = 8))
@@ -188,8 +315,13 @@ object TrackpadScreen {
         keyBar.addView(keyButton(ctx, R.drawable.ic_backspace, "Backspace") { keyInput.sendBackspace() })
         keyBar.addView(keyButton(ctx, R.drawable.ic_enter, "Enter") { keyInput.sendEnter() })
 
+        keyBar.layoutParams = rowParams(ctx)
         col.addView(keyBar)
-        return Built(col, offlineBanner, statusDot).also { it.setConnected(connected) }
+        return Built(col, pad, offlineBanner, blockedBanner, blockedPrimary, statusDot, mediaRow, clickRow).also {
+            it.setRows(showMedia, showMouse)
+            it.setConnected(connected)
+            it.setHostNotice(if (connected) hostNotice else null)
+        }
     }
 
     // Voice typing needs the keyboard to be allowed to learn, so the keyboard's private mode is
@@ -255,6 +387,59 @@ object TrackpadScreen {
         }
     }
 
+    private fun rowParams(ctx: Context) = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+        topMargin = SynkTheme.dp(ctx, 8)
+    }
+
+    // Previous, play/pause and next, a divider, then the three volume keys; each button's tag is its tint when enabled.
+    private fun mediaRow(ctx: Context): LinearLayout {
+        val row = LinearLayout(ctx).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            val side = SynkTheme.dp(ctx, 4)
+            setPadding(side, 0, side, 0)
+            background = SynkTheme.roundedBox(
+                fillColor = SynkTheme.BG_SURFACE,
+                strokeColor = SynkTheme.BORDER_HAIRLINE,
+                radiusPx = SynkTheme.dp(ctx, SynkTheme.RADIUS_CARD_DP).toFloat(),
+                strokePx = SynkTheme.dp(ctx, 1),
+            )
+            layoutParams = rowParams(ctx)
+        }
+        val keys = listOf(
+            MediaKey.PREVIOUS to R.drawable.ic_media_prev,
+            MediaKey.PLAY_PAUSE to R.drawable.ic_media_playpause,
+            MediaKey.NEXT to R.drawable.ic_media_next,
+            MediaKey.VOLUME_DOWN to R.drawable.ic_media_voldown,
+            MediaKey.MUTE to R.drawable.ic_media_mute,
+            MediaKey.VOLUME_UP to R.drawable.ic_media_volup,
+        )
+        keys.forEachIndexed { i, (key, icon) ->
+            if (i == 3) {
+                row.addView(
+                    View(ctx).apply {
+                        setBackgroundColor(SynkTheme.BORDER_SUBTLE)
+                        layoutParams = LinearLayout.LayoutParams(SynkTheme.dp(ctx, 1), SynkTheme.dp(ctx, 20))
+                    },
+                )
+            }
+            row.addView(
+                ImageView(ctx).apply {
+                    setImageResource(icon)
+                    contentDescription = key.label
+                    scaleType = ImageView.ScaleType.CENTER
+                    tag = if (key == MediaKey.PLAY_PAUSE) SynkTheme.TEXT_PRIMARY else SynkTheme.TEXT_SECONDARY
+                    layoutParams = LinearLayout.LayoutParams(0, SynkTheme.dp(ctx, SynkRows.TOUCH_TARGET_DP), 1f)
+                    isClickable = true
+                    isFocusable = true
+                    setOnClickListener { if (!MediaKeys.send(key).complete) Toasts.show(ctx, "Not sent") }
+                    SynkTheme.attachPressFeedback(this)
+                },
+            )
+        }
+        return row
+    }
+
     private fun mouseButton(ctx: Context, iconRes: Int, description: String, bit: Int, endMargin: Int): View {
         return SynkRows.holdButton(
             ctx,
@@ -267,6 +452,18 @@ object TrackpadScreen {
             layoutParams = LinearLayout.LayoutParams(0, SynkTheme.dp(ctx, SynkRows.TOUCH_TARGET_DP), 1f).apply {
                 marginEnd = SynkTheme.dp(ctx, endMargin)
             }
+            // Its tile when enabled, and the greyed one shown without a PC.
+            tag = background to SynkTheme.inset(
+                ctx,
+                SynkTheme.roundedBox(
+                    fillColor = SynkTheme.BG_SURFACE,
+                    strokeColor = SynkTheme.BORDER_HAIRLINE,
+                    radiusPx = SynkTheme.dp(ctx, SynkTheme.RADIUS_CONTROL_DP).toFloat(),
+                    strokePx = SynkTheme.dp(ctx, 1),
+                ),
+                0,
+                TILE_INSET_DP,
+            )
         }
     }
 }

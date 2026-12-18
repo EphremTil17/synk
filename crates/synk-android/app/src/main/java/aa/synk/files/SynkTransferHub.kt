@@ -59,10 +59,10 @@ class SynkTransferHub(private val app: SynkApp) : TransferHub {
     private val random = SecureRandom()
     private val saved = File(app.filesDir, "transfers.txt")
     private val spool = File(app.cacheDir, "shares")
-    private val notifier = TransferNotifier(app)
+    private val notifier = TransferNotifier(app) { app.relockOnScreenOff }
 
     private val book = TransferBook(
-        engine = NativeEngine,
+        engine = AsyncFinishEngine(NativeEngine, { main.post(it) }, ::onGroupFinished),
         nowMs = System::currentTimeMillis,
         firstTransferId = (random.nextLong() ushr 2).coerceAtLeast(1L),
         onChange = ::changed,
@@ -582,6 +582,29 @@ class SynkTransferHub(private val app: SynkApp) : TransferHub {
         startedAt = row.startedAt,
         finishedAt = row.finishedAt,
     )
+
+    private fun onGroupFinished(groupKey: String) {
+        book.jobs().firstOrNull { !it.outgoing && it.folder && it.groupKey == groupKey }?.let(::changed)
+    }
+
+    /**
+     * Wraps [TransferEngine] so `finishGroup` runs its disk fsync on its own thread, in order and
+     * never behind the hub's folder walks, and notifies on the main thread on completion.
+     */
+    internal class AsyncFinishEngine(
+        private val delegate: TransferEngine,
+        private val onMain: (Runnable) -> Unit,
+        private val onGroupFinished: (String) -> Unit,
+    ) : TransferEngine by delegate {
+        private val finishes = Executors.newSingleThreadExecutor { Thread(it, "synk-finish").apply { isDaemon = true } }
+
+        override fun finishGroup(groupKey: String) {
+            finishes.execute {
+                delegate.finishGroup(groupKey)
+                onMain(Runnable { onGroupFinished(groupKey) })
+            }
+        }
+    }
 
     /** The engine as the book sees it. */
     private object NativeEngine : TransferEngine {

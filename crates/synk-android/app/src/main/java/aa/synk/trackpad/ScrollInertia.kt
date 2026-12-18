@@ -8,7 +8,8 @@ import kotlin.math.exp
  * clock of its own: every call passes a monotonic time in nanoseconds.
  *
  * While the fingers scroll, [track] follows the speed (wheel units per second, signed) as a
- * moving average. [start] keeps coasting if the fingers left fast enough and had not paused.
+ * moving average. [start] keeps coasting if the fingers left fast enough and had not paused
+ * before their last contact.
  * [step] then returns the wheel units to send for the time since the last step; the speed decays
  * exponentially (time constant [DECAY_S]) and coasting ends below [STOP_SPEED], after
  * [MAX_DURATION_NS], or at [stop] (a new touch, a disconnect, the view going away).
@@ -53,9 +54,9 @@ class ScrollInertia {
         speed = if (dt > STALE_NS / NS) units / dt else speed * (1 - SMOOTHING) + units / dt * SMOOTHING
     }
 
-    /** The fingers lifted at [timeNs]. Returns whether coasting started. */
-    fun start(timeNs: Long): Boolean {
-        val fresh = lastTrackNs != NO_TIME && timeNs - lastTrackNs <= STALE_NS
+    /** The fingers lifted at [timeNs], the scrolling ones last touching at [lastContactNs]. Returns whether coasting started. */
+    fun start(timeNs: Long, lastContactNs: Long): Boolean {
+        val fresh = lastTrackNs != NO_TIME && lastContactNs - lastTrackNs <= STALE_NS
         active = fresh && abs(speed) >= START_SPEED
         startNs = timeNs
         lastStepNs = timeNs

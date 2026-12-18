@@ -27,7 +27,7 @@ class ProcessTextActivity : Activity() {
             val app = application as SynkApp
             if (app.ensureEngine()) {
                 val outcome = app.outbound.send(Outgoing.Text(selected, OtpExtractor.looksLikeOtp(selected)))
-                Toasts.show(this, ShareSummary.text(outcome, "Sent to PC"))
+                Toasts.show(this, ShareSummary.text(outcome))
             } else {
                 Toasts.show(this, "Synk could not start")
             }

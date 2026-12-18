@@ -57,6 +57,9 @@ if (releaseKey == null && System.getenv("SYNK_REQUIRE_RELEASE_KEY") == "true") {
 android {
     namespace = "aa.synk"
     compileSdk = 35
+    // Gradle strips the APK's copy of libsynk_ffi.so with this NDK; the engine is built with line
+    // tables ([profile.release] in the root Cargo.toml), and without the NDK they would ship.
+    ndkVersion = "27.1.12297006"
 
     defaultConfig {
         // Set in gradle.properties, the one place the application id lives.

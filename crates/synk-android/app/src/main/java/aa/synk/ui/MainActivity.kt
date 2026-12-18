@@ -9,6 +9,7 @@ import aa.synk.security.BiometricGate
 import aa.synk.service.SynkForegroundService
 import aa.synk.trackpad.Buttons
 import aa.synk.ui.components.GlideTabBar
+import aa.synk.ui.components.HeaderCluster
 import aa.synk.ui.components.SynkRows
 import aa.synk.ui.components.SynkTheme
 import aa.synk.ui.views.DevicesView
@@ -22,13 +23,13 @@ import android.app.Dialog
 import android.content.ActivityNotFoundException
 import android.content.Intent
 import android.content.pm.PackageManager
-import android.graphics.drawable.GradientDrawable
 import android.os.Build
 import android.os.Bundle
 import android.os.CancellationSignal
 import android.os.Handler
 import android.os.Looper
 import android.provider.DocumentsContract
+import android.text.TextUtils
 import android.util.TypedValue
 import android.view.Choreographer
 import android.view.Gravity
@@ -54,10 +55,10 @@ class MainActivity : Activity() {
 
     private lateinit var app: SynkApp
     private lateinit var contentContainer: FrameLayout
+    private lateinit var crashBanner: View
     private lateinit var navBar: GlideTabBar
-    private lateinit var statusDot: View
     private lateinit var pageTitle: TextView
-    private lateinit var telemetryPill: TextView
+    private lateinit var cluster: HeaderCluster
 
     private val main = Handler(Looper.getMainLooper())
 
@@ -78,8 +79,6 @@ class MainActivity : Activity() {
     private var switchOnConnect = false
     private var trackpad: TrackpadScreen.Built? = null
     private var tabBuilt = false
-    private var latestRttUs = 0L
-    private var latencyParts = Readout.latency(0L, 0L)
     private var refreshSaveTo: (() -> Unit)? = null
 
     // Debug builds can stand a demo hub in for the engine's (see Demo); release builds never do.
@@ -93,7 +92,7 @@ class MainActivity : Activity() {
 
     private val latencyPoll = object : Runnable {
         override fun run() {
-            readLatency()
+            updateHeaderStatus()
             main.postDelayed(this, LATENCY_POLL_MS)
         }
     }
@@ -160,6 +159,7 @@ class MainActivity : Activity() {
             revealContent()
         } else {
             contentContainer.visibility = View.INVISIBLE
+            updateCrashBanner()
             syncVisibility()
             promptUnlock()
         }
@@ -235,13 +235,24 @@ class MainActivity : Activity() {
 
     private fun revealContent() {
         contentContainer.visibility = View.VISIBLE
-        if (!tabBuilt || (app.uiStale && currentTab == Tab.DEVICES)) {
+        if (Tab.shouldRebuild(tabBuilt, app.uiStale, currentTab)) {
             showTab(currentTab)
         }
         app.uiStale = false
+        updateCrashBanner()
         updateHeaderStatus()
         showPendingPairing()
         syncVisibility()
+    }
+
+    private fun updateCrashBanner() {
+        if (::crashBanner.isInitialized) {
+            crashBanner.visibility = if (CrashPrompt.shouldShow(app.pendingCrashReport != null, app.isSessionUnlocked)) {
+                View.VISIBLE
+            } else {
+                View.GONE
+            }
+        }
     }
 
     // Wi-Fi locks and the latency poll follow what is actually on screen.
@@ -254,7 +265,7 @@ class MainActivity : Activity() {
 
         main.removeCallbacks(latencyPoll)
         if (onTrackpad) {
-            readLatency()
+            updateHeaderStatus()
             main.postDelayed(latencyPoll, LATENCY_POLL_MS)
         }
     }
@@ -292,11 +303,11 @@ class MainActivity : Activity() {
             insets
         }
 
-        // Top brand bar: `Synk`, live status dot, latency pill.
+        // Top bar: the Synk mark and wordmark, and the header cluster (link status and the trackpad page's switches).
         val topBar = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
-            setPadding(0, 0, 0, SynkTheme.dp(this@MainActivity, 12))
+            setPadding(0, 0, 0, SynkTheme.dp(this@MainActivity, 8))
         }
         val brandRow = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
@@ -317,35 +328,38 @@ class MainActivity : Activity() {
                 }
             },
         )
-        brandRow.addView(
-            TextView(this).apply {
-                text = "Synk"
-                textSize = 30f
-                typeface = SynkTheme.fontBold(this@MainActivity)
-                includeFontPadding = false
-                setTextColor(SynkTheme.TEXT_PRIMARY)
-            },
-        )
-        statusDot = View(this).apply {
-            val size = SynkTheme.dp(this@MainActivity, 7)
-            layoutParams = LinearLayout.LayoutParams(size, size).apply {
-                marginStart = SynkTheme.dp(this@MainActivity, 12)
-            }
-            background = GradientDrawable().apply {
-                shape = GradientDrawable.OVAL
-                setColor(SynkTheme.STATUS_IDLE)
-            }
+        // At large font sizes the header cluster keeps its room and the mark stands alone.
+        val wordmark = TextView(this).apply {
+            text = "Synk"
+            textSize = 30f
+            typeface = SynkTheme.fontBold(this@MainActivity)
+            includeFontPadding = false
+            setTextColor(SynkTheme.TEXT_PRIMARY)
+            maxLines = 1
+            ellipsize = TextUtils.TruncateAt.END
         }
-        brandRow.addView(statusDot)
+        brandRow.addView(wordmark)
+        brandRow.addOnLayoutChangeListener { _, _, _, _, _, _, _, _, _ ->
+            if ((wordmark.layout?.getEllipsisCount(0) ?: 0) > 0) wordmark.post { wordmark.visibility = View.GONE }
+        }
         topBar.addView(brandRow)
 
-        // Wide enough for the longest reading at normal font size, so digits changing never move the layout.
-        telemetryPill = SynkRows.badgePill(this, "IDLE").apply {
-            gravity = Gravity.CENTER
-            minWidth = SynkTheme.dp(this@MainActivity, 128)
-            maxLines = 1
+        val choices = app.choices
+        cluster = HeaderCluster(
+            this,
+            onOpenDevices = { if (currentTab != Tab.DEVICES) showTab(Tab.DEVICES) },
+            onMediaChange = {
+                choices.showMediaControls = it
+                trackpad?.setRows(choices.showMediaControls, choices.showMouseButtons)
+            },
+            onMouseChange = {
+                choices.showMouseButtons = it
+                trackpad?.setRows(choices.showMediaControls, choices.showMouseButtons)
+            },
+        ).apply {
+            setChoices(choices.showMediaControls, choices.showMouseButtons)
         }
-        topBar.addView(telemetryPill)
+        topBar.addView(cluster)
         root.addView(topBar)
 
         // End-aligned, under the latency pill, so the title stays clear of the brand mark.
@@ -358,6 +372,9 @@ class MainActivity : Activity() {
             setPadding(0, 0, 0, SynkTheme.dp(this@MainActivity, 16))
         }
         root.addView(pageTitle)
+
+        crashBanner = buildCrashBanner()
+        root.addView(crashBanner)
 
         // Hidden until the unlock gate passes. It reaches into the screen padding on both sides so a
         // screen whose rows are tappable edge to edge (Files) can be; every other screen is inset
@@ -375,7 +392,7 @@ class MainActivity : Activity() {
         }
         root.addView(contentContainer)
 
-        navBar = GlideTabBar(this, Tab.entries.map { it.label }).apply {
+        navBar = GlideTabBar(this, Tab.entries.map { it.label }, Tab.entries.map { it.icon }).apply {
             layoutParams = LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT,
                 ViewGroup.LayoutParams.WRAP_CONTENT,
@@ -392,6 +409,58 @@ class MainActivity : Activity() {
         root.addView(navBar)
 
         return root
+    }
+
+    private fun buildCrashBanner(): View {
+        val card = SynkRows.surfaceCard(this).apply {
+            visibility = View.GONE
+            accessibilityLiveRegion = View.ACCESSIBILITY_LIVE_REGION_POLITE
+            background = SynkTheme.roundedBox(
+                fillColor = SynkTheme.BG_SURFACE,
+                strokeColor = SynkTheme.BORDER_SUBTLE,
+                radiusPx = SynkTheme.dp(this@MainActivity, SynkTheme.RADIUS_CARD_DP).toFloat(),
+                strokePx = SynkTheme.dp(this@MainActivity, 1),
+            )
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT,
+            ).apply {
+                bottomMargin = SynkTheme.dp(this@MainActivity, 12)
+            }
+        }
+        card.addView(SynkTheme.text(this, CrashPrompt.TITLE, 16f, SynkTheme.fontSemiBold(this), SynkTheme.TEXT_PRIMARY, 1.25f))
+        card.addView(
+            SynkTheme.text(this, CrashPrompt.SUBTITLE, 14f, SynkTheme.fontMedium(this), SynkTheme.TEXT_SECONDARY, 1.4f).apply {
+                setPadding(0, SynkTheme.dp(this@MainActivity, 4), 0, 0)
+            },
+        )
+        val actions = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            setPadding(0, SynkTheme.dp(this@MainActivity, 12), 0, 0)
+        }
+        actions.addView(
+            SynkRows.secondaryButton(this, CrashPrompt.DISMISS_LABEL) {
+                app.dismissCrashReport()
+                updateCrashBanner()
+            }.apply {
+                contentDescription = CrashPrompt.DISMISS_DESCRIPTION
+                ellipsize = TextUtils.TruncateAt.END
+                layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply {
+                    marginEnd = SynkTheme.dp(this@MainActivity, 12)
+                }
+            },
+        )
+        actions.addView(
+            SynkRows.primaryButton(this, CrashPrompt.SHARE_LABEL) {
+                if (!app.shareCrashReport()) Toasts.show(this, "Could not share crash report")
+            }.apply {
+                contentDescription = CrashPrompt.SHARE_DESCRIPTION
+                ellipsize = TextUtils.TruncateAt.END
+                layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+            },
+        )
+        card.addView(actions)
+        return card
     }
 
     private fun sp(value: Int): Int =
@@ -423,6 +492,9 @@ class MainActivity : Activity() {
                 this,
                 app.connectedHost != null,
                 app.privateKeyboard,
+                app.choices.showMediaControls,
+                app.choices.showMouseButtons,
+                app.hostNotice,
                 { app.privateKeyboard = it },
             ) { showTab(Tab.DEVICES) }
                 .also { trackpad = it }
@@ -437,6 +509,7 @@ class MainActivity : Activity() {
             Tab.SETTINGS -> SettingsView.build(this, app, hub, onPickSaveTo = { pick(REQ_SAVE_TREE) }) {
                 app.lockSession()
                 contentContainer.visibility = View.INVISIBLE
+                updateCrashBanner()
                 syncVisibility()
                 promptUnlock()
             }.also { refreshSaveTo = it.refreshSaveTo }.view
@@ -508,7 +581,8 @@ class MainActivity : Activity() {
     // Engine events arrive on the main thread; the service has already updated SynkApp's link state.
     private fun onEngineEvent(ev: JSONObject) {
         when (ev.optString("type")) {
-            "HostsChanged" -> refreshDevices()
+            "HostsChanged", SynkApp.CONNECT_HELP_CHANGED, SynkApp.HOST_STATUS_CHANGED -> refreshDevices()
+            SynkApp.HOST_NOTICE_CHANGED -> trackpad?.setHostNotice(if (app.connectedHost != null) app.hostNotice else null)
             "PairingPrompt", "PairingResolved" -> showPendingPairing()
             "Connected" -> {
                 Toasts.show(this, "Connected to ${ev.optString("host_name")}")
@@ -518,18 +592,15 @@ class MainActivity : Activity() {
                     showTab(Tab.TRACKPAD)
                 } else {
                     refreshDevices()
+                    refreshSettings()
                 }
                 updateHeaderStatus()
             }
             "Error" -> switchOnConnect = false
             "Disconnected" -> {
                 switchOnConnect = false
-                latestRttUs = 0L
                 refreshDevices()
-                updateHeaderStatus()
-            }
-            "LatencySample" -> {
-                latestRttUs = ev.optLong("rtt_us", 0L)
+                refreshSettings()
                 updateHeaderStatus()
             }
         }
@@ -538,6 +609,10 @@ class MainActivity : Activity() {
     // The address field survives the rebuild (see showTab), so the list refreshes while the user types.
     private fun refreshDevices() {
         if (currentTab == Tab.DEVICES) showTab(Tab.DEVICES)
+    }
+
+    private fun refreshSettings() {
+        if (currentTab == Tab.SETTINGS) showTab(Tab.SETTINGS)
     }
 
     // The dialog always shows the prompt in app.pendingPairing: one that was resolved or replaced
@@ -573,36 +648,21 @@ class MainActivity : Activity() {
         0
     }
 
+    // The delay is read from the snapshot on every update, so each tab shows the current figure.
     private fun updateHeaderStatus() {
         val connected = app.connectedHost != null
         trackpad?.setConnected(connected)
-        (statusDot.background as? GradientDrawable)?.setColor(
-            if (connected) SynkTheme.STATUS_GREEN else SynkTheme.STATUS_IDLE,
-        )
-        setPill(
-            when {
-                !connected -> listOf(word("IDLE"))
-                currentTab == Tab.TRACKPAD -> latencyParts
-                latestRttUs > 0 -> Readout.rtt(latestRttUs)
-                else -> listOf(word("LIVE"))
-            },
-        )
+        trackpad?.setHostNotice(if (connected) app.hostNotice else null)
+        val delayUs = if (connected) LinkStatus.delayUs(telemetryValue()) else 0L
+        cluster.setLink(LinkStatus.of(connected, delayUs))
     }
 
-    // p50 / p99 touch-to-wire latency in ms, from the engine's histogram.
-    private fun readLatency() {
+    private fun telemetryValue(): (String) -> Long? {
         val telemetry = try {
             JSONObject(SynkNative.getSnapshotJson()).optJSONObject("telemetry")
         } catch (_: org.json.JSONException) {
             null
         }
-        val p50 = telemetry?.optLong("touch_to_wire_p50_us", 0L) ?: 0L
-        val p99 = telemetry?.optLong("touch_to_wire_p99_us", 0L) ?: 0L
-        latencyParts = Readout.latency(p50, p99)
-        updateHeaderStatus()
-    }
-
-    private fun setPill(parts: List<Part>) {
-        if (telemetryPill.text.toString() != Readout.plain(parts)) telemetryPill.text = SynkTheme.readout(this, parts)
+        return { key -> telemetry?.takeIf { it.has(key) }?.optLong(key) }
     }
 }

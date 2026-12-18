@@ -13,6 +13,10 @@ class ButtonState(private val send: (Int) -> Unit) {
     var mask: Int = 0
         private set
 
+    /** Run after [releaseAll], so a gesture holding a button forgets it too (the trackpad sets it while attached). */
+    @Volatile
+    var onReleaseAll: Runnable? = null
+
     private val holds = IntArray(Int.SIZE_BITS)
 
     @Synchronized
@@ -28,10 +32,13 @@ class ButtonState(private val send: (Int) -> Unit) {
         if (holds[index] == 0) update(mask and bit.inv())
     }
 
-    @Synchronized
+    /** Lets go of every button for every holder. Call on the main thread: [onReleaseAll] runs there. */
     fun releaseAll() {
-        holds.fill(0)
-        update(0)
+        synchronized(this) {
+            holds.fill(0)
+            update(0)
+        }
+        onReleaseAll?.run()
     }
 
     private fun update(next: Int) {

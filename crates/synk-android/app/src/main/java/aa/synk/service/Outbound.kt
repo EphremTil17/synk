@@ -1,6 +1,7 @@
 package aa.synk.service
 
 import aa.synk.SynkApp
+import aa.synk.clipboard.ShareSummary
 import aa.synk.nativebridge.SynkNative
 import aa.synk.ui.Toasts
 import android.os.Handler
@@ -42,6 +43,10 @@ class Outbound(private val app: SynkApp) {
         private const val EXPIRY_SLACK_MS = 50L
 
         private val io = Executors.newSingleThreadExecutor()
+
+        /** Summary toast after queued items were delivered once the PC connected. */
+        fun queuedSummary(total: Int, failed: Int): String =
+            if (failed == 0) ShareSummary.SENT_TEXT else "Couldn't send $failed of $total to the PC"
     }
 
     private val main = Handler(Looper.getMainLooper())
@@ -91,10 +96,7 @@ class Outbound(private val app: SynkApp) {
         val items = queue.takeLive()
         if (items.isEmpty()) return
         val failed = items.count { deliver(it) != Outcome.SENT }
-        Toasts.show(
-            app,
-            if (failed == 0) "Sent to PC" else "Couldn't send $failed of ${items.size} to the PC",
-        )
+        Toasts.show(app, queuedSummary(items.size, failed))
     }
 
     private fun tooLarge(item: Outgoing): Boolean = when (item) {
