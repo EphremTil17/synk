@@ -240,6 +240,7 @@ fn main() {
             commands::clear_transfers,
             commands::clear_activity,
             commands::dismiss_crash_notice,
+            commands::dismiss_notepad_notice,
             commands::fix_firewall_rule,
             commands::set_admin_helper,
             commands::open_network_settings,

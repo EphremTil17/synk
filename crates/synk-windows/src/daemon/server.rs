@@ -28,14 +28,17 @@ use tokio::time::{interval, interval_at, MissedTickBehavior};
 use tracing::{debug, error, info, warn};
 
 use super::blocked::{self, block_cause, BlockEpisode, SystemLook, SystemView};
+use super::foreground::front_program;
 use super::input::{read_pointer_settings, spawn_input_thread, PointerSettings};
 use super::net::BroadcastTargets;
 use super::network::{self, AdapterWatch};
+use super::notepad_notice::{self, FrontProgram};
 use super::pairing::HostPrompt;
 use super::sessions::{ActiveSession, ImageOutbox, Refusal};
 use super::transfers::{
     spawn_lanes, ClipboardWriter, LaneControl, LaneQueues, SystemClipboard, WorkItem, MB,
 };
+use super::typing::{SystemClock, Typist};
 use super::{lock, wifi, DaemonState, NetworkReader, Notice};
 use crate::clipboard::monitor::spawn_clipboard_listener;
 use crate::clipboard::{LocalClipboardItem, WindowsClipboard};
@@ -120,6 +123,8 @@ pub(crate) struct Services {
     pub watch_input_block: bool,
     /// Where each session's input events go.
     pub input_sink: Box<dyn Fn() -> Box<dyn InputSink> + Send + Sync>,
+    /// The program in front, for the Notepad notice only.
+    pub front_program: FrontProgram,
     /// Where text and images from the phone are written.
     pub clipboard: Arc<dyn ClipboardWriter>,
     /// Told about every file and image that arrives.
@@ -149,6 +154,7 @@ impl Services {
             clipboard_forwarding: true,
             watch_input_block: true,
             input_sink: Box::new(|| Box::new(SendInputSink)),
+            front_program,
             clipboard: Arc::new(SystemClipboard(clipboard)),
             notifier,
             pointer_settings: read_pointer_settings,
@@ -172,6 +178,7 @@ impl Services {
             clipboard_forwarding: false,
             watch_input_block: false,
             input_sink: Box::new(make_sink),
+            front_program: || None,
             clipboard: Arc::new(super::transfers::SanitizeOnly::default()),
             notifier: Arc::new(crate::notify::Silent),
             pointer_settings: super::input::untouched_settings,
@@ -575,6 +582,7 @@ impl SessionGuard {
     fn teardown(&self) -> bool {
         let generation = self.session.generation;
         self.state.input.unpublish(generation);
+        self.session.typist.close();
         let still_owed = {
             let mut proc = lock(&self.session.processor);
             proc.release_all();
@@ -687,6 +695,11 @@ async fn run_session(
         files_control,
         rtt_us,
         rtt_min_us,
+        typist: Typist::start(
+            Arc::clone(&processor),
+            Arc::clone(&state.input),
+            Arc::new(SystemClock),
+        ),
         processor,
         images,
         notices: HostNotifier::new(hi.clone()),
@@ -705,6 +718,8 @@ async fn run_session(
             drop(guard);
             return;
         }
+        // Its teardown may take a moment; what it still had to type must not mix with this one's.
+        loser.typist.close();
         if loser.peer_fp == session.peer_fp {
             // The same device came back (a Wi-Fi blip): it should reconnect if this ends too.
             loser.closed.close();
@@ -760,6 +775,10 @@ async fn run_session(
         state.set_input_block(Some(&session), blocked::REMOTE_INPUT_OFF);
     }
     let mut router = Router::default();
+    let mut notepad_open = state.notepad_open.subscribe();
+    if *notepad_open.borrow() {
+        notepad_open.mark_changed();
+    }
 
     let mut telemetry = interval_at(
         tokio::time::Instant::now() + TELEMETRY_FIRST,
@@ -769,9 +788,13 @@ async fn run_session(
     loop {
         tokio::select! {
             frame = incoming.recv() => match frame {
-                Some(frame) => handle_frame(&state, &session, &clip_lane, &mut router, frame).await,
+                Some(frame) => handle_frame(&state, &services, &session, &clip_lane, &mut router, frame).await,
                 None => break,
             },
+            Ok(()) = notepad_open.changed() => {
+                let open = *notepad_open.borrow_and_update();
+                let _ = hi.send(ControlFrame::NotepadTip { open }).await;
+            }
             _ = telemetry.tick() => state.notify_ui(),
         }
     }
@@ -826,11 +849,12 @@ impl Router {
     }
 }
 
-/// Handle one frame from the phone. Keys are handled here and now; everything else is routed to
+/// Handle one frame from the phone. Keys go to the session's typist; everything else is routed to
 /// its lane before any work. A failure is the frame's own problem: it is logged or answered with
 /// a `TransferResult`, and the session carries on.
 async fn handle_frame(
     state: &Arc<DaemonState>,
+    services: &Services,
     session: &ActiveSession,
     clip_lane: &mpsc::Sender<WorkItem>,
     router: &mut Router,
@@ -839,8 +863,8 @@ async fn handle_frame(
     match frame {
         ControlFrame::KeyEvent(key) => {
             state.input.note_key();
-            let enabled = state.input.enabled();
-            lock(&session.processor).key_event(&key.text, key.virtual_key, key.is_down, enabled);
+            session.typist.push(&key);
+            notepad_notice::consider(state, &key.text, services.front_program);
         }
         ControlFrame::ClipboardText(ClipboardTextFrame { text, sensitive }) => {
             let _ = clip_lane

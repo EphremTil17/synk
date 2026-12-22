@@ -34,6 +34,7 @@ export const api = {
   openNetworkSettings: () => invoke("open_network_settings"),
   fixFirewallRule: () => invoke("fix_firewall_rule"),
   dismissCrashNotice: () => invoke("dismiss_crash_notice"),
+  dismissNotepadNotice: () => invoke("dismiss_notepad_notice"),
   updateInstall: () => invoke("update_install"),
   updateDismiss: (version) => invoke("update_dismiss", { version }),
   setAdminHelper: (enabled) => invoke("set_admin_helper", { enabled }),

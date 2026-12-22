@@ -11,6 +11,7 @@ use tokio::sync::{mpsc, watch, Notify};
 
 use super::lock;
 use super::transfers::{LaneControl, WorkItem};
+use super::typing::Typist;
 
 /// A session that has completed its handshake and is registered with the daemon.
 pub(crate) struct ActiveSession {
@@ -36,6 +37,8 @@ pub(crate) struct ActiveSession {
     pub rtt_us: Arc<AtomicU64>,
     pub rtt_min_us: Arc<AtomicU64>,
     pub processor: Arc<Mutex<HostInputProcessor>>,
+    /// Types the phone's keys through `processor`.
+    pub typist: Typist,
     pub images: Arc<ImageOutbox>,
     /// `HostNotice` frames to the phone, on the interactive lane.
     pub notices: HostNotifier,
@@ -260,6 +263,7 @@ mod tests {
     use windows_sys::Win32::UI::Input::KeyboardAndMouse::INPUT;
 
     use super::super::input::InputHub;
+    use super::super::typing::SystemClock;
     use super::*;
 
     const LOCALHOST: IpAddr = IpAddr::V4(Ipv4Addr::LOCALHOST);
@@ -303,6 +307,11 @@ mod tests {
             bulk,
             rtt_us,
             rtt_min_us,
+            typist: Typist::start(
+                Arc::clone(&processor),
+                Arc::new(InputHub::new(true, 1.0)),
+                Arc::new(SystemClock),
+            ),
             processor,
             images: Arc::default(),
             notices: HostNotifier::new(hi),

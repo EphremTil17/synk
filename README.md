@@ -21,6 +21,10 @@ Windows does not let an ordinary program control administrator windows or UAC pr
 
 How it works and how it is kept small is in [crates/synk-helper](crates/synk-helper/README.md).
 
+## Garbled Text in Notepad
+
+If text from the phone comes out garbled in a program, such as Windows 11's Notepad, turn on **Settings > Advanced > Type slower**. Turning off Notepad's own spellcheck and autocorrect also helps.
+
 ## Internet Access
 
 Synk uses your local network only for everything between your PC and phone, and sends zero telemetry, crash uploads, or analytics. While Synk runs on the PC, it announces the PC's name and a random Synk device id on the local network (UDP port `41720`) so your phone can find it, and never sends them beyond the local network.

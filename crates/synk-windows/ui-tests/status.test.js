@@ -9,6 +9,7 @@ const {
   delayParts,
   inputBlockText,
   networkNotices,
+  notepadNoticeText,
   offersAdminHelper,
   peerStatusText,
   updateBanner,
@@ -222,7 +223,7 @@ test("the admin helper row is hidden unless the daemon reports a state it knows"
 test("A9: each admin helper state has its switch, line and button", () => {
   const rows = [
     // state, switch on, busy, failed, line, button
-    ["off", false, false, false, "Adds a small helper service. Asks for administrator approval.", ""],
+    ["off", false, false, false, "Adds a small helper service. Approve it at the PC: your phone can't reach that prompt until the helper is on.", ""],
     ["failed", true, false, true, "The helper is installed but did not answer.", "Repair helper"],
     ["outdated", true, false, false, "An update for the helper is ready. It asks for administrator approval.", "Update helper"],
     ["on", true, false, false, "Your phone can control administrator windows and UAC prompts.", ""],
@@ -308,4 +309,14 @@ test("TRUTH-11: pairing button reads 'Pair new phone' in every state and 'Pair a
   const homeSrc = fs.readFileSync(new URL("../ui/js/views/home.js", import.meta.url), "utf8");
   assert.match(homeSrc, /id="btn-pair">[^<]*<span>Pair new phone<\/span><\/button>/);
   assert.match(homeSrc, /id="btn-pair-first">Pair new phone<\/button>/);
+});
+
+test("ADVANCED-060: the Notepad notice is there only while it is open, with both answers", () => {
+  const [title, body] = notepadNoticeText(true);
+  assert.equal(title, "Text garbled in Notepad?");
+  assert.match(body, /Type slower fixes it\. You can change it later in Settings, under Advanced\.$/);
+  for (const closed of [false, undefined, null]) assert.equal(notepadNoticeText(closed), null);
+  const src = fs.readFileSync(new URL("../ui/js/views/home.js", import.meta.url), "utf8");
+  assert.match(src, /answer\("slower", \(\) => handlers\.updateSettings\(\{ type_slower: true \}\)\)/);
+  assert.match(src, /answer\("dismiss", handlers\.dismissNotepadNotice\)/);
 });

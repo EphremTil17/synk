@@ -497,6 +497,7 @@ class MainActivity : Activity() {
                 app.choices.showMediaControls,
                 app.choices.showMouseButtons,
                 app.hostNotice,
+                app.notepadTip,
                 { app.privateKeyboard = it },
             ) { showTab(Tab.DEVICES) }
                 .also { trackpad = it }
@@ -587,7 +588,7 @@ class MainActivity : Activity() {
     private fun onEngineEvent(ev: JSONObject) {
         when (ev.optString("type")) {
             "HostsChanged", SynkApp.CONNECT_HELP_CHANGED, SynkApp.HOST_STATUS_CHANGED -> refreshDevices()
-            SynkApp.HOST_NOTICE_CHANGED -> trackpad?.setHostNotice(if (app.connectedHost != null) app.hostNotice else null)
+            SynkApp.HOST_NOTICE_CHANGED -> showHostNotice()
             "PairingPrompt", "PairingResolved" -> showPendingPairing()
             "Connected" -> {
                 Toasts.show(this, "Connected to ${ev.optString("host_name")}")
@@ -649,11 +650,16 @@ class MainActivity : Activity() {
         0
     }
 
+    private fun showHostNotice() {
+        val connected = app.connectedHost != null
+        trackpad?.setHostNotice(if (connected) app.hostNotice else null, connected && app.notepadTip)
+    }
+
     // The delay is read from the snapshot on every update, so each tab shows the current figure.
     private fun updateHeaderStatus() {
         val connected = app.connectedHost != null
         trackpad?.setConnected(connected)
-        trackpad?.setHostNotice(if (connected) app.hostNotice else null)
+        showHostNotice()
         val delayUs = if (connected) LinkStatus.delayUs(telemetryValue()) else 0L
         cluster.setLink(LinkStatus.of(connected, delayUs))
     }

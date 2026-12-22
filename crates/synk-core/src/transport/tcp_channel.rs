@@ -693,7 +693,7 @@ mod tests {
         let mut longer_ping = encode_frame(&ping).unwrap();
         longer_ping.extend_from_slice(&[1, 2, 3]);
         longer_ping[7] += 3;
-        let mut stream = raw_frame(20, &vec![0xAB; 64 * 1024]);
+        let mut stream = raw_frame(21, &vec![0xAB; 64 * 1024]);
         stream.extend(raw_frame(255, &[]));
         stream.extend(longer_ping);
         stream.extend(raw_frame(0, &[7; 10]));
@@ -718,7 +718,7 @@ mod tests {
         let (mut client, server) = duplex(1024);
         let mut reader = FrameReader::new(server);
         client
-            .write_all(&raw_frame(20, &vec![0; 64 * 1024 + 1])[..HEADER_LEN])
+            .write_all(&raw_frame(21, &vec![0; 64 * 1024 + 1])[..HEADER_LEN])
             .await
             .unwrap();
         assert!(matches!(

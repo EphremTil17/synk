@@ -1,6 +1,6 @@
 import { icons, sized } from "../icons.js";
 import { SEP, formatCountdown, html, keepFocus, reconcile, setParts, setText } from "../dom.js";
-import { delayParts, inputBlockText, networkNotices, offersAdminHelper, peerStatusText, updateBanner } from "../status.js";
+import { delayParts, inputBlockText, networkNotices, notepadNoticeText, offersAdminHelper, peerStatusText, updateBanner } from "../status.js";
 import { formatRate } from "./transfer_row.js";
 
 const FLASH_MS = 2400;
@@ -190,6 +190,25 @@ const NOTICES = {
   vpn: () => noticeBox(icons.info, "", true),
   managed: () => noticeBox(icons.info, "", true),
 
+  notepad(handlers) {
+    const box = noticeBox(
+      icons.fileText,
+      `<div class="notice-actions">
+        <button class="btn-small" type="button" data-field="slower">Type slower</button>
+        <button class="btn-text" type="button" data-field="dismiss">Dismiss</button>
+      </div>`
+    );
+    box.querySelector(".notice-icon").classList.add("is-attention");
+    const state = { busy: false };
+    const answer = (field, run) => {
+      const button = box.querySelector(`[data-field="${field}"]`);
+      button.addEventListener("click", () => guardInFlight(button, state, run));
+    };
+    answer("slower", () => handlers.updateSettings({ type_slower: true }));
+    answer("dismiss", handlers.dismissNotepadNotice);
+    return box;
+  },
+
   crash(handlers) {
     const box = noticeBox(
       icons.bug,
@@ -239,6 +258,8 @@ function noticeText(notice) {
       ];
     case "managed":
       return ["Your organization manages this PC's firewall", "Its settings may block Synk. If your phone cannot connect, ask your IT team."];
+    case "notepad":
+      return notice.text;
     case "crash":
       return ["Synk hit a problem", "A bug report helps fix it; it holds no keys or clipboard contents."];
     default:
@@ -251,6 +272,8 @@ function homeNotices(snapshot) {
   const list = [];
   const blocked = inputBlockText(snapshot.input_block);
   if (blocked) list.push({ kind: "input", text: blocked, block: snapshot.input_block });
+  const notepad = notepadNoticeText(snapshot.notepad_notice);
+  if (notepad) list.push({ kind: "notepad", text: notepad });
   list.push(...networkNotices(snapshot.network, Boolean(snapshot.connected_peer)));
   if (snapshot.crashed_last_run === true) list.push({ kind: "crash" });
   return list;

@@ -380,6 +380,7 @@ otp_auto_clear_secs = 60
 remote_input_enabled = true
 target_polling_hz = 240
 pointer_sensitivity = 1.5
+paste_long_text = true
 
 [logging]
 level = "debug"
@@ -394,6 +395,7 @@ show_targets = false
         assert_eq!(cfg.device.id, "0123456789abcdef0123456789abcdef");
         assert!(!cfg.clipboard.receive_enabled);
         assert_eq!(cfg.input.pointer_sensitivity, 1.5);
+        assert!(!cfg.input.type_slower);
         assert_eq!(cfg.files, FilesConfig::default());
         assert!(cfg.files.receive_enabled);
     }

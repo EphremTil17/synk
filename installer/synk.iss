@@ -1,9 +1,9 @@
 ; Per-user Windows installer for Synk (no UAC prompt, silent upgrade safe).
 ; Build from the repository root with Inno Setup 6:
-;   ISCC.exe /DMyAppVersion=0.5.0 /DBuildDir=..\target\release /DOutputDir=..\dist installer\synk.iss
+;   ISCC.exe /DMyAppVersion=<version> /DBuildDir=..\target\release /DOutputDir=..\dist installer\synk.iss
 
 #ifndef MyAppVersion
-  #define MyAppVersion "0.5.0"
+  #error Pass the version: /DMyAppVersion=<version>
 #endif
 #ifndef BuildDir
   #define BuildDir "..\target\release"

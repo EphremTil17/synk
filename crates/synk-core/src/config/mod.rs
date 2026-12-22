@@ -60,6 +60,8 @@ pub struct InputConfig {
     pub remote_input_enabled: bool,
     /// Pointer speed multiplier (1.0 = default).
     pub pointer_sensitivity: f32,
+    /// Type text from the phone slower, for programs that garble it at full speed.
+    pub type_slower: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]

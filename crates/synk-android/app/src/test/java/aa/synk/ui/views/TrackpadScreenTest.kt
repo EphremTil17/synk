@@ -74,6 +74,16 @@ class TrackpadScreenTest {
     }
 
     @Test
+    fun theNotepadTipShowsWhenNothingBlocksInput() {
+        val tip = "Text garbled in Notepad? Open Synk on the PC to fix it."
+        val blocked = HostNotice(2, helperOn = false)
+        assertEquals(tip, TrackpadScreen.headerNotice(null, notepadTip = true)?.primary)
+        assertEquals(TrackpadScreen.blockedNotice(blocked), TrackpadScreen.headerNotice(blocked, notepadTip = true))
+        assertEquals(tip, TrackpadScreen.headerNotice(HostNotice(0, helperOn = true), notepadTip = true)?.primary)
+        assertNull(TrackpadScreen.headerNotice(null, notepadTip = false))
+    }
+
+    @Test
     fun hintReserveShiftsBelowBlockedNoticeWhenShownAndRestoresWhenHidden() {
         assertEquals(TrackpadView.HINT_TOP_RESERVE_DP, TrackpadScreen.hintTopReserveDp(blockedVisible = false))
         assertEquals(156f, TrackpadScreen.hintTopReserveDp(blockedVisible = true))

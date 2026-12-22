@@ -18,13 +18,17 @@ data class HostNotice(val inputBlock: Int, val helperOn: Boolean) {
 }
 
 /**
- * What the app knows about the connected PC beyond its name: [hostNotice] and the PC's app
+ * What the app knows about the connected PC beyond its name: [hostNotice], [notepadTip] and the PC's app
  * version ([hostAppVersion], [pcIsNewer]). Fed by the service from engine events; all of it
  * clears on disconnect. An engine that never sends `HostNotice` or `host_app_version` leaves both null.
  */
 class LinkFacts(private val localVersion: String) {
 
     var hostNotice: HostNotice? = null
+        private set
+
+    /** Whether the PC's notice about text garbled in Notepad is open. */
+    var notepadTip: Boolean = false
         private set
 
     var hostAppVersion: String? = null
@@ -34,8 +38,8 @@ class LinkFacts(private val localVersion: String) {
     val pcIsNewer: Boolean get() = AppVersion.isNewer(hostAppVersion, localVersion)
 
     /**
-     * Takes what it needs from engine event [type] (`Connected`, `Disconnected`; `HostNotice`
-     * comes through [onHostNotice]). Returns whether [hostNotice] changed.
+     * Takes what it needs from engine event [type] (`Connected`, `Disconnected`, `NotepadTip`;
+     * `HostNotice` comes through [onHostNotice]). Returns whether [hostNotice] or [notepadTip] changed.
      */
     fun onEvent(type: String, fields: EventFields): Boolean = when (type) {
         "Connected" -> {
@@ -43,6 +47,7 @@ class LinkFacts(private val localVersion: String) {
             false
         }
         "Disconnected" -> onDisconnected()
+        "NotepadTip" -> onNotepadTip(fields.bool("open"))
         else -> false
     }
 
@@ -59,11 +64,18 @@ class LinkFacts(private val localVersion: String) {
         return true
     }
 
-    /** A `Disconnected` event. Returns whether [hostNotice] changed. */
+    private fun onNotepadTip(open: Boolean): Boolean {
+        val changed = open != notepadTip
+        notepadTip = open
+        return changed
+    }
+
+    /** A `Disconnected` event. Returns whether [hostNotice] or [notepadTip] changed. */
     fun onDisconnected(): Boolean {
         hostAppVersion = null
-        val had = hostNotice != null
+        val had = hostNotice != null || notepadTip
         hostNotice = null
+        notepadTip = false
         return had
     }
 }

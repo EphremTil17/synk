@@ -28,7 +28,7 @@ body:
     attributes:
       label: Synk version on the PC
       description: Shown in Synk under Settings > About, or right-click synk-windows.exe > Properties > Details.
-      placeholder: "0.5.0"
+      placeholder: "0.6.0"
     validations:
       required: true
   - type: input
@@ -36,7 +36,7 @@ body:
     attributes:
       label: Synk version on the phone
       description: Android Settings > Apps > Synk shows it at the bottom of the page.
-      placeholder: "0.5.0"
+      placeholder: "0.6.0"
     validations:
       required: true
   - type: input

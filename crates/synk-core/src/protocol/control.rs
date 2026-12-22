@@ -27,6 +27,7 @@ const KIND_TRANSFER_ASK: u8 = 16;
 const KIND_TRANSFER_CREDIT: u8 = 17;
 const KIND_HOST_NOTICE: u8 = 18;
 const KIND_HOST_BUSY: u8 = 19;
+const KIND_NOTEPAD_TIP: u8 = 20;
 
 /// `Hello.features` bit 0 (phone -> PC): the user explicitly started this connect (tap Connect),
 /// so the PC may take over an active session with another phone instead of replying `HostBusy`.
@@ -206,6 +207,11 @@ pub enum ControlFrame {
         /// Name of the phone that owns the PC (sanitised, capped at `MAX_PEER_NAME_BYTES`).
         peer_name: String,
     },
+    /// PC -> phone: whether the PC's notice about text garbled in Notepad is open. A session starts
+    /// at false.
+    NotepadTip {
+        open: bool,
+    },
 }
 
 impl ControlFrame {
@@ -244,6 +250,7 @@ impl ControlFrame {
             Self::Pong { .. } => "Pong",
             Self::HostNotice { .. } => "HostNotice",
             Self::HostBusy { .. } => "HostBusy",
+            Self::NotepadTip { .. } => "NotepadTip",
         }
     }
 }
@@ -275,7 +282,8 @@ const fn max_payload(kind: u8) -> Option<usize> {
         | KIND_PING
         | KIND_PONG
         | KIND_HOST_NOTICE
-        | KIND_HOST_BUSY => Some(SMALL_FRAME_MAX),
+        | KIND_HOST_BUSY
+        | KIND_NOTEPAD_TIP => Some(SMALL_FRAME_MAX),
         KIND_KEY_EVENT => Some(KEY_EVENT_MAX),
         KIND_CLIPBOARD_TEXT => Some(CLIPBOARD_TEXT_MAX),
         KIND_TRANSFER_CHUNK => Some(TRANSFER_CHUNK_MAX),
@@ -537,6 +545,11 @@ pub fn encode_into(buf: &mut Vec<u8>, frame: &ControlFrame) -> SynkResult<()> {
             write_str(buf, peer_name)?;
             KIND_HOST_BUSY
         }
+        ControlFrame::NotepadTip { open } => {
+            begin_frame(buf, KIND_NOTEPAD_TIP);
+            buf.push(u8::from(*open));
+            KIND_NOTEPAD_TIP
+        }
     };
     finish_frame(buf, kind)
 }
@@ -758,6 +771,9 @@ pub(crate) fn decode_payload(kind: u8, payload: &[u8]) -> SynkResult<ControlFram
         KIND_HOST_BUSY => ControlFrame::HostBusy {
             peer_name: sanitize_text(&cursor.read_str()?, MAX_PEER_NAME_BYTES),
         },
+        KIND_NOTEPAD_TIP => ControlFrame::NotepadTip {
+            open: cursor.read_bool()?,
+        },
         other => {
             return Err(SynkError::Protocol(format!(
                 "unknown control frame kind {other}"
@@ -962,6 +978,7 @@ mod tests {
                 input_block: 3,
                 helper_on: true,
             },
+            ControlFrame::NotepadTip { open: true },
         ]
     }
 
@@ -1059,7 +1076,7 @@ mod tests {
         assert!(parse_header(&header(KIND_HOST_NOTICE, 4096)).is_ok());
         assert!(parse_header(&header(KIND_HOST_BUSY, 4096)).is_ok());
         // A kind this build does not know may carry up to 64 KiB, and no more.
-        for kind in [0, 20, 200, 255] {
+        for kind in [0, 21, 200, 255] {
             assert_eq!(
                 parse_header(&header(kind, UNKNOWN_FRAME_MAX as u32)).unwrap(),
                 (kind, UNKNOWN_FRAME_MAX)

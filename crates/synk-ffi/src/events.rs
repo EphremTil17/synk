@@ -120,6 +120,10 @@ pub enum Event {
         input_block: u8,
         helper_on: bool,
     },
+    /// Whether the PC's notice about text garbled in Notepad is open; `Disconnected` means it is not.
+    NotepadTip {
+        open: bool,
+    },
     Error {
         generation: u64,
         /// `handshake_rejected` (a PC this phone was paired with refused it), `pairing_closed` (a
@@ -154,7 +158,8 @@ const fn event_bytes(event: &Event) -> usize {
         Event::HostsChanged
         | Event::PairingResolved
         | Event::LatencySample { .. }
-        | Event::HostNotice { .. } => 0,
+        | Event::HostNotice { .. }
+        | Event::NotepadTip { .. } => 0,
         Event::Connected {
             host_id,
             host_name,
@@ -361,6 +366,10 @@ mod tests {
                 helper_on: false
             }),
             r#"{"type":"HostNotice","input_block":1,"helper_on":false}"#
+        );
+        assert_eq!(
+            json(&Event::NotepadTip { open: true }),
+            r#"{"type":"NotepadTip","open":true}"#
         );
         assert_eq!(
             json(&Event::Connected {

@@ -16,8 +16,8 @@ use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
     MOUSEEVENTF_MOVE, MOUSEEVENTF_RIGHTDOWN, MOUSEEVENTF_RIGHTUP, MOUSEEVENTF_WHEEL, MOUSEINPUT,
     VK_APPS, VK_CONTROL, VK_DELETE, VK_DIVIDE, VK_DOWN, VK_END, VK_HOME, VK_INSERT, VK_LEFT,
     VK_LWIN, VK_MEDIA_NEXT_TRACK, VK_MEDIA_PLAY_PAUSE, VK_MEDIA_PREV_TRACK, VK_NEXT, VK_NUMLOCK,
-    VK_PRIOR, VK_RCONTROL, VK_RIGHT, VK_RMENU, VK_RWIN, VK_UP, VK_VOLUME_DOWN, VK_VOLUME_MUTE,
-    VK_VOLUME_UP,
+    VK_PRIOR, VK_RCONTROL, VK_RETURN, VK_RIGHT, VK_RMENU, VK_RWIN, VK_SHIFT, VK_UP, VK_VOLUME_DOWN,
+    VK_VOLUME_MUTE, VK_VOLUME_UP,
 };
 
 use crate::protocol::{InputState, MODIFIER_CTRL};
@@ -63,6 +63,10 @@ pub fn pointer_compensation(speed: i32, enhance_precision: bool) -> f32 {
 /// A press-counter step of this size or more cannot be a real burst of clicks: it is a stale or
 /// wrapped counter and is ignored.
 const MAX_PRESS_STEP: u8 = 128;
+
+/// Typed as Shift+Enter: many programs ignore a line break as a character, and in a chat Enter alone
+/// would send half of the text.
+const LINE_BREAK: u16 = b'\n' as u16;
 
 /// At most one `SendInput` failure warning per this long.
 const FAILURE_WARN_INTERVAL: Duration = Duration::from_secs(10);
@@ -346,8 +350,11 @@ impl HostInputProcessor {
 
     /// Inject a `KeyEvent` frame: Unicode `text` (down and up of every UTF-16 unit, one batch), or
     /// else a virtual key. Key releases go through even when `enabled` is false, so a held key can
-    /// always be let go; a Ctrl release during a pinch waits until the pinch ends. With `enabled`
-    /// false any pinch ends.
+    /// always be let go; a Ctrl release during a pinch waits until the pinch ends. The Ctrl of a pinch
+    /// is let go before any other key. With `enabled` false any pinch ends.
+    ///
+    /// Programs garble keystrokes that come faster than they read them: pass one character at a
+    /// time and leave a gap between calls.
     pub fn key_event(&mut self, text: &str, virtual_key: u16, is_down: bool, enabled: bool) {
         if self.ended {
             return;
@@ -357,11 +364,25 @@ impl HostInputProcessor {
             self.pinch = None;
             self.release_pinch_ctrl();
         }
+        // A pinch holds Ctrl for its wheel only: Ctrl+Backspace would delete a word. Its next wheel
+        // presses Ctrl again.
+        if self.pinch.is_some() && (is_down || !text.is_empty()) && virtual_key != VK_CONTROL {
+            self.release_pinch_ctrl();
+        }
         if !text.is_empty() {
             if enabled {
                 for unit in text.encode_utf16() {
-                    self.batch.push(unicode_key(unit, 0));
-                    self.batch.push(unicode_key(unit, KEYEVENTF_KEYUP));
+                    if unit == LINE_BREAK {
+                        self.batch.extend([
+                            virtual_key_input(VK_SHIFT, false),
+                            virtual_key_input(VK_RETURN, false),
+                            virtual_key_input(VK_RETURN, true),
+                            virtual_key_input(VK_SHIFT, true),
+                        ]);
+                    } else {
+                        self.batch.push(unicode_key(unit, 0));
+                        self.batch.push(unicode_key(unit, KEYEVENTF_KEYUP));
+                    }
                 }
             }
         } else if let Some(vk) = held_index(virtual_key) {

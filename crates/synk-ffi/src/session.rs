@@ -469,6 +469,7 @@ async fn on_frame(
                 }
             }
         }
+        ControlFrame::NotepadTip { open } => shared.events.push(Event::NotepadTip { open }),
         // Answers to what the phone sends go to its sender, the PC's transfers to the receiver
         // thread; a stop may be either. Both keep every frame, in the order it came; the PC keeps
         // its file data within a credit window, so the receiver's queue has room for it.

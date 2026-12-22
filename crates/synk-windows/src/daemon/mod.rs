@@ -6,11 +6,13 @@ pub(crate) mod hub;
 pub(crate) mod input;
 mod net;
 pub(crate) mod network;
+mod notepad_notice;
 pub(crate) mod pairing;
 pub(crate) mod server;
 pub(crate) mod sessions;
 mod transfers;
 pub(crate) mod trust_store;
+pub(crate) mod typing;
 mod wifi;
 
 use std::collections::{HashMap, VecDeque};
@@ -35,6 +37,7 @@ use synk_core::error::{SynkError, SynkResult};
 use synk_core::fsutil::write_atomic;
 use synk_core::host_input::InputSink;
 use tauri::{AppHandle, Emitter, Manager};
+use tokio::sync::watch;
 use tracing::{info, warn};
 use windows_sys::core::GUID;
 use windows_sys::Win32::System::Com::CoTaskMemFree;
@@ -198,6 +201,10 @@ pub(crate) struct ConfigView {
 
 /// Complete read-only UI state snapshot returned to the minimal frontend via Tauri IPC.
 #[derive(Debug, Clone, Serialize)]
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "independent facts, each a field of the window's JSON"
+)]
 pub(crate) struct DaemonSnapshot {
     /// Set when the control or input socket could not be bound; the message names the port.
     pub listen_error: Option<String>,
@@ -229,6 +236,8 @@ pub(crate) struct DaemonSnapshot {
     pub update: Option<SnapshotUpdate>,
     /// A panic was logged during the previous run and the notice has not been dismissed.
     pub crashed_last_run: bool,
+    /// Text was typed into the new Notepad at full speed and the notice was not answered.
+    pub notepad_notice: bool,
 }
 
 /// Persisted Windows update preferences in `windows.toml`.
@@ -251,11 +260,23 @@ impl Default for UpdatePrefs {
     }
 }
 
+/// The notice about text garbled in Notepad (`notepad_notice.rs`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum NotepadNotice {
+    #[default]
+    Unseen,
+    Open,
+    /// Answered, or not needed: it never comes back.
+    Ended,
+}
+
 /// Settings only this PC has, kept next to the shared config.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub(crate) struct Prefs {
     pub send_to_menu: bool,
+    pub notepad_notice: NotepadNotice,
     pub updates: UpdatePrefs,
 }
 
@@ -263,6 +284,7 @@ impl Default for Prefs {
     fn default() -> Self {
         Self {
             send_to_menu: true,
+            notepad_notice: NotepadNotice::default(),
             updates: UpdatePrefs::default(),
         }
     }
@@ -326,6 +348,7 @@ pub(crate) struct SettingsPatch {
     pub otp_auto_clear_secs: Option<u32>,
     pub remote_input_enabled: Option<bool>,
     pub pointer_sensitivity: Option<f32>,
+    pub type_slower: Option<bool>,
     pub files_receive_enabled: Option<bool>,
     pub send_to_menu: Option<bool>,
     pub log_level: Option<String>,
@@ -400,6 +423,10 @@ pub(crate) struct DaemonState {
     /// Where notifications go; set when the daemon's loops start.
     notifier: RwLock<Arc<dyn Notifier>>,
     prefs: Mutex<Prefs>,
+    /// Whether `prefs` holds an open Notepad notice; each session tells its phone.
+    notepad_open: watch::Sender<bool>,
+    /// A Windows notification spoke of the open Notepad notice during this run.
+    notepad_told: AtomicBool,
     /// Explorer's per-user Send to folder, once `main` has looked it up (tests: a temp folder).
     send_to_dir: OnceLock<PathBuf>,
     /// The marker a panic leaves next to the log (`crash::install`).
@@ -524,6 +551,7 @@ impl DaemonState {
             config.input.remote_input_enabled,
             config.input.pointer_sensitivity,
         ));
+        input.set_types_slower(config.input.type_slower);
         let files_receive_enabled = Arc::new(AtomicBool::new(config.files.receive_enabled));
         let transfers = Book::load(&data_dir.join(TRANSFERS_FILE));
         let (prefs, prefs_note) = load_prefs(&data_dir.join(PREFS_FILE));
@@ -559,7 +587,9 @@ impl DaemonState {
             launcher: OnceLock::new(),
             last_peer: Mutex::new(None),
             notifier: RwLock::new(Arc::new(Silent)),
+            notepad_open: watch::Sender::new(prefs.notepad_notice == NotepadNotice::Open),
             prefs: Mutex::new(prefs),
+            notepad_told: AtomicBool::new(false),
             send_to_dir: OnceLock::new(),
             crashed_last_run: AtomicBool::new(crash::crashed_last_run(&crash_marker)),
             crash_marker,
@@ -752,6 +782,7 @@ impl DaemonState {
             admin_helper_turning_on: helper.and_then(Row::turning_on),
             update: self.updater.snapshot_view(),
             crashed_last_run: self.crashed_last_run.load(Ordering::Relaxed),
+            notepad_notice: prefs.notepad_notice == NotepadNotice::Open,
         }
     }
 
@@ -1253,6 +1284,9 @@ impl DaemonState {
             if let Some(v) = patch.pointer_sensitivity {
                 cfg.input.pointer_sensitivity = v;
             }
+            if let Some(v) = patch.type_slower {
+                cfg.input.type_slower = v;
+            }
             if let Some(v) = patch.files_receive_enabled {
                 cfg.files.receive_enabled = v;
             }
@@ -1274,10 +1308,14 @@ impl DaemonState {
             }
         }
         self.input.set_sensitivity(next.input.pointer_sensitivity);
+        self.input.set_types_slower(next.input.type_slower);
         self.files_receive_enabled
             .store(next.files.receive_enabled, Ordering::Relaxed);
         if patch.log_level.is_some() {
             synk_core::logging::set_runtime_level(&next.logging.level);
+        }
+        if patch.type_slower == Some(true) {
+            self.write_prefs_locked(|prefs| prefs.notepad_notice = NotepadNotice::Ended)?;
         }
         Ok(next)
     }
@@ -1289,6 +1327,9 @@ impl DaemonState {
         mutate(&mut next);
         let text = toml::to_string(&next).map_err(|err| SynkError::Config(err.to_string()))?;
         write_atomic(&self.data_dir.join(PREFS_FILE), text.as_bytes())?;
+        let open = next.notepad_notice == NotepadNotice::Open;
+        self.notepad_open
+            .send_if_modified(|was| std::mem::replace(was, open) != open);
         *guard = next;
         drop(guard);
         Ok(())

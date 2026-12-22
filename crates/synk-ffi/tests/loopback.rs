@@ -336,7 +336,8 @@ fn a_trusted_host_reconnects_without_a_prompt() {
     let host = TestHost::start("AC1b", Mode::Normal);
     let mut phone = TestPhone::start("ac1b");
     phone.pair_and_connect(&host);
-    host.accept_session();
+    // Kept: dropped, it would hang up before the phone does.
+    let _session = host.accept_session();
 
     phone.engine.disconnect();
     phone.wait_for(|e| matches!(e, Event::Disconnected { code: "user", .. }));
@@ -430,7 +431,7 @@ fn a_pc_that_forgot_this_phone_is_handshake_rejected_even_when_pairing_again() {
     let host = TestHost::start("AC1fg", Mode::Normal);
     let mut phone = TestPhone::start("ac1fg");
     phone.pair_and_connect(&host);
-    host.accept_session();
+    let _session = host.accept_session();
     phone.engine.disconnect();
     phone.wait_for(|e| matches!(e, Event::Disconnected { code: "user", .. }));
     host.pairing_open.store(false, Ordering::Relaxed);
@@ -494,6 +495,11 @@ fn host_notices_reach_kotlin_once_per_change_and_versions_are_known() {
         })
         .collect();
     assert_eq!(notices, [(1, false), (2, false), (0, true)]);
+    for open in [true, false] {
+        let tip = ControlFrame::NotepadTip { open };
+        session.hi.try_send(tip).unwrap();
+        phone.wait_for(|e| matches!(e, Event::NotepadTip { open: o } if *o == open));
+    }
 }
 
 #[test]
@@ -964,7 +970,7 @@ fn a_pinned_phone_that_meets_another_certificate_reports_peer_mismatch() {
     let host = TestHost::start("AC1h", Mode::Normal);
     let mut phone = TestPhone::start("ac1h");
     phone.pair_and_connect(&host);
-    host.accept_session();
+    let _session = host.accept_session();
     phone.engine.disconnect();
     phone.wait_for(|e| matches!(e, Event::Disconnected { code: "user", .. }));
     phone.seen.clear();
@@ -1085,7 +1091,7 @@ fn only_a_pairing_attempt_starts_the_code_check() {
     let host = TestHost::start("AC2g", Mode::Normal);
     let mut phone = TestPhone::start("ac2g");
     phone.pair_and_connect(&host);
-    host.accept_session();
+    let _session = host.accept_session();
     phone.engine.disconnect();
     phone.wait_for(|e| matches!(e, Event::Disconnected { code: "user", .. }));
     host.trusted.lock().unwrap().clear();

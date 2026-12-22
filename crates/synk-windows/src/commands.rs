@@ -239,6 +239,22 @@ pub(crate) async fn dismiss_crash_notice(
     .map_err(|err| err.to_string())?
 }
 
+/// The user answered the Notepad notice with Dismiss.
+#[tauri::command]
+pub(crate) async fn dismiss_notepad_notice(
+    state: State<'_, Arc<DaemonState>>,
+) -> Result<DaemonSnapshot, String> {
+    let state = Arc::clone(state.inner());
+    tauri::async_runtime::spawn_blocking(move || {
+        state
+            .dismiss_notepad_notice()
+            .map_err(|err| err.to_string())?;
+        Ok(state.snapshot())
+    })
+    .await
+    .map_err(|err| err.to_string())?
+}
+
 /// Ensure an enabled inbound firewall rule for Synk on the current Private or Domain network
 /// through one administrator prompt, leaving Public rules untouched, then read the network facts
 /// again.

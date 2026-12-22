@@ -3,9 +3,12 @@ package aa.synk.trackpad
 import aa.synk.nativebridge.SynkNative
 import aa.synk.ui.Toasts
 import android.content.Context
+import android.graphics.Rect
 import android.text.Editable
 import android.text.TextWatcher
 import android.view.KeyEvent
+import android.view.View
+import android.view.WindowInsets
 import android.view.inputmethod.BaseInputConnection
 import android.view.inputmethod.EditorInfo
 import android.view.inputmethod.InputConnection
@@ -18,6 +21,10 @@ import android.widget.EditText
  * already has and sent as backspaces plus replacement text, which covers typing, swipe typing,
  * autocorrect and dictation. Backspace works even when the local box is empty. When a key cannot
  * be sent (no connection), the box goes back to what the PC has and "Not sent" is shown once.
+ *
+ * What the box shows is only the phone's copy, so it is emptied, with nothing sent to the PC, by the
+ * Clear button and whenever the box goes inactive: it loses the focus, the keyboard closes, or the
+ * app is left. The next text then starts in an empty box, wherever the PC's cursor is by then.
  *
  * The keyboard learns from this field like from any other, which keeps voice typing available.
  * [privateMode] tells it not to (Gboard then switches to incognito mode, without voice typing).
@@ -51,6 +58,7 @@ class StreamingKeyEditText(context: Context) : EditText(context) {
     })
     private var suppressSync: Boolean = false
     private var notSentShown: Boolean = false
+    private var keyboardShown: Boolean = false
 
     init {
         imeOptions = imeFlags(privateMode)
@@ -126,21 +134,36 @@ class StreamingKeyEditText(context: Context) : EditText(context) {
         }
     }
 
-    /** Backspace from the toolbar: goes through the normal key path so the mirror stays in sync. */
-    fun sendBackspace() {
-        dispatchKeyEvent(KeyEvent(KeyEvent.ACTION_DOWN, KeyEvent.KEYCODE_DEL))
-        dispatchKeyEvent(KeyEvent(KeyEvent.ACTION_UP, KeyEvent.KEYCODE_DEL))
-    }
-
     fun sendEnter() {
-        if (tap(VK_RETURN)) clearLocalBufferSilently() else revertToMirror()
+        if (tap(VK_RETURN)) clear() else revertToMirror()
     }
 
-    fun clearLocalBufferSilently() {
+    /** Empties the box; what was typed stays on the PC. */
+    fun clear() {
+        // Setting the text restarts the keyboard, which an empty box does not need.
+        if (text.isNullOrEmpty() && mirror.text.isEmpty()) return
         suppressSync = true
         mirror.reset()
         setText("")
         suppressSync = false
+    }
+
+    override fun onFocusChanged(focused: Boolean, direction: Int, previouslyFocusedRect: Rect?) {
+        super.onFocusChanged(focused, direction, previouslyFocusedRect)
+        if (!focused) clear()
+    }
+
+    // The Back gesture closes the keyboard and leaves the focus where it is.
+    override fun onApplyWindowInsets(insets: WindowInsets): WindowInsets {
+        val shown = insets.isVisible(WindowInsets.Type.ime())
+        if (keyboardShown && !shown) clear()
+        keyboardShown = shown
+        return super.onApplyWindowInsets(insets)
+    }
+
+    override fun onWindowVisibilityChanged(visibility: Int) {
+        super.onWindowVisibilityChanged(visibility)
+        if (visibility != View.VISIBLE) clear()
     }
 
     // Brings the box back to what the PC has, so the two never disagree about what is typed.

@@ -11,7 +11,7 @@ const DEFAULT_SAVE_DIR = "Downloads\\Synk";
 function settingValue(config, name) {
   if (name === "files_receive_enabled") return config.files.receive_enabled;
   if (name === "send_to_menu") return config.files.send_to_menu;
-  if (name === "remote_input_enabled") return config.input.remote_input_enabled;
+  if (name === "remote_input_enabled" || name === "type_slower") return config.input[name];
   return config.clipboard[name];
 }
 
@@ -65,6 +65,7 @@ const CHIPS = [
   ["sec-clipboard", "Clipboard"],
   ["sec-files", "Files"],
   ["sec-updates", "Updates"],
+  ["sec-advanced", "Advanced"],
   ["sec-help", "Help"],
 ];
 
@@ -160,6 +161,13 @@ export function createSettingsView(handlers) {
           "When Synk runs and how it stays current.",
           `${switchRow(icons.power, "Launch at Windows login", "Starts quietly in the tray", 'id="tgl-autostart"')}
           ${switchRow(icons.update, "Check for updates when Synk opens", "Asks GitHub at most once a day. Nothing runs in the background.", 'id="tgl-check-updates"')}`
+        )}
+
+        ${section(
+          "sec-advanced",
+          "Advanced",
+          "For programs with quirks. Most people never need this.",
+          switchRow(icons.fileText, "Type slower", "Turn this on if text comes out garbled in some programs, such as Notepad.", 'data-setting="type_slower"')
         )}
 
         ${section(

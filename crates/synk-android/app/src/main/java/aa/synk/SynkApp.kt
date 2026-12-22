@@ -134,6 +134,9 @@ class SynkApp : Application() {
      */
     val hostNotice: HostNotice? get() = link.hostNotice
 
+    /** Whether the connected PC's notice about text garbled in Notepad is open; announced like [hostNotice]. */
+    val notepadTip: Boolean get() = link.notepadTip
+
     /** The crash report the last run left (files/crash.txt), or null; see [shareCrashReport]. */
     var pendingCrashReport: File? = null
         private set
@@ -525,7 +528,7 @@ class SynkApp : Application() {
         /** The UI listener's event type when [connectHelp] changed. */
         const val CONNECT_HELP_CHANGED = "ConnectHelpChanged"
 
-        /** The UI listener's event type when [hostNotice] changed. */
+        /** The UI listener's event type when [hostNotice] or [notepadTip] changed. */
         const val HOST_NOTICE_CHANGED = "HostNoticeChanged"
 
         /** The UI listener's event type when [hostStatus] changed. */

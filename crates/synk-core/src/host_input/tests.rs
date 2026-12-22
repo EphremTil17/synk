@@ -5,7 +5,7 @@ use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
     INPUT, INPUT_KEYBOARD, KEYEVENTF_EXTENDEDKEY, KEYEVENTF_KEYUP, KEYEVENTF_UNICODE,
     MOUSEEVENTF_HWHEEL, MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP, MOUSEEVENTF_MIDDLEDOWN,
     MOUSEEVENTF_MIDDLEUP, MOUSEEVENTF_MOVE, MOUSEEVENTF_RIGHTDOWN, MOUSEEVENTF_RIGHTUP,
-    MOUSEEVENTF_WHEEL, VK_CONTROL, VK_DOWN, VK_RCONTROL,
+    MOUSEEVENTF_WHEEL, VK_BACK, VK_CONTROL, VK_DOWN, VK_RCONTROL,
 };
 
 use super::*;
@@ -691,6 +691,26 @@ fn virtual_keys_carry_a_scan_code_and_the_extended_flag_where_needed() {
     ));
 }
 
+/// One batch, so a refusal takes all of it or nothing and no other input lands inside.
+#[test]
+fn a_line_break_in_a_text_is_one_batch_of_shift_enter() {
+    let (mut p, rec) = processor();
+    p.key_event("\n", 0, true, true);
+    let batches = rec.take();
+    let keys: Vec<(u16, bool)> = batches[0]
+        .iter()
+        .map(|ev| match ev {
+            Ev::Key { vk, up, .. } => (*vk, *up),
+            other => panic!("not a key: {other:?}"),
+        })
+        .collect();
+    assert_eq!(batches.len(), 1);
+    assert_eq!(
+        keys,
+        [(0x10, false), (0x0D, false), (0x0D, true), (0x10, true)]
+    );
+}
+
 #[test]
 fn unicode_text_is_one_batched_inject() {
     let (mut p, rec) = processor();
@@ -921,6 +941,41 @@ fn a_ctrl_key_event_during_a_pinch_is_not_released_by_the_rule() {
     feed_at(&mut p, 3, &pinch(30), t);
     feed_at(&mut p, 4, &InputState::default(), t);
     assert_eq!(rec.flat(), [ctrl(false), Ev::Wheel(30)]);
+}
+
+/// A text still being typed while the user pinches is not typed with Ctrl; the zoom goes on with it.
+#[test]
+fn keys_during_a_pinch_come_without_its_ctrl() {
+    let (mut p, rec) = processor();
+    let t = Instant::now();
+    feed_at(&mut p, 1, &pinch(30), t);
+    p.key_event("", VK_BACK, true, true);
+    p.key_event("", VK_BACK, false, true);
+    feed_at(&mut p, 2, &pinch(60), t);
+    p.key_event("a", 0, true, true);
+    feed_at(&mut p, 3, &InputState::default(), t);
+    let back = |up| Ev::Key {
+        vk: VK_BACK,
+        up,
+        extended: false,
+        scan: rec_scan(VK_BACK),
+    };
+    let a = |up| Ev::Unicode { unit: 97, up };
+    assert_eq!(
+        rec.flat(),
+        [
+            ctrl(false),
+            Ev::Wheel(30),
+            ctrl(true),
+            back(false),
+            back(true),
+            ctrl(false),
+            Ev::Wheel(60),
+            ctrl(true),
+            a(false),
+            a(true),
+        ]
+    );
 }
 
 #[test]

@@ -48,6 +48,10 @@ const MAX_OWED_PROCESSORS: usize = 8;
 /// Settings, counters and the current session, shared between the input thread and the daemon.
 pub(crate) struct InputHub {
     enabled: AtomicBool,
+    /// How often remote input was switched on or off.
+    switches: AtomicU64,
+    /// Leave the longer gap between typed keystrokes.
+    types_slower: AtomicBool,
     sensitivity_bits: AtomicU32,
     next_generation: AtomicU64,
     generation: AtomicU64,
@@ -84,6 +88,8 @@ impl InputHub {
     pub(crate) fn new(enabled: bool, sensitivity: f32) -> Self {
         Self {
             enabled: AtomicBool::new(enabled),
+            switches: AtomicU64::new(0),
+            types_slower: AtomicBool::new(false),
             sensitivity_bits: AtomicU32::new(sensitivity.to_bits()),
             next_generation: AtomicU64::new(0),
             generation: AtomicU64::new(0),
@@ -103,11 +109,33 @@ impl InputHub {
     }
 
     pub(crate) fn enabled(&self) -> bool {
-        self.enabled.load(Ordering::Relaxed)
+        self.enabled.load(Ordering::Acquire)
     }
 
     pub(crate) fn set_enabled(&self, enabled: bool) {
-        self.enabled.store(enabled, Ordering::Relaxed);
+        // Counted before it takes effect: whoever sees input on again also sees the new count.
+        if self.enabled() != enabled {
+            self.switches.fetch_add(1, Ordering::Release);
+        }
+        self.enabled.store(enabled, Ordering::Release);
+    }
+
+    /// Stamp for a key that waits to be typed; see `accepts`.
+    pub(crate) fn switches(&self) -> u64 {
+        self.switches.load(Ordering::Acquire)
+    }
+
+    /// Whether remote input is on and was not switched since `switches` was read.
+    pub(crate) fn accepts(&self, switches: u64) -> bool {
+        self.enabled() && self.switches() == switches
+    }
+
+    pub(crate) fn types_slower(&self) -> bool {
+        self.types_slower.load(Ordering::Relaxed)
+    }
+
+    pub(crate) fn set_types_slower(&self, slower: bool) {
+        self.types_slower.store(slower, Ordering::Relaxed);
     }
 
     pub(crate) fn set_sensitivity(&self, sensitivity: f32) {

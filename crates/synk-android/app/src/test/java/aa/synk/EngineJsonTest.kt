@@ -43,6 +43,22 @@ class EngineJsonTest {
     }
 
     @Test
+    fun theNotepadTipFollowsThePcAndADisconnectClearsIt() {
+        val link = LinkFacts("0.5.0")
+        fun event(json: String) = TestJson.parse(json).let { link.onEvent(it.string("type"), it) }
+
+        assertTrue(event("""{"type":"NotepadTip","open":true}"""))
+        assertTrue(link.notepadTip)
+        assertFalse(event("""{"type":"NotepadTip","open":true}"""))
+        assertTrue(event("""{"type":"NotepadTip","open":false}"""))
+        assertFalse(link.notepadTip)
+
+        event("""{"type":"NotepadTip","open":true}""")
+        assertTrue(event("""{"type":"Disconnected","reason":"gone","code":"timeout"}"""))
+        assertFalse(link.notepadTip)
+    }
+
+    @Test
     fun connectedAndDisconnectedEventJsonManageHostAppVersionAndNotice() {
         val link = LinkFacts("0.4.0")
 

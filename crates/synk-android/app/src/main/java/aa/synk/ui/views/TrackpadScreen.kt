@@ -42,6 +42,7 @@ object TrackpadScreen {
     // mouse buttons 4 dp, the tiles inside the 48 dp banner and key bar 8 dp.
     private const val TILE_INSET_DP = 2
     private const val CONTAINED_TILE_INSET_DP = 4
+    private const val NOTEPAD_TIP = "Text garbled in Notepad? Open Synk on the PC to fix it."
     private const val BANNER_FADE_MS = 180L
     private const val BLOCKED_HINT_TOP_RESERVE_DP = 156f
 
@@ -49,7 +50,7 @@ object TrackpadScreen {
     fun hintTopReserveDp(blockedVisible: Boolean): Float =
         if (blockedVisible) BLOCKED_HINT_TOP_RESERVE_DP else TrackpadView.HINT_TOP_RESERVE_DP
 
-    /** What the blocked-input overlay card displays, or null when input reaches Windows. */
+    /** What the blocked-input overlay card displays. */
     data class BlockedNotice(val primary: String)
 
     /** Copy for [notice], or null when nothing is blocking input. */
@@ -65,9 +66,13 @@ object TrackpadScreen {
         return BlockedNotice(primary)
     }
 
+    /** What the card says: what blocks input comes before the Notepad tip. Null hides it. */
+    fun headerNotice(notice: HostNotice?, notepadTip: Boolean): BlockedNotice? =
+        blockedNotice(notice) ?: if (notepadTip) BlockedNotice(NOTEPAD_TIP) else null
+
     /**
      * The screen's [view], [setConnected] to keep it in step with the link without rebuilding it,
-     * [setHostNotice] for the Windows blocked-input overlay, and [setRows] for the header's media
+     * [setHostNotice] for the overlay with what the PC says, and [setRows] for the header's media
      * controls and mouse buttons switches.
      */
     class Built(
@@ -81,7 +86,7 @@ object TrackpadScreen {
         private val clickRow: LinearLayout,
     ) {
         private var bannerShown = offlineBanner.visibility == View.VISIBLE
-        private var shownNotice: HostNotice? = null
+        private var shownNotice: BlockedNotice? = null
         private var noticeInitialized = false
 
         fun setRows(media: Boolean, mouse: Boolean) {
@@ -89,12 +94,12 @@ object TrackpadScreen {
             clickRow.visibility = if (mouse) View.VISIBLE else View.GONE
         }
 
-        /** Shows or clears the blocked-input notice at the top of the pad. */
-        fun setHostNotice(notice: HostNotice?) {
-            if (noticeInitialized && notice == shownNotice) return
+        /** Shows or clears the [headerNotice] at the top of the pad. */
+        fun setHostNotice(notice: HostNotice?, notepadTip: Boolean) {
+            val card = headerNotice(notice, notepadTip)
+            if (noticeInitialized && card == shownNotice) return
             noticeInitialized = true
-            shownNotice = notice
-            val card = blockedNotice(notice)
+            shownNotice = card
             pad.setHintTopReserveDp(hintTopReserveDp(card != null))
             if (card == null) {
                 blockedBanner.visibility = View.GONE
@@ -150,6 +155,7 @@ object TrackpadScreen {
         showMedia: Boolean,
         showMouse: Boolean,
         hostNotice: HostNotice?,
+        notepadTip: Boolean,
         onPrivateKeyboardChange: (Boolean) -> Unit,
         onOpenDevices: () -> Unit,
     ): Built {
@@ -312,7 +318,7 @@ object TrackpadScreen {
         )
         keyBar.addView(keyInput)
         keyBar.addView(privateToggle(ctx, keyInput, onPrivateKeyboardChange))
-        keyBar.addView(keyButton(ctx, R.drawable.ic_backspace, "Backspace") { keyInput.sendBackspace() })
+        keyBar.addView(keyButton(ctx, R.drawable.ic_x, "Clear text") { keyInput.clear() })
         keyBar.addView(keyButton(ctx, R.drawable.ic_enter, "Enter") { keyInput.sendEnter() })
 
         keyBar.layoutParams = rowParams(ctx)
@@ -320,7 +326,7 @@ object TrackpadScreen {
         return Built(col, pad, offlineBanner, blockedBanner, blockedPrimary, statusDot, mediaRow, clickRow).also {
             it.setRows(showMedia, showMouse)
             it.setConnected(connected)
-            it.setHostNotice(if (connected) hostNotice else null)
+            it.setHostNotice(if (connected) hostNotice else null, connected && notepadTip)
         }
     }
 

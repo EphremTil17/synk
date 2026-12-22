@@ -186,6 +186,7 @@ const handlers = {
     }
   },
   dismissCrashNotice: () => applyResult(api.dismissCrashNotice()),
+  dismissNotepadNotice: () => applyResult(api.dismissNotepadNotice()),
   updateInstall: () => applyResult(api.updateInstall(), "Could not start the update"),
   updateDismiss: (version) => applyResult(api.updateDismiss(version)),
   setAdminHelper: (enabled) => applyResult(api.setAdminHelper(enabled), "Could not change the setting"),

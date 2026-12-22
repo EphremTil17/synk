@@ -620,21 +620,181 @@ async fn an_invalid_settings_patch_changes_nothing() {
     }
     assert_eq!(fs::read_to_string(&state.config_path).unwrap(), before);
     assert!(state.input.enabled());
+    assert!(!state.input.types_slower());
     assert!(state.config_snapshot().input.remote_input_enabled);
 
     state
         .apply_settings_patch(&SettingsPatch {
             remote_input_enabled: Some(false),
             pointer_sensitivity: Some(2.0),
+            type_slower: Some(true),
             files_receive_enabled: Some(false),
             ..Default::default()
         })
         .unwrap();
     assert!(!state.input.enabled());
+    assert!(state.input.types_slower());
     assert!(!state.files_receive_enabled.load(Ordering::Relaxed));
     let saved = store::load_or_create(&state.config_path).unwrap();
     assert!(!saved.input.remote_input_enabled);
     assert_eq!(saved.input.pointer_sensitivity, 2.0);
+    assert!(saved.input.type_slower);
+    let shown = serde_json::to_value(state.snapshot()).unwrap();
+    assert_eq!(shown["config"]["input"]["type_slower"], true);
+    let again = DaemonState::with_dirs(dir.0.join("data"), dir.0.join("downloads")).unwrap();
+    assert!(again.input.types_slower());
+}
+
+/// Counts what it is told.
+#[derive(Default)]
+struct Notifications(AtomicU64);
+
+impl Notifier for Notifications {
+    fn received(&self, _: Received) {}
+
+    fn say(&self, text: &str) {
+        assert_eq!(text, "Text garbled in Notepad? Open Synk to fix it.");
+        self.0.fetch_add(1, Ordering::SeqCst);
+    }
+}
+
+/// A5 of ADVANCED-060: a long text into the Store's Notepad with "Type slower" off raises the notice,
+/// which outlives a restart and ends for good with either answer; Windows says it once per run.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_notepad_notice_stays_until_it_is_answered_and_comes_only_when_it_applies() {
+    static LOOKS: AtomicU64 = AtomicU64::new(0);
+    static IN_FRONT: StdMutex<Option<&str>> = StdMutex::new(None);
+    let front = || {
+        let program = lock(&IN_FRONT).map(PathBuf::from);
+        LOOKS.fetch_add(1, Ordering::SeqCst);
+        program
+    };
+    let looks = || LOOKS.load(Ordering::SeqCst);
+    let store =
+        r"C:\Program Files\WindowsApps\Microsoft.WindowsNotepad_1_x64__a\Notepad\Notepad.exe";
+    let slower = |state: &DaemonState, on| {
+        let patch: SettingsPatch =
+            serde_json::from_value(serde_json::json!({ "type_slower": on })).unwrap();
+        state.apply_settings_patch(&patch).unwrap();
+    };
+    let is_open = |state: &DaemonState| {
+        serde_json::to_value(state.snapshot()).unwrap()["notepad_notice"] == true
+    };
+
+    let said = Arc::new(Notifications::default());
+    let mut services = isolated(&RecordingSink::default());
+    services.front_program = front;
+    let h = harness_with("notepad-notice", true, services).await;
+    h.state.set_notifier(Arc::clone(&said) as Arc<dyn Notifier>);
+    let said = || said.0.load(Ordering::SeqCst);
+    let (mut phone, _) = h.connect().await.unwrap();
+
+    // A failed lookup, the old Notepad, another program.
+    let others = [
+        None,
+        Some(r"C:\Windows\System32\notepad.exe"),
+        Some(r"C:\a\chrome.exe"),
+    ];
+    for (n, other) in (1..).zip(others) {
+        *lock(&IN_FRONT) = other;
+        phone.hi.send(long_text(20)).await.unwrap();
+        wait_for("the lookup", || looks() == n).await;
+    }
+    // A short text is not worth a lookup.
+    *lock(&IN_FRONT) = Some(store);
+    phone.hi.send(long_text(19)).await.unwrap();
+    send(&mut phone, 1, TransferKind::File, "a.txt", b"a".to_vec()).await;
+    assert_eq!((looks(), said(), is_open(&h.state)), (3, 0, false));
+
+    for id in 2..5 {
+        phone.hi.send(long_text(20)).await.unwrap();
+        send(&mut phone, id, TransferKind::File, "b.txt", b"b".to_vec()).await;
+        wait_for("the notice", || said() == 1).await;
+    }
+    assert_eq!((looks(), said(), is_open(&h.state)), (4, 1, true));
+
+    // Every next run says it once more, until either answer.
+    let run = async |said: u64| {
+        let state =
+            DaemonState::with_dirs(h.dir.0.join("data"), h.dir.0.join("downloads")).unwrap();
+        let notifications = Arc::new(Notifications::default());
+        state.set_notifier(Arc::clone(&notifications) as Arc<dyn Notifier>);
+        assert_eq!(is_open(&state), said > 0);
+        let before = looks();
+        for _ in 0..2 {
+            notepad_notice::consider(&state, &"a".repeat(20), front);
+            wait_for("the notification", || {
+                notifications.0.load(Ordering::SeqCst) == said
+            })
+            .await;
+        }
+        assert_eq!(looks(), before + said);
+        state
+    };
+    let prefs = h.dir.0.join("data").join(PREFS_FILE);
+    let open = fs::read(&prefs).unwrap();
+    let state = run(1).await;
+    state.dismiss_notepad_notice().unwrap();
+    assert!(!is_open(&state));
+    run(0).await;
+
+    fs::write(&prefs, open).unwrap();
+    let state = run(1).await;
+    slower(&state, true);
+    assert!(!is_open(&state));
+    slower(&state, false);
+    run(0).await;
+}
+
+/// A6 of ADVANCED-060: the phone hears whether the notice is open when it connects and at each change.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_phone_follows_the_notepad_notice() {
+    let store = || {
+        Some(PathBuf::from(
+            r"C:\Program Files\WindowsApps\Microsoft.WindowsNotepad_1_x64__a\Notepad\Notepad.exe",
+        ))
+    };
+    let h = harness_with("notepad-tip", true, isolated(&RecordingSink::default())).await;
+    let next = async |phone: &mut SessionHandles| {
+        tokio::time::timeout(Duration::from_secs(5), phone.incoming.recv())
+            .await
+            .expect("a frame")
+            .expect("stream open")
+    };
+
+    let (mut phone, _) = h.connect().await.unwrap();
+    wait_for("the session", || h.state.sessions.is_active()).await;
+    notepad_notice::consider(&h.state, &"a".repeat(20), store);
+    let open = ControlFrame::NotepadTip { open: true };
+    assert_eq!(next(&mut phone).await, open);
+
+    let (mut phone, _) = h.connect().await.unwrap();
+    assert_eq!(next(&mut phone).await, open, "open at connect");
+    h.state.dismiss_notepad_notice().unwrap();
+    let ended = ControlFrame::NotepadTip { open: false };
+    assert_eq!(next(&mut phone).await, ended);
+
+    // Nothing to say at connect: the first frame is about something else.
+    h.state.input.set_enabled(false);
+    let (mut phone, _) = h.connect().await.unwrap();
+    let first = next(&mut phone).await;
+    assert!(
+        matches!(first, ControlFrame::HostNotice { .. }),
+        "{first:?}"
+    );
+    let more = tokio::time::timeout(Duration::from_millis(200), phone.incoming.recv()).await;
+    assert!(more.is_err(), "{more:?}");
+}
+
+/// With "Type slower" on there is nothing to say.
+#[tokio::test]
+async fn no_notepad_notice_while_typing_slower() {
+    let dir = TempDir::new("notepad-slower");
+    let state = DaemonState::with_dirs(dir.0.join("data"), dir.0.join("downloads")).unwrap();
+    state.input.set_types_slower(true);
+    notepad_notice::consider(&state, &"a".repeat(20), || panic!("no lookup"));
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert!(!state.snapshot().notepad_notice);
 }
 
 #[test]
@@ -1713,6 +1873,105 @@ async fn keystrokes_are_not_held_up_by_a_slow_image_step() {
         !release.load(Ordering::SeqCst),
         "the keys must not have waited for the image"
     );
+}
+
+/// A `KeyEvent` frame with `chars` letters: over 10 ms of typing each.
+fn long_text(chars: usize) -> ControlFrame {
+    ControlFrame::KeyEvent(KeyEventFrame {
+        text: "a".repeat(chars),
+        virtual_key: 0,
+        is_down: true,
+    })
+}
+
+/// T7 of TYPING-060: while a long text is typed the session goes on answering.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_transfer_completes_while_a_long_text_is_typed() {
+    let desktop = RecordingSink::default();
+    let h = harness_with("typing-transfer", true, isolated(&desktop)).await;
+    let (mut phone, _) = h.connect().await.unwrap();
+    phone.hi.send(long_text(4000)).await.unwrap();
+    wait_for("the typing to start", || {
+        desktop.0.load(Ordering::Relaxed) > 0
+    })
+    .await;
+    let sent = send(&mut phone, 1, TransferKind::File, "a.bin", vec![1; 4096]).await;
+    assert_eq!(sent, (true, String::new()));
+    // Two events per character.
+    let typed = desktop.0.load(Ordering::Relaxed);
+    assert!(typed < 8000, "the transfer waited for the typing");
+}
+
+/// T5 of TYPING-060: turning remote input off, another phone taking over and the session ending
+/// each stop a text that is being typed.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_text_stops_when_input_goes_off_or_the_session_is_replaced_or_ends() {
+    let desktop = RecordingSink::default();
+    let h = harness_with("typing-stops", true, isolated(&desktop)).await;
+    let phone_b = DeviceIdentity::generate("phone-b").unwrap();
+    h.state
+        .pin_peer(
+            "phone-b".into(),
+            "Phone B".into(),
+            phone_b.fingerprint_sha256,
+        )
+        .unwrap();
+    let count = || desktop.0.load(Ordering::Relaxed);
+    let typing = async |phone: &SessionHandles| {
+        let before = count();
+        phone.hi.send(long_text(4000)).await.unwrap();
+        wait_for("the typing to start", || count() > before).await;
+    };
+    let assert_stopped = async |why: &str| {
+        // At most the keystroke that was going out just then.
+        let at = count();
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert!(count() <= at + 2, "still typing after {why}");
+    };
+
+    let (phone, _) = h.connect().await.unwrap();
+    typing(&phone).await;
+    for on in [false, true] {
+        let patch = SettingsPatch {
+            remote_input_enabled: Some(on),
+            ..Default::default()
+        };
+        h.state.apply_settings_patch(&patch).unwrap();
+        assert_stopped("input was switched").await;
+    }
+
+    // A phone that does not answer the goodbye keeps its session's teardown waiting.
+    drop(phone);
+    wait_for("the session to end", || !h.state.sessions.is_active()).await;
+    let (phone, _) = h.connect_raw(&h.phone, true).await.unwrap();
+    let (_unread, mut writer) = phone.into_split();
+    let before = count();
+    writer.send(&long_text(4000)).await.unwrap();
+    wait_for("the typing to start", || count() > before).await;
+    let first = h.state.sessions.current().unwrap();
+    let info = LocalInfo {
+        features: FEATURE_USER_INITIATED,
+        ..local_info()
+    };
+    let host_fp = h.state.identity.fingerprint_sha256;
+    let (stream, _) = connect_as_info(h.addr, host_fp, &phone_b, true, &info)
+        .await
+        .unwrap();
+    let (reader, writer) = stream.into_split();
+    let phone_b = Session::start(reader, writer);
+    wait_for("the second phone", || {
+        h.state
+            .sessions
+            .current()
+            .is_some_and(|s| s.generation > first.generation)
+    })
+    .await;
+    assert_stopped("another phone took over").await;
+
+    typing(&phone_b).await;
+    drop(phone_b);
+    wait_for("the session to end", || !h.state.sessions.is_active()).await;
+    assert_stopped("the session ended").await;
 }
 
 /// A notifier that remembers what it was told.

@@ -192,7 +192,7 @@ To build the Windows installer locally (Inno Setup 6.6.1+):
 
 ```powershell
 cargo build --release --locked -p synk-windows -p synk-helper
-ISCC.exe /DMyAppVersion=0.5.0 /DBuildDir=..\target\release /DOutputDir=..\dist installer\synk.iss
+ISCC.exe /DMyAppVersion=<version> /DBuildDir=..\target\release /DOutputDir=..\dist installer\synk.iss
 ```
 
 Note: uninstalling Synk removes the program folder, shortcuts, Start menu and Send to entries, and

@@ -4,7 +4,9 @@
 //! UIPI dropped the input; comparing integrity levels is the only way to know. Integrity, not
 //! elevation, is compared: a `UIAccess` program runs above Synk without being elevated.
 
-use std::ffi::c_void;
+use std::ffi::{c_void, OsString};
+use std::os::windows::ffi::OsStringExt;
+use std::path::PathBuf;
 use std::ptr::null_mut;
 use std::sync::OnceLock;
 
@@ -16,7 +18,8 @@ use windows_sys::Win32::Security::{
     TOKEN_MANDATORY_LABEL, TOKEN_QUERY,
 };
 use windows_sys::Win32::System::Threading::{
-    GetCurrentProcess, OpenProcess, OpenProcessToken, PROCESS_QUERY_LIMITED_INFORMATION,
+    GetCurrentProcess, OpenProcess, OpenProcessToken, QueryFullProcessImageNameW,
+    PROCESS_QUERY_LIMITED_INFORMATION,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{GetForegroundWindow, GetWindowThreadProcessId};
 
@@ -44,6 +47,26 @@ impl ForegroundWatch {
 pub(crate) fn foreground_window() -> isize {
     // SAFETY: a plain query with no arguments.
     unsafe { GetForegroundWindow() as isize }
+}
+
+/// The program that owns the window in front; `None` when there is none or it cannot be asked.
+pub(crate) fn front_program() -> Option<PathBuf> {
+    let mut pid = 0u32;
+    let mut path = [0u16; 1024];
+    let mut len = u32::try_from(path.len()).ok()?;
+    // SAFETY: the out-pointers are valid, `len` is the size of `path`, and `process` is closed once.
+    let named = unsafe {
+        GetWindowThreadProcessId(foreground_window() as HWND, &raw mut pid);
+        let process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+        if process.is_null() {
+            return None;
+        }
+        let named = QueryFullProcessImageNameW(process, 0, path.as_mut_ptr(), &raw mut len);
+        CloseHandle(process);
+        named
+    };
+    let path = path.get(..usize::try_from(len).ok()?)?;
+    (named != 0).then(|| OsString::from_wide(path).into())
 }
 
 /// The integrity level of a normal program.

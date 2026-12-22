@@ -54,6 +54,7 @@ impl Default for InputConfig {
         Self {
             remote_input_enabled: true,
             pointer_sensitivity: 1.0,
+            type_slower: false,
         }
     }
 }

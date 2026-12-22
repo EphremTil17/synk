@@ -94,6 +94,15 @@ export function networkNotices(network, connected = false) {
   return notices;
 }
 
+// Title and body of the notice about text garbled in the new Notepad, or null while it is not open.
+export function notepadNoticeText(open) {
+  if (open !== true) return null;
+  return [
+    "Text garbled in Notepad?",
+    "The new Notepad can't always keep up with fast typing. Type slower fixes it. You can change it later in Settings, under Advanced.",
+  ];
+}
+
 // The update banner's text for each state, or null when there is nothing to show.
 export function updateBanner(update) {
   if (typeof update?.version !== "string" || !update.version) return null;
@@ -148,7 +157,7 @@ export function peerStatusText(peer, active, nowMs = Date.now()) {
 // The line under the title and the small button (or none) of the admin helper row, by `admin_helper`.
 const ADMIN_HELPER = {
   working: { line: "Waiting for administrator approval…" },
-  off: { line: "Adds a small helper service. Asks for administrator approval." },
+  off: { line: "Adds a small helper service. Approve it at the PC: your phone can't reach that prompt until the helper is on." },
   failed: { line: "The helper is installed but did not answer.", button: "Repair helper" },
   outdated: { line: "An update for the helper is ready. It asks for administrator approval.", button: "Update helper" },
   on: { line: "Your phone can control administrator windows and UAC prompts." },
