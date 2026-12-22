@@ -1,37 +1,48 @@
-# Weekly dependency updates, few pull requests: per ecosystem, grouped minor/patch for Gradle and
-# patch updates for Cargo (so 0.x minor bumps each get their own pull request), and one for each
-# major update (those usually need code changes). Fixes for published advisories do not wait for the
-# week; GitHub opens them as security updates.
+# One pull request a month with every update that should need no work: GitHub Actions, Cargo and
+# Gradle together. An update that breaks the build would hold back all the others, so major versions
+# and the packages named below are left out and moved by hand, together with the code or the build
+# tools they need. Security updates do not wait for the month.
 version: 2
+multi-ecosystem-groups:
+  dependencies:
+    schedule:
+      interval: monthly
 updates:
   - package-ecosystem: github-actions
     directory: /
-    schedule:
-      interval: weekly
+    patterns: ["*"]
+    multi-ecosystem-group: dependencies
     commit-message:
-      prefix: ci
-    groups:
-      actions:
-        patterns: ["*"]
+      prefix: build
 
   - package-ecosystem: cargo
     directory: /
-    schedule:
-      interval: weekly
+    patterns: ["*"]
+    multi-ecosystem-group: dependencies
     commit-message:
       prefix: build
-    groups:
-      cargo:
-        patterns: ["*"]
-        update-types: ["patch"]
+    ignore:
+      - dependency-name: "*"
+        update-types: ["version-update:semver-major"]
+      # Below 1.0 a minor version may break: these did (2026-12).
+      - dependency-name: windows
+        update-types: ["version-update:semver-minor"]
+      - dependency-name: windows-core
+        update-types: ["version-update:semver-minor"]
+      - dependency-name: jni
+        update-types: ["version-update:semver-minor"]
 
   - package-ecosystem: gradle
     directory: /crates/synk-android
-    schedule:
-      interval: weekly
+    patterns: ["*"]
+    multi-ecosystem-group: dependencies
     commit-message:
       prefix: build
-    groups:
-      gradle:
-        patterns: ["*"]
-        update-types: [minor, patch]
+    ignore:
+      - dependency-name: "*"
+        update-types: ["version-update:semver-major"]
+      # Kotlin and core-ktx move with Gradle, the Android plugin and the SDK.
+      - dependency-name: org.jetbrains.kotlin.android
+        update-types: ["version-update:semver-minor"]
+      - dependency-name: androidx.core:core-ktx
+        update-types: ["version-update:semver-minor"]
