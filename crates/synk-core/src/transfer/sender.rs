@@ -1591,10 +1591,12 @@ mod tests {
     struct Slow {
         size: u64,
         pieces: Arc<AtomicUsize>,
-        /// Sources being read by a re-hash right now, across all of them.
-        reading: Arc<AtomicUsize>,
-        most_reading: Arc<AtomicUsize>,
-        mine: AtomicUsize,
+        /// Which source this is in `reading`.
+        index: usize,
+        /// Reads running now, per source.
+        reading: Arc<Mutex<[usize; 2]>>,
+        /// Whether both sources were ever read at once.
+        overlapped: Arc<AtomicBool>,
     }
 
     impl Source for Slow {
@@ -1607,15 +1609,16 @@ mod tests {
         fn read_at(&self, _offset: u64, buf: &mut [u8]) -> io::Result<usize> {
             buf.fill(0);
             if buf.len() as u64 == PIECE_BYTES {
-                if self.mine.fetch_add(1, Ordering::SeqCst) == 0 {
-                    let now = self.reading.fetch_add(1, Ordering::SeqCst) + 1;
-                    self.most_reading.fetch_max(now, Ordering::SeqCst);
+                {
+                    let mut reading = self.reading.lock().unwrap();
+                    reading[self.index] += 1;
+                    if reading.iter().all(|&reads| reads > 0) {
+                        self.overlapped.store(true, Ordering::SeqCst);
+                    }
                 }
                 std::thread::sleep(Duration::from_millis(2));
                 self.pieces.fetch_add(1, Ordering::SeqCst);
-                if self.mine.fetch_sub(1, Ordering::SeqCst) == 1 {
-                    self.reading.fetch_sub(1, Ordering::SeqCst);
-                }
+                self.reading.lock().unwrap()[self.index] -= 1;
             }
             Ok(buf.len())
         }
@@ -1628,16 +1631,16 @@ mod tests {
         use AtomicUsize;
         const PIECES: u64 = 64;
         let (sender, mut wire, _) = sender();
-        let reading = Arc::new(AtomicUsize::new(0));
-        let most_reading = Arc::new(AtomicUsize::new(0));
+        let reading = Arc::new(Mutex::new([0; 2]));
+        let overlapped = Arc::new(AtomicBool::new(false));
         let counts: Vec<Arc<AtomicUsize>> = (0..2).map(|_| Arc::default()).collect();
-        for (id, pieces) in (1..).zip(&counts) {
+        for ((index, pieces), id) in counts.iter().enumerate().zip(1..) {
             let source: Arc<dyn Source> = Arc::new(Slow {
                 size: PIECES * PIECE_BYTES + 1,
                 pieces: Arc::clone(pieces),
+                index,
                 reading: Arc::clone(&reading),
-                most_reading: Arc::clone(&most_reading),
-                mine: AtomicUsize::new(0),
+                overlapped: Arc::clone(&overlapped),
             });
             sender.send(OutgoingFile::file(
                 id,
@@ -1673,12 +1676,14 @@ mod tests {
             tokio::time::sleep(Duration::from_millis(1)).await;
         }
         let after_stop = counts[0].load(Ordering::SeqCst) - at_stop;
-        let most = most_reading.load(Ordering::SeqCst);
         // Each hash thread (at most 4) finishes the piece it is on and starts no other.
         assert!(
             after_stop <= 4,
             "the stopped re-hash read {after_stop} more pieces"
         );
-        assert_eq!(most, 1, "two re-hashes read at once");
+        assert!(
+            !overlapped.load(Ordering::SeqCst),
+            "two re-hashes read at once"
+        );
     }
 }
