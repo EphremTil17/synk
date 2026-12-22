@@ -30,6 +30,10 @@ windows-sys = { workspace = true, features = ["Win32_Networking_WinSock", "Win32
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
 
+[dev-dependencies]
+# Tests that let a timeout pass on tokio's paused clock.
+tokio = { workspace = true, features = ["test-util"] }
+
 [features]
 default = ["image-sanitize"]
 # Full decode + re-encode image sanitization. The Android FFI build disables it and only checks magic bytes.

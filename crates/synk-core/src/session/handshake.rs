@@ -25,11 +25,20 @@ const PAIRING_TIMEOUT: Duration = Duration::from_secs(90);
 const SAS_EXPORTER_LABEL: &[u8] = b"EXPORTER-synk-sas-v2";
 const UDP_EXPORTER_LABEL: &[u8] = b"EXPORTER-synk-udp-v2";
 
+/// Why a pairing ends on the phone when nobody answers the code on its screen in time.
+pub const CODE_TIMED_OUT: &str = "the code timed out; pair again";
+
 const MAX_ID_BYTES: usize = 128;
 
 /// UI hook: show the 6-digit code and report whether the user confirmed it matches the other device.
 /// Dropping the returned future (the remote side decided, or the session ended) closes the prompt.
 pub trait PairingPrompt: Send + Sync {
+    /// Whether this side may start the code check at all. When it says no and the two devices do
+    /// not both know each other, the handshake ends as `HandshakeRejected` right after the Hellos.
+    fn may_pair(&self) -> bool {
+        true
+    }
+
     fn confirm(
         &self,
         peer_name: &str,
@@ -143,6 +152,9 @@ pub async fn handshake(
 
         let peer_fp = stream.peer_fingerprint();
         let need_sas = !(local_trusts_peer && peer.knows_peer);
+        if need_sas && !prompt.may_pair() {
+            return Err(SynkError::HandshakeRejected);
+        }
         let nonces = if need_sas {
             Some(exchange_nonces(stream, role).await?)
         } else {
@@ -169,6 +181,7 @@ pub async fn handshake(
         confirmed.await.map_err(|err| match err {
             SynkError::PairingRejected | SynkError::PairingFailed(_) => err,
             _ if role == Role::Host => SynkError::PairingFailed("pairing did not complete"),
+            SynkError::Timeout(_) => SynkError::PairingFailed(CODE_TIMED_OUT),
             _ => err,
         })?;
     }

@@ -111,6 +111,15 @@ impl HostTrustStore {
         self.fingerprints.contains(fingerprint)
     }
 
+    /// The id the host with the certificate `fingerprint` is pinned under.
+    pub fn id_of(&self, fingerprint: &[u8; 32]) -> Option<&str> {
+        let fingerprint_hex = hex_lower(fingerprint);
+        self.hosts
+            .iter()
+            .find(|h| h.fingerprint_hex == fingerprint_hex)
+            .map(|h| h.device_id.as_str())
+    }
+
     pub fn is_trusted_id(&self, device_id: &str) -> bool {
         self.hosts.iter().any(|h| h.device_id == device_id)
     }

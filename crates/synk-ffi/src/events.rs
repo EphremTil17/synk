@@ -22,18 +22,24 @@ pub(crate) const MAX_QUEUED_BYTES: usize = 8 * 1024 * 1024;
 pub enum Event {
     HostsChanged,
     Connected {
+        host_id: String,
         host_name: String,
         host_ip: String,
         /// The PC's app version ("0.5.0").
         host_app_version: String,
     },
     Disconnected {
+        /// Only pre-session failures belong to a dial. Session ends still reach a new dial.
+        #[serde(skip_serializing_if = "Option::is_none")]
+        generation: Option<u64>,
         reason: String,
         /// `user`, `timeout`, `rejected`, `replaced` (another phone took over the PC), `switched` (this phone
         /// started a new connection), `peer_mismatch`, `host_closed` or `error`.
         code: &'static str,
     },
     PairingPrompt {
+        #[serde(serialize_with = "kotlin_long")]
+        generation: u64,
         host_name: String,
         sas_code: String,
         fingerprint_short: String,
@@ -107,16 +113,19 @@ pub enum Event {
         rtt_us: u64,
     },
     /// What the PC says about its input: `input_block` 0 reaches Windows, 1 an administrator
-    /// window is in front, 2 a UAC prompt is up, 3 the PC is locked. Sent only when it changes;
+    /// window is in front, 2 a UAC prompt is up, 3 the PC is locked, 4 remote input is turned off
+    /// on the PC. Sent only when it changes;
     /// `Disconnected` means 0 and false again.
     HostNotice {
         input_block: u8,
         helper_on: bool,
     },
     Error {
+        generation: u64,
         /// `handshake_rejected` (a PC this phone was paired with refused it), `pairing_closed` (a
-        /// pairing attempt at a PC that is not accepting new phones), `peer_mismatch`,
-        /// `pairing_required`, `not_connected`, `io`, `protocol` or `pairing_failed`.
+        /// pairing attempt at a PC that is not accepting new phones), `host_busy` (another phone is
+        /// connected to the PC), `peer_mismatch`, `pairing_required`, `not_connected`, `io`,
+        /// `protocol` or `pairing_failed`.
         code: &'static str,
         message: String,
     },
@@ -147,15 +156,17 @@ const fn event_bytes(event: &Event) -> usize {
         | Event::LatencySample { .. }
         | Event::HostNotice { .. } => 0,
         Event::Connected {
+            host_id,
             host_name,
             host_ip,
             host_app_version,
-        } => host_name.len() + host_ip.len() + host_app_version.len(),
+        } => host_id.len() + host_name.len() + host_ip.len() + host_app_version.len(),
         Event::Disconnected { reason, .. } => reason.len(),
         Event::PairingPrompt {
             host_name,
             sas_code,
             fingerprint_short,
+            ..
         } => host_name.len() + sas_code.len() + fingerprint_short.len(),
         Event::IncomingClipboardText { text, .. } => text.len(),
         Event::IncomingClipboardImage { path } => path.len(),
@@ -338,6 +349,7 @@ mod tests {
         );
         assert_eq!(
             json(&Event::Disconnected {
+                generation: None,
                 reason: "gone".into(),
                 code: "timeout"
             }),
@@ -352,11 +364,12 @@ mod tests {
         );
         assert_eq!(
             json(&Event::Connected {
+                host_id: "pc-2".into(),
                 host_name: "PC".into(),
                 host_ip: "10.0.0.2".into(),
                 host_app_version: "0.5.0".into()
             }),
-            r#"{"type":"Connected","host_name":"PC","host_ip":"10.0.0.2","host_app_version":"0.5.0"}"#
+            r#"{"type":"Connected","host_id":"pc-2","host_name":"PC","host_ip":"10.0.0.2","host_app_version":"0.5.0"}"#
         );
     }
 
@@ -429,6 +442,7 @@ mod tests {
     fn a_teardown_of_a_full_transfer_queue_does_not_push_other_events_out() {
         let q = EventQueue::new();
         let error = Event::Error {
+            generation: 1,
             code: "io",
             message: "x".into(),
         };
@@ -445,6 +459,7 @@ mod tests {
             });
         }
         q.push(Event::Disconnected {
+            generation: None,
             reason: "gone".into(),
             code: "error",
         });
@@ -471,6 +486,7 @@ mod tests {
     fn queued_event_bytes_stay_under_cap_and_drop_oldest_clipboard_first() {
         let q = EventQueue::new();
         let connected = Event::Connected {
+            host_id: "pc-1".into(),
             host_name: "PC".into(),
             host_ip: "10.0.0.2".into(),
             host_app_version: "0.5.0".into(),

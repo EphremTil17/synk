@@ -8,6 +8,8 @@
 
 mod common;
 
+use std::future::Future;
+use std::pin::Pin;
 use std::sync::Arc;
 
 use common::{connect_pair, ScriptedPrompt};
@@ -16,11 +18,14 @@ use synk_core::crypto::{
     DeviceIdentity, PeerTrustMode,
 };
 use synk_core::protocol::{ControlFrame, KeyEventFrame};
-use synk_core::session::{handshake, HandshakeOutcome, LocalInfo, Role};
+use synk_core::session::{
+    handshake, HandshakeOutcome, LocalInfo, PairingPrompt, Role, CODE_TIMED_OUT,
+};
 use synk_core::transport::{accept_mtls, connect_mtls, MtlsPeerStream};
 use synk_core::{SynkError, SynkResult};
 use tokio::io::AsyncWriteExt;
 use tokio::net::{TcpListener, TcpStream};
+use tokio::sync::Notify;
 
 struct Ids {
     phone: DeviceIdentity,
@@ -168,7 +173,7 @@ async fn udp_keys_differ_between_sessions() {
 async fn host_against_manual_phone<F, Fut>(manual: F) -> SynkResult<HandshakeOutcome>
 where
     F: FnOnce(MtlsPeerStream) -> Fut,
-    Fut: std::future::Future<Output = ()>,
+    Fut: Future<Output = ()>,
 {
     let ids = ids();
     let pair = connect_pair(&ids.phone, &ids.host, false, false).await;
@@ -356,6 +361,92 @@ async fn a_host_announcing_udp_port_zero_is_refused_before_any_pairing_step() {
         "{outcome:?}"
     );
     assert!(after.is_err(), "the phone sent {after:?} after the Hello");
+    assert!(prompt.codes().is_empty(), "no code may be shown");
+}
+
+/// Tells when the code is on screen, then waits for an answer that never comes, or accepts it.
+struct SeenPrompt {
+    shown: Arc<Notify>,
+    /// Wait for the other side's code first, then let the clock run out.
+    unanswered: bool,
+}
+
+impl PairingPrompt for SeenPrompt {
+    fn confirm(
+        &self,
+        _: &str,
+        _: &str,
+        _: &str,
+    ) -> Pin<Box<dyn Future<Output = bool> + Send + '_>> {
+        Box::pin(async move {
+            if self.unanswered {
+                self.shown.notified().await;
+                // From here tokio's clock jumps to the next timer whenever nothing else is left
+                // to do.
+                tokio::time::pause();
+                std::future::pending::<()>().await;
+            }
+            self.shown.notify_one();
+            true
+        })
+    }
+}
+
+/// A code nobody answers on the phone ends its pairing as failed, not as a network error, and says
+/// that the code timed out. The PC accepted it meanwhile.
+#[tokio::test]
+async fn a_code_that_times_out_on_the_phone_is_a_failed_pairing() {
+    let ids = ids();
+    let mut pair = connect_pair(&ids.phone, &ids.host, false, false).await;
+    let shown = Arc::new(Notify::new());
+    let prompt = |unanswered| SeenPrompt {
+        shown: Arc::clone(&shown),
+        unanswered,
+    };
+    let (phone_local, host_local) = (phone_info(), host_info());
+    let (phone_prompt, host_prompt) = (prompt(true), prompt(false));
+    let (phone, host) = tokio::join!(
+        handshake(
+            &mut pair.phone,
+            Role::Phone,
+            &phone_local,
+            false,
+            ids.phone.fingerprint_sha256,
+            &phone_prompt,
+        ),
+        handshake(
+            &mut pair.host,
+            Role::Host,
+            &host_local,
+            false,
+            ids.host.fingerprint_sha256,
+            &host_prompt,
+        ),
+    );
+    assert!(
+        matches!(phone, Err(SynkError::PairingFailed(CODE_TIMED_OUT))),
+        "{phone:?}"
+    );
+    assert!(host.is_err(), "nothing was paired: {host:?}");
+}
+
+/// A PC that never answers the Hello is still a timeout: no code was shown.
+#[tokio::test]
+async fn a_timeout_before_the_code_stays_a_timeout() {
+    let ids = ids();
+    let mut pair = connect_pair(&ids.phone, &ids.host, false, false).await;
+    let prompt = ScriptedPrompt::new(true);
+    tokio::time::pause();
+    let phone = handshake(
+        &mut pair.phone,
+        Role::Phone,
+        &phone_info(),
+        false,
+        ids.phone.fingerprint_sha256,
+        &*prompt,
+    )
+    .await;
+    assert!(matches!(phone, Err(SynkError::Timeout(_))), "{phone:?}");
     assert!(prompt.codes().is_empty(), "no code may be shown");
 }
 

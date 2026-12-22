@@ -19,7 +19,7 @@ use crate::protocol::{ChunkData, ControlFrame};
 use crate::transport::{FrameReader, FrameWriter};
 
 pub use handshake::{
-    handshake, HandshakeOutcome, LocalInfo, PairingPrompt, Role, PRE_PROMPT_TIMEOUT,
+    handshake, HandshakeOutcome, LocalInfo, PairingPrompt, Role, CODE_TIMED_OUT, PRE_PROMPT_TIMEOUT,
 };
 
 #[cfg(test)]

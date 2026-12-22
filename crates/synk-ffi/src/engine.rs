@@ -229,6 +229,7 @@ impl Pending {
 pub(crate) struct Link {
     /// The fingerprint of the certificate the host presented in this session's TLS handshake.
     pub peer_fp: [u8; 32],
+    pub host_id: String,
     pub host_name: String,
     pub host_ip: String,
     pub pointer: Arc<PointerLink>,
@@ -350,7 +351,6 @@ pub(crate) struct Shared {
     spool_slots: Arc<Semaphore>,
     /// The open pairing prompt: its id and where the user's answer goes.
     pub pairing: Mutex<Option<(u64, oneshot::Sender<bool>)>>,
-    pub next_prompt: AtomicU64,
     next_transfer: AtomicU64,
 }
 
@@ -394,8 +394,23 @@ impl Shared {
         Ok(config)
     }
 
+    pub(crate) fn register_prompt(&self, generation: u64, answer: oneshot::Sender<bool>) -> bool {
+        let state = lock(&self.state);
+        if state.current.as_ref().map(|c| c.generation) != Some(generation) {
+            return false;
+        }
+        *lock(&self.pairing) = Some((generation, answer));
+        drop(state);
+        true
+    }
+
     /// Start connecting, replacing whatever connection or attempt exists.
-    fn connect(self: &Arc<Self>, addr: SocketAddr, pairing_mode: bool, user_initiated: bool) {
+    fn connect(
+        self: &Arc<Self>,
+        addr: SocketAddr,
+        pairing_mode: bool,
+        user_initiated: bool,
+    ) -> u64 {
         let mut state = lock(&self.state);
         state.last_generation += 1;
         let generation = state.last_generation;
@@ -417,6 +432,8 @@ impl Shared {
             pairing_mode,
             addr,
         });
+        drop(state);
+        generation
     }
 
     /// Stop `old` and clear its link. Called with the `state` lock held.
@@ -425,6 +442,7 @@ impl Shared {
         self.clear_link();
         if announce {
             self.events.push(Event::Disconnected {
+                generation: None,
                 reason: reason.to_owned(),
                 code,
             });
@@ -501,6 +519,7 @@ impl Shared {
         if !lock(&self.trust).contains(&link.peer_fp) {
             state.current = None;
             self.events.push(Event::Error {
+                generation,
                 code: "pairing_required",
                 message: "this PC is no longer in your paired list".to_owned(),
             });
@@ -509,6 +528,7 @@ impl Shared {
         current.live = true;
         self.telemetry.reset();
         let connected = Event::Connected {
+            host_id: link.host_id.clone(),
             host_name: link.host_name.clone(),
             host_ip: link.host_ip.clone(),
             host_app_version: link.host_app_version.clone(),
@@ -533,6 +553,7 @@ impl Shared {
         state.current = None;
         self.clear_link();
         self.events.push(Event::Disconnected {
+            generation: None,
             reason: reason.to_owned(),
             code,
         });
@@ -558,11 +579,13 @@ impl Shared {
             _ => None,
         };
         self.events.push(Event::Error {
+            generation,
             code,
             message: message.clone(),
         });
         if let Some(code) = disconnected {
             self.events.push(Event::Disconnected {
+                generation: Some(generation),
                 reason: message,
                 code,
             });
@@ -586,6 +609,7 @@ impl Shared {
             peer_name
         };
         self.events.push(Event::Error {
+            generation,
             code: "host_busy",
             message: format!("{host_name} is connected to {who}. Tap Connect to switch."),
         });
@@ -744,7 +768,6 @@ impl Engine {
             client_configs: Mutex::new(ClientConfigs::default()),
             spool_slots: Arc::new(Semaphore::new(MAX_SPOOLS)),
             pairing: Mutex::new(None),
-            next_prompt: AtomicU64::new(1),
             next_transfer: AtomicU64::new(first_transfer_id()),
         });
         shared.start_discovery();
@@ -803,19 +826,21 @@ impl Engine {
     }
 
     /// Connect with explicit user-initiated intent (`Hello.features` bit 0).
+    /// Returns the attempt generation, or zero if the attempt could not start.
     pub fn connect_with_intent(
         &self,
         ip: &str,
         port: u16,
         pairing_mode: bool,
         user_initiated: bool,
-    ) {
+    ) -> u64 {
         let Ok(addr) = ip.parse::<IpAddr>().map(|ip| SocketAddr::new(ip, port)) else {
             self.shared.events.push(Event::Error {
+                generation: 0,
                 code: "io",
                 message: "invalid host address".to_owned(),
             });
-            return;
+            return 0;
         };
         let update_needed = lock(&self.shared.hosts).update_needed_at(ip, port, Instant::now());
         let message = match update_needed {
@@ -824,9 +849,21 @@ impl Engine {
             _ => return self.shared.connect(addr, pairing_mode, user_initiated),
         };
         self.shared.events.push(Event::Error {
+            generation: 0,
             code: "protocol",
             message: message.to_owned(),
         });
+        0
+    }
+
+    /// Cancel only the pending pairing retry. A user disconnect would forget the last PC.
+    pub fn cancel_pairing_attempt(&self, generation: u64) {
+        let mut state = lock(&self.shared.state);
+        if let Some(attempt) = state.current.take_if(|attempt| {
+            attempt.generation == generation && attempt.pairing_mode && !attempt.live
+        }) {
+            attempt.abort.abort();
+        }
     }
 
     /// Answer the open pairing prompt.
@@ -1181,6 +1218,7 @@ pub(crate) mod test_support {
         };
         let link = Arc::new(Link {
             peer_fp,
+            host_id: "pc-1".into(),
             host_name: "PC".into(),
             host_ip: "127.0.0.1".into(),
             pointer: Arc::new(PointerLink::new(sender, Arc::new(Telemetry::new()))),
@@ -1396,6 +1434,68 @@ mod tests {
         assert!(firsts.windows(2).any(|w| w[0] != w[1]), "{firsts:?}");
     }
 
+    #[test]
+    fn queued_pairing_failure_stays_with_the_cancelled_attempt() {
+        let t = TestEngine::start("queued-pairing-failure");
+        let addr = SocketAddr::from(([127, 0, 0, 1], 1));
+        let (old, _) = test_support::begin_attempt(t.shared(), true, addr);
+        t.shared().attempt_failed(old, &SynkError::PairingClosed);
+        t.engine.cancel_pairing_attempt(old);
+        let (new, _) = test_support::begin_attempt(t.shared(), true, addr);
+        assert_ne!(old, new);
+        assert!(matches!(
+            &t.drain_events()[..],
+            [Event::Error { generation: a, .. }, Event::Disconnected { generation: Some(b), .. }]
+                if *a == old && *b == old
+        ));
+    }
+
+    #[test]
+    fn cancelled_attempt_cannot_replace_a_newer_prompt() {
+        let t = TestEngine::start("prompt-generation");
+        let addr = SocketAddr::from(([127, 0, 0, 1], 1));
+        let (old, _) = test_support::begin_attempt(t.shared(), true, addr);
+        t.engine.cancel_pairing_attempt(old);
+        let (new, _) = test_support::begin_attempt(t.shared(), true, addr);
+        assert!(t.shared().register_prompt(new, oneshot::channel().0));
+        assert!(!t.shared().register_prompt(old, oneshot::channel().0));
+        assert_eq!(lock(&t.shared().pairing).as_ref().map(|p| p.0), Some(new));
+    }
+
+    #[test]
+    fn cancel_pairing_only_aborts_the_matching_pending_generation_without_user_disconnect() {
+        let t = TestEngine::start("cancel-pairing");
+        let addr = SocketAddr::from(([127, 0, 0, 1], 1));
+        let (generation, task) = test_support::begin_attempt(t.shared(), true, addr);
+        t.engine.cancel_pairing_attempt(generation + 1);
+        assert!(lock(&t.shared().state).current.is_some());
+        t.engine.cancel_pairing_attempt(generation);
+        assert!(lock(&t.shared().state).current.is_none());
+        wait_until("pairing cancelled", || task.is_finished());
+        assert_eq!(t.drain_events(), []);
+        let (other, _) = test_support::begin_attempt(t.shared(), false, addr);
+        t.engine.cancel_pairing_attempt(other);
+        assert!(lock(&t.shared().state).current.is_some());
+    }
+
+    /// A Cancel that arrives just as the pairing succeeded leaves the session alone.
+    #[test]
+    fn cancel_pairing_spares_a_session_that_just_went_live() {
+        let t = TestEngine::start("cancel-live");
+        t.pin("pc-1", [6; 32]);
+        let link = test_link(&t.shared().handle, [6; 32], JOB_QUEUE, 4);
+        let addr = SocketAddr::from(([127, 0, 0, 1], 1));
+        let (generation, task) = test_support::begin_attempt(t.shared(), true, addr);
+        assert!(t.shared().install_link(generation, Arc::clone(&link.link)));
+        t.drain_events();
+        t.engine.cancel_pairing_attempt(generation);
+        assert!(lock(&t.shared().state).current.is_some());
+        assert_eq!(t.engine.snapshot().connected_host.as_deref(), Some("PC"));
+        assert!(t.engine.send_virtual_key(0x0D, true));
+        assert_eq!(t.drain_events(), []);
+        assert!(!task.is_finished());
+    }
+
     struct TestEngine {
         engine: Engine,
         root: PathBuf,
@@ -1552,8 +1652,8 @@ mod tests {
         let events = t.drain_events();
         assert!(
             matches!(&events[..], [
-                Event::Error { code: "protocol", message: older },
-                Event::Error { code: "protocol", message: newer },
+                Event::Error { code: "protocol", message: older, .. },
+                Event::Error { code: "protocol", message: newer, .. },
             ] if older.contains("update Synk on the PC") && newer.contains("update Synk on this phone")),
             "{events:?}"
         );

@@ -50,6 +50,8 @@ struct Established {
     writer: FrameWriter,
     host_ip: IpAddr,
     first_frame: Option<ControlFrame>,
+    /// The id this phone has the PC pinned under.
+    host_id: String,
 }
 
 enum EstablishOutcome {
@@ -97,7 +99,8 @@ pub(crate) fn classify(err: &SynkError) -> (&'static str, String) {
                 "this PC's identity changed, or it is not the PC you paired with".to_owned(),
             )
         }
-        SynkError::PairingRejected | SynkError::PairingFailed(_) => "pairing_failed",
+        SynkError::PairingFailed(reason) => return ("pairing_failed", (*reason).to_owned()),
+        SynkError::PairingRejected => "pairing_failed",
         SynkError::Protocol(_) => "protocol",
         SynkError::UntrustedPeer(_) => "pairing_required",
         SynkError::Timeout(_)
@@ -128,7 +131,7 @@ pub(crate) async fn run(
     pairing_mode: bool,
     user_initiated: bool,
 ) {
-    match establish(&shared, addr, pairing_mode, user_initiated).await {
+    match establish(&shared, generation, addr, pairing_mode, user_initiated).await {
         Ok(EstablishOutcome::Ready(established)) => drive(&shared, generation, *established).await,
         Ok(EstablishOutcome::Busy {
             host_name,
@@ -155,6 +158,7 @@ fn classify_pairing_refusal(err: SynkError, pairing_mode: bool, trusts_host: boo
 
 async fn establish(
     shared: &Arc<Shared>,
+    generation: u64,
     addr: SocketAddr,
     pairing_mode: bool,
     user_initiated: bool,
@@ -176,7 +180,9 @@ async fn establish(
         },
     };
     let prompt = Prompt {
+        generation,
         shared: Arc::clone(shared),
+        pairing_mode,
     };
     let outcome = handshake(
         &mut stream,
@@ -189,7 +195,7 @@ async fn establish(
     .await
     .map_err(|err| classify_pairing_refusal(err, pairing_mode, trusts_host))?;
 
-    remember_host(shared, &outcome, addr).await?;
+    let host_id = remember_host(shared, &outcome, addr).await?;
 
     let (mut reader, mut writer) = stream.into_split();
     // The PC may turn the attempt away right after the handshake: an automatic one with
@@ -228,20 +234,19 @@ async fn establish(
         writer,
         host_ip: addr.ip(),
         first_frame,
+        host_id,
     })))
 }
 
-/// Pin the host if it was just paired, otherwise refresh where it was last reached. The trust store
-/// writes its file, so this runs on a blocking thread rather than on the engine's only worker.
-#[expect(
-    clippy::significant_drop_tightening,
-    reason = "the trust guard is the blocking closure's whole scope and its result is the guarded call's"
-)]
+/// Pin the host if it was just paired, otherwise refresh where it was last reached. Returns the id
+/// its pin has, which stays the one from pairing when the PC announces another (its own announced
+/// id when no pin is left). The trust store writes its file, so this runs on a blocking thread
+/// rather than on the engine's only worker.
 async fn remember_host(
     shared: &Arc<Shared>,
     outcome: &HandshakeOutcome,
     addr: SocketAddr,
-) -> SynkResult<()> {
+) -> SynkResult<String> {
     let shared = Arc::clone(shared);
     let (peer_id, peer_name, peer_fp) = (
         outcome.peer_id.clone(),
@@ -253,13 +258,11 @@ async fn remember_host(
         let ip = addr.ip().to_string();
         let mut trust = lock(&shared.trust);
         if paired_now {
-            trust.pin(&peer_id, &peer_name, &peer_fp, &ip, addr.port())
-        } else {
-            if let Err(err) = trust.update_endpoint(&peer_fp, &ip, addr.port()) {
-                warn!(error = %err, "could not remember the host's address");
-            }
-            Ok(())
+            trust.pin(&peer_id, &peer_name, &peer_fp, &ip, addr.port())?;
+        } else if let Err(err) = trust.update_endpoint(&peer_fp, &ip, addr.port()) {
+            warn!(error = %err, "could not remember the host's address");
         }
+        Ok(trust.id_of(&peer_fp).map_or(peer_id, str::to_owned))
     })
     .await
     .map_err(|err| SynkError::Transport(format!("trust store task failed: {err}")))?
@@ -273,6 +276,7 @@ async fn drive(shared: &Arc<Shared>, generation: u64, established: Established) 
         writer,
         host_ip,
         first_frame,
+        host_id,
     } = established;
     let SessionHandles {
         hi,
@@ -301,6 +305,7 @@ async fn drive(shared: &Arc<Shared>, generation: u64, established: Established) 
     );
     let link = Arc::new(Link {
         peer_fp: outcome.peer_fp,
+        host_id,
         host_name: outcome.peer_name,
         host_ip: host_ip.to_string(),
         pointer: Arc::new(PointerLink::new(udp, Arc::clone(&shared.telemetry))),
@@ -563,20 +568,30 @@ fn on_sender_event(shared: &Arc<Shared>, link: &Link, sent: &mut Sent, event: Tr
 
 /// Shows the code through an event and waits for `respondPairing`.
 struct Prompt {
+    generation: u64,
     shared: Arc<Shared>,
+    pairing_mode: bool,
 }
 
 impl PairingPrompt for Prompt {
+    /// Only the user starts a pairing: a PC that does not know this phone refuses any other attempt.
+    fn may_pair(&self) -> bool {
+        self.pairing_mode
+    }
+
     fn confirm(
         &self,
         peer_name: &str,
         code: &str,
         fingerprint_short: &str,
     ) -> Pin<Box<dyn Future<Output = bool> + Send + '_>> {
-        let id = self.shared.next_prompt.fetch_add(1, Ordering::Relaxed);
+        let id = self.generation;
         let (answer, decision) = oneshot::channel();
-        *lock(&self.shared.pairing) = Some((id, answer));
+        if !self.shared.register_prompt(id, answer) {
+            return Box::pin(async { false });
+        }
         self.shared.events.push(Event::PairingPrompt {
+            generation: id,
             host_name: peer_name.to_owned(),
             sas_code: code.to_owned(),
             fingerprint_short: fingerprint_short.to_owned(),
@@ -606,13 +621,15 @@ impl Drop for PromptResolved {
             return;
         }
         *slot = None;
-        drop(slot);
         self.shared.events.push(Event::PairingResolved);
+        drop(slot);
     }
 }
 
 #[cfg(test)]
 mod tests {
+    use synk_core::session::CODE_TIMED_OUT;
+
     use super::*;
 
     #[test]
@@ -656,7 +673,13 @@ mod tests {
         assert_eq!(code(SynkError::PairingClosed), "pairing_closed");
         assert_eq!(code(SynkError::PeerMismatch), "peer_mismatch");
         assert_eq!(code(SynkError::PairingRejected), "pairing_failed");
-        assert_eq!(code(SynkError::PairingFailed("x")), "pairing_failed");
+        assert_eq!(
+            classify(&SynkError::PairingFailed(CODE_TIMED_OUT)),
+            (
+                "pairing_failed",
+                "the code timed out; pair again".to_owned()
+            )
+        );
         assert_eq!(code(SynkError::Protocol("x".into())), "protocol");
         assert_eq!(code(SynkError::ProtocolVersion(1)), "protocol");
         assert_eq!(

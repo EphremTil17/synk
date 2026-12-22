@@ -168,9 +168,15 @@ pub mod calls {
             })
     }
 
-    pub fn connect_host(ip: &str, port: u16, pairing_mode: bool, user_initiated: bool) {
+    pub fn connect_host(ip: &str, port: u16, pairing_mode: bool, user_initiated: bool) -> u64 {
+        engine().map_or(0, |engine| {
+            engine.connect_with_intent(ip, port, pairing_mode, user_initiated)
+        })
+    }
+
+    pub fn cancel_pairing_attempt(generation: u64) {
         if let Some(engine) = engine() {
-            engine.connect_with_intent(ip, port, pairing_mode, user_initiated);
+            engine.cancel_pairing_attempt(generation);
         }
     }
 
@@ -423,16 +429,30 @@ pub extern "system" fn Java_aa_synk_nativebridge_SynkNative_connectHost(
     port: jint,
     pairing_mode: jboolean,
     user_initiated: jboolean,
-) {
-    guarded("connectHost", (), || {
+) -> jlong {
+    guarded("connectHost", 0, || {
         if let (Some(ip), Ok(port)) = (read_string(&mut env, &ip), u16::try_from(port)) {
             calls::connect_host(
                 &ip,
                 port,
                 pairing_mode == JNI_TRUE,
                 user_initiated == JNI_TRUE,
-            );
+            )
+            .cast_signed()
+        } else {
+            0
         }
+    })
+}
+
+#[no_mangle]
+pub extern "system" fn Java_aa_synk_nativebridge_SynkNative_cancelPairingAttempt(
+    _env: JNIEnv<'_>,
+    _class: JClass<'_>,
+    generation: jlong,
+) {
+    guarded("cancelPairingAttempt", (), || {
+        calls::cancel_pairing_attempt(generation.cast_unsigned());
     });
 }
 

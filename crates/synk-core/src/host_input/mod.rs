@@ -70,22 +70,6 @@ const FAILURE_WARN_INTERVAL: Duration = Duration::from_secs(10);
 /// Ctrl held for a pinch is released when no packet with `MODIFIER_CTRL` came for this long.
 pub const PINCH_CTRL_HOLD: Duration = Duration::from_millis(300);
 
-/// Ctrl as the pinch rule holds it.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum PinchCtrl {
-    Idle,
-    /// A pinch is running: the last packet with `MODIFIER_CTRL` came at this time. `injected` when
-    /// the rule pressed Ctrl itself (it did not when a `KeyEvent` already held it).
-    Active {
-        last_set: Instant,
-        injected: bool,
-    },
-    /// The pinch ended and its Ctrl-up is queued in `batch`, awaiting `flush`.
-    ReleaseQueued,
-    /// A batch holding the pinch's Ctrl-up was refused by the sink; retry on the next flush or tick.
-    ReleasePending,
-}
-
 /// Button index -> (down flag, up flag), in `InputState` order: left, right, middle.
 const BUTTON_FLAGS: [(u32, u32); 3] = [
     (MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP),
@@ -120,25 +104,30 @@ impl InputSink for SendInputSink {
     }
 }
 
-/// Per-session input state: sub-pixel remainders, the button state machine and held keys. One
-/// processor serves one session: after `release_all` it ignores everything.
+/// Per-session input state: sub-pixel remainders, the button state machine and what is held down.
+/// One processor serves one session: after `release_all` it ignores everything.
+///
+/// Windows holds a button or key when it accepted Synk's press of it and not yet its release
+/// (`windows_holds`). A release is sent only for something Windows holds; one the phone no longer
+/// wants held is sent again by every `flush` and `tick` until Windows accepts it.
 pub struct HostInputProcessor {
     sink: Box<dyn InputSink>,
     batch: Vec<INPUT>,
     remainder: [f32; 2],
-    /// Bit per button (left, right, middle) that the host currently holds down.
+    /// Bit per button (left, right, middle) that the phone holds down.
     down: u8,
     applied_press: [u8; 3],
     /// Highest sequence number that has updated button state.
     button_seq: u64,
-    /// Bitset of virtual keys held down by `KeyEvent` frames.
+    /// Bitset of virtual keys the phone holds down with `KeyEvent` frames.
     held_keys: [u64; 4],
-    /// Set by `release_all`: the session is over and nothing more may be injected.
+    /// While a pinch runs: when the last newer packet with `MODIFIER_CTRL` came. The pinch wants
+    /// Ctrl held.
+    pinch: Option<Instant>,
+    /// Buttons and keys Windows holds down because it accepted Synk's press.
+    windows_holds: Vec<Target>,
+    /// Set by `release_all`: the session is over and nothing new may be pressed.
     ended: bool,
-    /// Releases queued by `release_all` that the sink refused (lock screen / UAC); retried by
-    /// `tick` and `flush` until accepted.
-    owed_releases: Vec<INPUT>,
-    pinch: PinchCtrl,
     failures: u64,
     last_warn: Option<Instant>,
     /// The last batch handed to the sink was refused (fully or partly).
@@ -155,9 +144,9 @@ impl HostInputProcessor {
             applied_press: [0; 3],
             button_seq: 0,
             held_keys: [0; 4],
+            pinch: None,
+            windows_holds: Vec::with_capacity(8),
             ended: false,
-            owed_releases: Vec::new(),
-            pinch: PinchCtrl::Idle,
             failures: 0,
             last_warn: None,
             blocked: false,
@@ -177,33 +166,31 @@ impl HostInputProcessor {
         self.blocked
     }
 
-    /// True while the pinch rule is holding a pinch state or still owes a refused Ctrl release
-    /// (so Ctrl may still need a timeout release or retry).
+    /// True while a pinch runs (so its Ctrl may still need a timeout release).
     pub const fn has_active_pinch(&self) -> bool {
-        matches!(
-            self.pinch,
-            PinchCtrl::Active { .. } | PinchCtrl::ReleasePending
-        )
+        self.pinch.is_some()
     }
 
-    /// True while `release_all` still has button/key releases that Windows refused and must retry.
-    pub const fn has_owed_releases(&self) -> bool {
-        !self.owed_releases.is_empty()
+    /// True while Windows holds a button or key the phone no longer wants held: its release was
+    /// refused and must be retried.
+    pub fn has_owed_releases(&self) -> bool {
+        self.windows_holds.iter().any(|&target| !self.wants(target))
     }
 
     /// Queue the events of one authenticated packet; call `flush` after the last queued packet.
     ///
     /// Motion and wheel are queued first, then button edges, so a click lands where the pointer
-    /// moved to. Motion and wheel are applied for every packet; button state only for packets newer
-    /// than any that already updated it. With `enabled` false nothing new is pressed or moved, but a
+    /// moved to. Late ordinary wheel events are skipped during a pinch. Button state only applies
+    /// to packets newer than the last update. With `enabled` false nothing new is pressed or moved, but a
     /// button or pinch Ctrl the host still holds is released.
     ///
-    /// Pinch rule: a newer packet with `MODIFIER_CTRL` and a wheel presses Ctrl before that wheel
-    /// unless the rule already holds it; a newer packet without the bit (or any packet with
-    /// `enabled` false) releases it before its own wheel; an older packet with `MODIFIER_CTRL`
-    /// cannot press or extend Ctrl and its wheel is ignored. Call `tick` regularly so Ctrl is also
-    /// released `PINCH_CTRL_HOLD` after the last packet with the bit, when the final clear packet
-    /// was lost.
+    /// Pinch rule: a newer packet with `MODIFIER_CTRL` and a wheel starts or continues a pinch and
+    /// presses Ctrl before that wheel unless Windows already holds it; a newer packet without the
+    /// bit (or any packet with `enabled` false) ends the pinch, and outside a pinch Ctrl is released
+    /// before anything else of the packet unless a `KeyEvent` holds it. An older packet with
+    /// `MODIFIER_CTRL` cannot start or extend a pinch and its wheel is ignored. Call `tick`
+    /// regularly so the pinch also ends `PINCH_CTRL_HOLD` after the last packet with the bit, when
+    /// the final clear packet was lost.
     pub fn apply(&mut self, seq: u64, pkt: &InputState, sensitivity: f32, enabled: bool) {
         self.apply_at(seq, pkt, sensitivity, enabled, Instant::now());
     }
@@ -219,30 +206,23 @@ impl HostInputProcessor {
         if self.ended {
             return;
         }
+        self.queue_owed_releases_at_batch_start();
         let newer = seq > self.button_seq;
         let wheel = pkt.wheel_y != 0 || pkt.wheel_x != 0;
         let pinch_flag = pkt.modifiers & MODIFIER_CTRL != 0;
-        if !enabled {
+        if !enabled || (newer && !pinch_flag) {
+            self.pinch = None;
+        } else if newer && (self.pinch.is_some() || wheel) {
+            self.pinch = Some(now);
+        }
+        if self.pinch.is_none() {
             self.release_pinch_ctrl();
-        } else if newer {
-            if !pinch_flag {
-                self.release_pinch_ctrl();
-            } else if let PinchCtrl::Active { last_set, .. } = &mut self.pinch {
-                *last_set = now;
-            } else if wheel {
-                let injected = !self.is_held(usize::from(VK_CONTROL));
-                if injected && !matches!(self.pinch, PinchCtrl::ReleasePending) {
-                    self.batch.push(virtual_key_input(VK_CONTROL, false));
-                }
-                self.pinch = PinchCtrl::Active {
-                    last_set: now,
-                    injected,
-                };
-            }
+        } else if newer && wheel {
+            self.batch.push(virtual_key_input(VK_CONTROL, false));
         }
         if enabled {
             self.queue_motion(pkt, sensitivity);
-            if newer || !pinch_flag {
+            if newer || (!pinch_flag && self.pinch.is_none()) {
                 if pkt.wheel_y != 0 {
                     self.batch
                         .push(mouse(0, 0, i32::from(pkt.wheel_y), MOUSEEVENTF_WHEEL));
@@ -259,80 +239,123 @@ impl HostInputProcessor {
         }
     }
 
-    /// Inject everything queued as one batch. Returns false when the OS refused any of it.
+    /// Inject everything queued as one batch, after the releases still owed. Returns false when the
+    /// OS refused any of it.
     pub fn flush(&mut self) -> bool {
-        if self.ended {
-            return self.flush_owed_releases();
-        }
-        if matches!(self.pinch, PinchCtrl::ReleasePending) {
-            if self.is_held(usize::from(VK_CONTROL)) {
-                self.pinch = PinchCtrl::Idle;
-            } else {
-                self.batch.insert(0, virtual_key_input(VK_CONTROL, true));
-                self.pinch = PinchCtrl::ReleaseQueued;
-            }
-        }
+        self.queue_owed_releases_at_batch_start();
+        self.drop_edges_that_change_nothing();
         if self.batch.is_empty() {
             return true;
         }
-        let accepted = self.sink.inject(&self.batch);
-        let ok = accepted as usize == self.batch.len();
+        let accepted = (self.sink.inject(&self.batch) as usize).min(self.batch.len());
+        for input in &self.batch[..accepted] {
+            match edge(input) {
+                Some((target, false)) if !self.windows_holds.contains(&target) => {
+                    self.windows_holds.push(target);
+                }
+                Some((target, true)) => self.windows_holds.retain(|&held| held != target),
+                _ => {}
+            }
+        }
+        let ok = accepted == self.batch.len();
         self.batch.clear();
         self.blocked = !ok;
-        if ok {
-            if matches!(self.pinch, PinchCtrl::ReleaseQueued) {
-                self.pinch = PinchCtrl::Idle;
-            }
-        } else {
-            if matches!(self.pinch, PinchCtrl::ReleaseQueued) {
-                self.pinch = PinchCtrl::ReleasePending;
-            }
+        if !ok {
             self.note_failure();
         }
         ok
     }
 
-    /// Release the pinch rule's Ctrl when `PINCH_CTRL_HOLD` has passed since the last packet with
-    /// `MODIFIER_CTRL`, or retry a previously refused Ctrl release or teardown release batch, and
-    /// inject it at once.
-    pub fn tick(&mut self, now: Instant) {
-        if self.ended {
-            self.flush_owed_releases();
+    /// When a batch starts, queue the release of everything Windows holds that the phone no longer
+    /// wants, so these owed releases reach Windows before anything of the batch. A release the
+    /// batch's own packets make keeps its place among them.
+    fn queue_owed_releases_at_batch_start(&mut self) {
+        if !self.batch.is_empty() {
             return;
         }
-        match self.pinch {
-            PinchCtrl::Active { last_set, .. }
-                if now.saturating_duration_since(last_set) >= PINCH_CTRL_HOLD =>
-            {
-                self.release_pinch_ctrl();
-                self.flush();
+        for i in 0..self.windows_holds.len() {
+            let target = self.windows_holds[i];
+            if !self.wants(target) {
+                self.batch.push(target.release());
             }
-            PinchCtrl::ReleasePending => {
-                self.flush();
-            }
-            _ => {}
         }
     }
 
-    /// End the pinch: queue a Ctrl up if the rule pressed Ctrl and no `KeyEvent` holds it now.
-    fn release_pinch_ctrl(&mut self) {
-        if let PinchCtrl::Active { injected, .. } = self.pinch {
-            if injected && !self.is_held(usize::from(VK_CONTROL)) {
-                self.batch.push(virtual_key_input(VK_CONTROL, true));
-                self.pinch = PinchCtrl::ReleaseQueued;
-            } else {
-                self.pinch = PinchCtrl::Idle;
+    /// Drop every queued edge that would not change what Windows holds by then: a press of
+    /// something it holds, a release of something it does not hold (its press was refused, or an
+    /// earlier release in the batch already lets it go).
+    fn drop_edges_that_change_nothing(&mut self) {
+        let mut kept = 0;
+        for at in 0..self.batch.len() {
+            let input = self.batch[at];
+            let keep = match edge(&input) {
+                Some((target, up)) => self.holds_after(target, kept) == up,
+                None => true,
+            };
+            if keep {
+                self.batch[kept] = input;
+                kept += 1;
             }
+        }
+        self.batch.truncate(kept);
+    }
+
+    /// Whether Windows will hold `target` once it accepts the first `end` queued events.
+    fn holds_after(&self, target: Target, end: usize) -> bool {
+        self.batch[..end]
+            .iter()
+            .rev()
+            .find_map(|input| edge(input).filter(|&(edge_target, _)| edge_target == target))
+            .map_or_else(|| self.windows_holds.contains(&target), |(_, up)| !up)
+    }
+
+    /// Outside a pinch, queue a Ctrl release unless a `KeyEvent` holds Ctrl; it is dropped at
+    /// `flush` when Windows will not hold Ctrl by then.
+    fn release_pinch_ctrl(&mut self) {
+        if !self.is_held(usize::from(VK_CONTROL)) {
+            self.batch.push(virtual_key_input(VK_CONTROL, true));
+        }
+    }
+
+    /// Whether the phone wants `target` held: a button or key it holds down, or Ctrl during a pinch.
+    fn wants(&self, target: Target) -> bool {
+        match target {
+            Target::Button(button) => self.down & (1 << button) != 0,
+            Target::Key(vk) => {
+                self.is_held(usize::from(vk)) || (vk == VK_CONTROL && self.pinch.is_some())
+            }
+            Target::Unicode(_) => false,
+        }
+    }
+
+    /// End a pinch when `PINCH_CTRL_HOLD` has passed since the last packet with `MODIFIER_CTRL`,
+    /// and inject at once any release Synk still owes Windows, the pinch's Ctrl included.
+    pub fn tick(&mut self, now: Instant) {
+        if self
+            .pinch
+            .is_some_and(|last_set| now.saturating_duration_since(last_set) >= PINCH_CTRL_HOLD)
+        {
+            self.pinch = None;
+            self.queue_owed_releases_at_batch_start();
+            self.release_pinch_ctrl();
+        }
+        if self.has_owed_releases() {
+            self.flush();
         }
     }
 
     /// Inject a `KeyEvent` frame: Unicode `text` (down and up of every UTF-16 unit, one batch), or
     /// else a virtual key. Key releases go through even when `enabled` is false, so a held key can
-    /// always be let go; releasing `VK_CONTROL` while a pinch is active (and `enabled` is true)
-    /// hands Ctrl ownership to the pinch rule until the pinch ends.
+    /// always be let go; a Ctrl release during a pinch waits until the pinch ends. With `enabled`
+    /// false any pinch ends.
     pub fn key_event(&mut self, text: &str, virtual_key: u16, is_down: bool, enabled: bool) {
         if self.ended {
             return;
+        }
+        self.queue_owed_releases_at_batch_start();
+        if !enabled && self.pinch.is_some() {
+            self.pinch = None;
+            self.release_pinch_ctrl();
         }
         if !text.is_empty() {
             if enabled {
@@ -349,18 +372,7 @@ impl HostInputProcessor {
                 }
             } else if enabled || self.is_held(vk) {
                 self.set_held(vk, false);
-                let mut defer_ctrl_up = false;
-                if virtual_key == VK_CONTROL {
-                    if let PinchCtrl::Active { injected, .. } = &mut self.pinch {
-                        if enabled {
-                            *injected = true;
-                            defer_ctrl_up = true;
-                        } else {
-                            self.pinch = PinchCtrl::Idle;
-                        }
-                    }
-                }
-                if !defer_ctrl_up {
+                if !self.wants(Target::Key(virtual_key)) {
                     self.batch.push(virtual_key_input(virtual_key, true));
                 }
             }
@@ -368,63 +380,20 @@ impl HostInputProcessor {
         self.flush();
     }
 
-    /// End of the session: release every button and key still held, then ignore all further
+    /// End of the session: release every button and key Windows holds, then ignore all further
     /// packets and key events, so a datagram of this session that is still in flight cannot press
-    /// anything after the release. If Windows refuses the release batch (lock screen or UAC), the
-    /// unaccepted releases stay owed and are retried by `tick`/`flush` until accepted.
+    /// anything after the release. Releases Windows refuses (lock screen or UAC) stay owed and are
+    /// retried by `tick`/`flush` until accepted.
     pub fn release_all(&mut self) {
         if self.ended {
             return;
         }
+        self.ended = true;
         self.batch.clear();
-        let need_pinch_ctrl_up = match self.pinch {
-            PinchCtrl::Active { injected, .. } => {
-                injected && !self.is_held(usize::from(VK_CONTROL))
-            }
-            PinchCtrl::ReleaseQueued | PinchCtrl::ReleasePending => {
-                !self.is_held(usize::from(VK_CONTROL))
-            }
-            PinchCtrl::Idle => false,
-        };
-        self.pinch = PinchCtrl::Idle;
-        if need_pinch_ctrl_up {
-            self.owed_releases.push(virtual_key_input(VK_CONTROL, true));
-        }
-        for (button, &(_, up)) in BUTTON_FLAGS.iter().enumerate() {
-            if self.down & (1 << button) != 0 {
-                self.owed_releases.push(mouse(0, 0, 0, up));
-            }
-        }
-        for vk in 0..256u16 {
-            if self.is_held(vk as usize) {
-                self.owed_releases.push(virtual_key_input(vk, true));
-            }
-        }
         self.down = 0;
         self.held_keys = [0; 4];
-        self.ended = true;
-        self.flush_owed_releases();
-    }
-
-    /// Retry any unaccepted teardown releases in order. Drops events accepted by a partial
-    /// injection so only unaccepted releases remain owed.
-    fn flush_owed_releases(&mut self) -> bool {
-        if self.owed_releases.is_empty() {
-            return true;
-        }
-        let accepted =
-            (self.sink.inject(&self.owed_releases) as usize).min(self.owed_releases.len());
-        let ok = accepted == self.owed_releases.len();
-        self.blocked = !ok;
-        if ok {
-            self.owed_releases.clear();
-        } else {
-            if accepted > 0 {
-                self.owed_releases.drain(..accepted);
-            }
-            self.note_failure();
-        }
-        ok
+        self.pinch = None;
+        self.flush();
     }
 
     #[expect(
@@ -507,6 +476,51 @@ impl HostInputProcessor {
                 "Windows refused injected input (the lock screen or a UAC prompt has focus)"
             );
         }
+    }
+}
+
+/// What a press or release acts on.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Target {
+    /// A mouse button, by its index in `BUTTON_FLAGS`.
+    Button(usize),
+    /// A virtual key.
+    Key(u16),
+    /// A UTF-16 unit of Unicode text.
+    Unicode(u16),
+}
+
+impl Target {
+    fn release(self) -> INPUT {
+        match self {
+            Self::Button(button) => mouse(0, 0, 0, BUTTON_FLAGS[button].1),
+            Self::Key(vk) => virtual_key_input(vk, true),
+            Self::Unicode(unit) => unicode_key(unit, KEYEVENTF_KEYUP),
+        }
+    }
+}
+
+/// The button or key `input` presses or releases, and true when it releases; `None` for motion and
+/// wheel events.
+fn edge(input: &INPUT) -> Option<(Target, bool)> {
+    // SAFETY: the `type` field tells which union member was initialised.
+    unsafe {
+        if input.r#type == INPUT_KEYBOARD {
+            let ki = input.Anonymous.ki;
+            let target = if ki.dwFlags & KEYEVENTF_UNICODE != 0 {
+                Target::Unicode(ki.wScan)
+            } else {
+                Target::Key(ki.wVk)
+            };
+            return Some((target, ki.dwFlags & KEYEVENTF_KEYUP != 0));
+        }
+        let flags = input.Anonymous.mi.dwFlags;
+        BUTTON_FLAGS
+            .iter()
+            .enumerate()
+            .find_map(|(button, &(down, up))| {
+                (flags == down || flags == up).then_some((Target::Button(button), flags == up))
+            })
     }
 }
 

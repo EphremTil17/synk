@@ -381,7 +381,7 @@ fn an_untrusted_host_is_refused_outside_pairing_mode() {
 
 fn wait_refusal(phone: &mut TestPhone) -> (&'static str, String) {
     let error = phone.wait_for(|e| matches!(e, Event::Error { .. }));
-    let Event::Error { code, message } = error else {
+    let Event::Error { code, message, .. } = error else {
         unreachable!()
     };
     phone.wait_for(|e| {
@@ -935,6 +935,7 @@ fn a_host_that_closes_the_session_properly_is_reported_as_host_closed() {
     assert_eq!(
         event,
         Event::Disconnected {
+            generation: None,
             reason: "the PC ended the connection".into(),
             code: "host_closed"
         }
@@ -970,19 +971,22 @@ fn a_pinned_phone_that_meets_another_certificate_reports_peer_mismatch() {
 
     // Another PC (a different certificate) answers where the paired one was.
     let impostor = TestHost::start("AC1h-other", Mode::Normal);
-    phone
-        .engine
-        .connect("127.0.0.1", impostor.control_port, false);
+    let generation =
+        phone
+            .engine
+            .connect_with_intent("127.0.0.1", impostor.control_port, false, false);
     phone.wait_for(|e| matches!(e, Event::Disconnected { .. }));
     let message = "this PC's identity changed, or it is not the PC you paired with";
     assert_eq!(
         phone.seen,
         [
             Event::Error {
+                generation,
                 code: "peer_mismatch",
                 message: message.into()
             },
             Event::Disconnected {
+                generation: Some(generation),
                 reason: message.into(),
                 code: "peer_mismatch"
             },
@@ -1050,6 +1054,65 @@ fn forgetting_a_host_that_changed_its_device_id_still_ends_the_session() {
     assert!(!phone.engine.send_pointer(1, 1, 0, 0, monotonic_nanos(), 0));
 }
 
+/// A PC that lost its config keeps its certificate but announces a new device id: `Connected` still
+/// names it by the id the phone has pinned, which is the one the phone looks its last PC up by.
+#[test]
+fn connected_names_the_pinned_id_of_a_host_that_changed_its_device_id() {
+    let host = TestHost::start("AC2f", Mode::Normal);
+    let mut phone = TestPhone::start("ac2f");
+    phone.pair_and_connect(&host);
+    let _first = host.accept_session();
+    let paired_id = phone.engine.snapshot().trusted_hosts[0].device_id.clone();
+    let connected_id = |phone: &TestPhone| match phone.seen.last() {
+        Some(Event::Connected { host_id, .. }) => host_id.clone(),
+        other => panic!("{other:?}"),
+    };
+    assert_eq!(connected_id(&phone), paired_id, "a PC paired just now");
+    phone.engine.disconnect();
+    phone.wait_for(|e| matches!(e, Event::Disconnected { code: "user", .. }));
+
+    *host.device_id.lock().unwrap() = "host-regenerated".into();
+    phone.engine.connect("127.0.0.1", host.control_port, false);
+    phone.wait_for(|e| matches!(e, Event::Connected { .. }));
+    let _second = host.accept_session();
+    assert_eq!(connected_id(&phone), paired_id, "the same PC with a new id");
+}
+
+/// The PC removed this phone and is open for pairing another one: an attempt that is not a pairing
+/// is refused before the code check, so neither side shows a code. Pairing again still works.
+#[test]
+fn only_a_pairing_attempt_starts_the_code_check() {
+    let host = TestHost::start("AC2g", Mode::Normal);
+    let mut phone = TestPhone::start("ac2g");
+    phone.pair_and_connect(&host);
+    host.accept_session();
+    phone.engine.disconnect();
+    phone.wait_for(|e| matches!(e, Event::Disconnected { code: "user", .. }));
+    host.trusted.lock().unwrap().clear();
+
+    for user_initiated in [false, true] {
+        phone
+            .engine
+            .connect_with_intent("127.0.0.1", host.control_port, false, user_initiated);
+        let event =
+            phone.wait_for(|e| matches!(e, Event::PairingPrompt { .. } | Event::Error { .. }));
+        assert!(
+            matches!(
+                event,
+                Event::Error {
+                    code: "handshake_rejected",
+                    ..
+                }
+            ),
+            "user_initiated = {user_initiated}: {event:?}"
+        );
+        phone.wait_for(|e| matches!(e, Event::Disconnected { .. }));
+    }
+
+    phone.pair_and_connect(&host);
+    assert!(host.accept_session().outcome.paired_now);
+}
+
 #[test]
 fn forgetting_a_host_ends_the_session_even_when_the_trust_file_cannot_be_saved() {
     let host = TestHost::start("AC2e", Mode::Normal);
@@ -1108,15 +1171,18 @@ fn host_busy_emits_contract_error_and_takeover_sets_bit_0_and_replaced_on_old_ph
 
     // Automatic connect (user_initiated = false): host sends HostBusy("Pixel A") and closes.
     // Engine emits Error { code: "host_busy", message } with no bogus Connected event.
-    phone
+    let generation = phone
         .engine
         .connect_with_intent("127.0.0.1", host.control_port, true, false);
-    phone.wait_for(|e| matches!(e, Event::PairingPrompt { .. }));
+    phone.wait_for(
+        |e| matches!(e, Event::PairingPrompt { generation: id, .. } if *id == generation),
+    );
     phone.engine.respond_pairing(true);
     let ev = phone.wait_for(|e| matches!(e, Event::Error { .. } | Event::Connected { .. }));
     assert_eq!(
         ev,
         Event::Error {
+            generation,
             code: "host_busy",
             message: "Office PC is connected to Pixel A. Tap Connect to switch.".into(),
         }
