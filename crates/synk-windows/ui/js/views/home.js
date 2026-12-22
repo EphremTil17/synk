@@ -219,6 +219,7 @@ function noticeText(notice) {
             : "It clears by itself when that window closes.",
       ];
     case "rule":
+      if (notice.body) return [notice.title, notice.body];
       return [
         notice.title,
         !notice.fixable
@@ -269,7 +270,7 @@ export function createHomeView(handlers, countdowns) {
                 <div class="update-sub" id="update-sub"></div>
                 <div class="update-bar" id="update-bar" aria-hidden="true"><div class="update-fill"></div></div>
               </div>
-              <button class="btn-text" type="button" id="btn-later">Later</button>
+              <button class="btn-text" type="button" id="btn-later">Skip this version</button>
               <button class="btn-attention" type="button" id="btn-install">Update</button>
             </div>
             <div class="update-notes" id="update-notes" hidden>

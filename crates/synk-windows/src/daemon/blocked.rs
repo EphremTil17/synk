@@ -1,6 +1,7 @@
 //! Whether Windows is keeping the phone's input out, and why: the value `input_block` carries
-//! (0 flows, 1 an administrator window is in front, 2 a UAC prompt is up, 3 the PC is locked),
-//! decided once a second from what the daemon can see, with one notice per episode.
+//! (0 flows, 1 an administrator window is in front, 2 a UAC prompt is up, 3 the PC is locked and
+//! refuses input, 4 remote input is off), decided once a second from what the daemon can see, with one notice per
+//! episode.
 
 use std::ptr::null_mut;
 
@@ -58,7 +59,8 @@ impl SystemView {
 /// shows there, so an administrator window is told from the integrity levels alone.
 pub(crate) const fn block_cause(refused: bool, view: SystemView) -> u8 {
     if matches!(view.locked, Some(true)) {
-        return LOCKED;
+        // Input can still reach the lock screen itself: only a refusal says that it is blocked.
+        return if refused { LOCKED } else { FLOWS };
     }
     if matches!(view.desktop, InputDesktop::Secure) {
         // A secure desktop while unlocked is a UAC prompt; when the lock state is unknown it may
@@ -234,7 +236,11 @@ mod tests {
         locked: Option<bool>,
     ) -> u8 {
         if locked == Some(true) {
-            3
+            if refused {
+                3
+            } else {
+                0
+            }
         } else if desktop == InputDesktop::Secure {
             2
         } else if outranked {

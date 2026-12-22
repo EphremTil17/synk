@@ -84,6 +84,8 @@ pub(crate) struct FirewallRule {
     pub allow: bool,
     /// The profiles it applies to (`NET_FW_PROFILE_TYPE2` bits).
     pub profiles: i32,
+    /// Its IP protocol number (`NET_FW_IP_PROTOCOL`, 256 for any).
+    pub protocol: i32,
 }
 
 /// What Windows Firewall says about Synk.
@@ -121,6 +123,10 @@ pub(crate) struct NetworkFacts {
 }
 
 /// `network{...}` of the snapshot.
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "independent keys of the snapshot's JSON"
+)]
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub(crate) struct NetworkView {
     /// "private", "public", "domain" or "unknown". When a phone session is active and its local
@@ -138,6 +144,9 @@ pub(crate) struct NetworkView {
     /// True when the firewall rule does not allow Synk on the (session's or a) Private/Domain
     /// network and `block_all` is not blocking it.
     pub fixable: bool,
+    /// True when Synk is allowed on a connected Private or Domain network, whatever `category`
+    /// says: phones there can reach it.
+    pub allowed_on_private: bool,
     /// Names of connected LAN networks Windows treats as Public.
     pub public_networks: Vec<String>,
 }
@@ -189,6 +198,13 @@ pub(crate) fn network_view_for(
         .as_ref()
         .map_or("unknown", |fw| rule_state(fw, category));
     let fixable = fix_target(facts, session_local_ip).is_some();
+    let allowed_on_private = facts.firewall.as_ref().is_some_and(|fw| {
+        networks.unwrap_or_default().iter().any(|net| {
+            net.category != Category::Public
+                && !block_all_active(fw, Some(net.category))
+                && rule_state(fw, Some(net.category)) == "ok"
+        })
+    });
     NetworkView {
         category: category.map_or("unknown", Category::name),
         firewall_rule,
@@ -197,6 +213,7 @@ pub(crate) fn network_view_for(
         managed: facts.firewall.as_ref().is_some_and(|fw| fw.managed),
         block_all,
         fixable,
+        allowed_on_private,
         public_networks,
     }
 }
@@ -251,6 +268,7 @@ const fn block_all_active(fw: &Firewall, category: Option<Category>) -> bool {
 
 /// Whether Synk's inbound rules let the phone in on a network of `category`. An enabled block
 /// rule that covers the category wins over any allow rule (`"blocked"`), as in Windows Firewall;
+/// the allow rules covering it are `"ok"` only when they admit Synk's TCP and UDP between them;
 /// with the category unknown, any enabled allow rule counts unless every active profile (or every
 /// rule present) is blocked.
 fn rule_state(fw: &Firewall, category: Option<Category>) -> &'static str {
@@ -274,7 +292,8 @@ fn rule_state(fw: &Firewall, category: Option<Category>) -> &'static str {
     if blocked {
         return "blocked";
     }
-    if fw.rules.iter().filter(covers).any(|rule| rule.allow) {
+    let allowed = fw.rules.iter().filter(covers).filter(|rule| rule.allow);
+    if crate::firewall::admit_synk(allowed.map(|rule| rule.protocol)) {
         return "ok";
     }
     if fw.rules.iter().any(|rule| rule.allow && rule.enabled) {
@@ -606,6 +625,7 @@ fn read_firewall_for(exe: &str) -> windows::core::Result<Firewall> {
                     enabled: rule.Enabled()?.0 != 0,
                     allow: rule.Action()? == NET_FW_ACTION_ALLOW,
                     profiles: rule.Profiles()?,
+                    protocol: rule.Protocol()?,
                 });
             }
         }
@@ -711,6 +731,7 @@ mod tests {
             enabled: true,
             allow: true,
             profiles,
+            protocol: crate::firewall::PROTOCOL_ANY,
         }
     }
 
@@ -746,6 +767,28 @@ mod tests {
         serde_json::to_value(network_view(facts)).unwrap()
     }
 
+    /// VERIFY H3: only allow rules that admit both TCP (control) and UDP (discovery and input)
+    /// between them cover the network: a TCP-only rule is not "ok" and Fix is offered, while
+    /// Windows' own TCP and UDP pair and an any-protocol rule (what Fix adds) are.
+    #[test]
+    fn a_rule_must_admit_synks_tcp_and_udp_to_cover_the_network() {
+        use crate::firewall::{PROTOCOL_TCP, PROTOCOL_UDP};
+        use Category::Private;
+        let with = |protocol| FirewallRule {
+            protocol,
+            ..allow(PRIVATE)
+        };
+        let tcp_only = json(&facts(&[Private], &[with(PROTOCOL_TCP)]));
+        assert_ne!(tcp_only["firewall_rule"], "ok");
+        assert_eq!(tcp_only["fixable"], true);
+        let pair = facts(&[Private], &[with(PROTOCOL_TCP), with(PROTOCOL_UDP)]);
+        assert_eq!(json(&pair)["firewall_rule"], "ok");
+        assert_eq!(
+            json(&facts(&[Private], &[allow(PRIVATE)]))["firewall_rule"],
+            "ok"
+        );
+    }
+
     /// P1: fake facts in, `network{...}` out, for every case the window explains.
     #[test]
     fn facts_become_the_network_keys() {
@@ -753,7 +796,7 @@ mod tests {
         let ok = serde_json::json!({
             "category": "private", "firewall_rule": "ok", "firewall_product": null,
             "vpn": null, "managed": false, "block_all": false, "fixable": false,
-            "public_networks": []
+            "allowed_on_private": true, "public_networks": []
         });
         assert_eq!(
             json(&facts(&[Private], &[allow(PRIVATE)])),
@@ -765,7 +808,7 @@ mod tests {
             serde_json::json!({
                 "category": "public", "firewall_rule": "ok", "firewall_product": null,
                 "vpn": null, "managed": false, "block_all": false, "fixable": false,
-                "public_networks": ["Ethernet 1"]
+                "allowed_on_private": false, "public_networks": ["Ethernet 1"]
             }),
             "public, rule ok"
         );
@@ -824,7 +867,7 @@ mod tests {
             serde_json::json!({
                 "category": "unknown", "firewall_rule": "unknown", "firewall_product": null,
                 "vpn": null, "managed": false, "block_all": false, "fixable": false,
-                "public_networks": []
+                "allowed_on_private": false, "public_networks": []
             }),
             "every reader failed"
         );
@@ -871,6 +914,7 @@ mod tests {
                 enabled: true,
                 allow: false,
                 profiles: PRIVATE,
+                protocol: crate::firewall::PROTOCOL_ANY,
             }],
         );
         if let Some(fw) = blocked_off.firewall.as_mut() {
@@ -894,6 +938,7 @@ mod tests {
                         enabled: true,
                         allow: false,
                         profiles: PUBLIC,
+                        protocol: crate::firewall::PROTOCOL_ANY,
                     },
                 ],
             )
@@ -908,6 +953,7 @@ mod tests {
                     enabled: true,
                     allow: false,
                     profiles: PRIVATE,
+                    protocol: crate::firewall::PROTOCOL_ANY,
                 }],
             )
         };
@@ -923,6 +969,7 @@ mod tests {
                         enabled: true,
                         allow: false,
                         profiles: ALL,
+                        protocol: crate::firewall::PROTOCOL_ANY,
                     },
                 ],
             )
@@ -1077,11 +1124,21 @@ mod tests {
             vec!["Ethernet".to_owned()]
         );
         assert!(disconnected_missing.fixable);
+        assert!(!disconnected_missing.allowed_on_private);
 
         let disconnected_ok = network_view_for(&make(&[allow(PRIVATE)]), None);
         assert_eq!(disconnected_ok.category, "public");
         assert_eq!(disconnected_ok.public_networks, vec!["Ethernet".to_owned()]);
         assert!(!disconnected_ok.fixable);
+        assert!(disconnected_ok.allowed_on_private);
+
+        // "Block all incoming connections" on Public only leaves the allowed Private network open;
+        // on Private it does not.
+        for (block_all_profiles, open) in [(PUBLIC, true), (PRIVATE, false)] {
+            let mut facts = make(&[allow(PRIVATE)]);
+            facts.firewall.as_mut().unwrap().block_all_profiles = block_all_profiles;
+            assert_eq!(network_view(&facts).allowed_on_private, open);
+        }
 
         // Connected over Ethernet (Public): session's network is Public so fixable is false.
         let connected_public = network_view_for(&make(&[]), Some(eth_ip));

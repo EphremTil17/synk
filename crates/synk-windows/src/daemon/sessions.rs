@@ -42,7 +42,7 @@ pub(crate) struct ActiveSession {
 }
 
 impl ActiveSession {
-    /// Tell the phone whether Windows lets its input through (`input_block`, 0-3 as in
+    /// Tell the phone whether Windows lets its input through (`input_block`, 0-4 as in
     /// `HostNotice`) and whether the admin helper is on. Repeats of what it was last told send
     /// nothing; never waits.
     pub(crate) fn notify_host(&self, input_block: u8, helper_on: bool) {
@@ -239,7 +239,8 @@ impl SessionRegistry {
     }
 
     /// End the current session when it belongs to the device with certificate `fingerprint`, in an
-    /// orderly way: the device is told, and does not reconnect by itself.
+    /// orderly way: the device is told, and does not retry on a timer. It tries again once it hears
+    /// this PC, is refused as no longer paired, and stops.
     pub(crate) fn close_peer(&self, fingerprint: &[u8; 32]) {
         if let Some(session) = self.current().filter(|s| s.peer_fp == *fingerprint) {
             session.closed.close_orderly();

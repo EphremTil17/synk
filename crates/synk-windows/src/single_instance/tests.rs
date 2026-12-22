@@ -44,9 +44,13 @@ fn running(tag: &str) -> (SingleInstanceGuard, String, String, mpsc::Receiver<Re
         Duration::ZERO,
     ));
     let (tx, rx) = mpsc::channel();
-    serve(guard.pipe(), move |request| {
-        let _ = tx.send(request);
-    })
+    serve(
+        guard.pipe(),
+        Arc::new(AtomicBool::new(false)),
+        move |request| {
+            let _ = tx.send(request);
+        },
+    )
     .unwrap();
     (guard, mutex, pipe, rx)
 }
@@ -276,10 +280,74 @@ fn a_malformed_request_is_ignored_and_the_pipe_keeps_serving() {
     );
 }
 
+/// VERIFY H2: a launch that reaches a Synk already exiting (Quit, then a launch within the
+/// orderly shutdown) is not taken by it: the launch waits for it to go and starts Synk itself.
+#[test]
+fn a_launch_during_shutdown_starts_synk_once_the_exiting_one_is_gone() {
+    let (mutex, pipe) = names("exiting");
+    let dying = first(SingleInstanceGuard::acquire_named(
+        &mutex,
+        &pipe,
+        None,
+        Duration::ZERO,
+    ));
+    let (tx, rx) = mpsc::channel();
+    serve(
+        dying.pipe(),
+        Arc::new(AtomicBool::new(true)),
+        move |request| {
+            let _ = tx.send(request);
+        },
+    )
+    .unwrap();
+    let launch = std::thread::spawn(move || {
+        let launch =
+            SingleInstanceGuard::acquire_named(&mutex, &pipe, Some(&Request::Show), DELIVER_WAIT);
+        matches!(launch, Launch::First(_))
+    });
+    std::thread::sleep(Duration::from_millis(300));
+    drop(dying);
+    assert!(
+        launch.join().unwrap(),
+        "the launch must start Synk once the exiting one is gone"
+    );
+    assert!(rx.try_recv().is_err(), "the exiting Synk took the request");
+}
+
+/// A launch whose connection breaks because the exiting Synk ends before it answers starts Synk
+/// too, once the mutex is free, instead of saying that Synk is running and did not answer.
+#[test]
+fn a_launch_cut_off_by_a_synk_that_just_ended_starts_synk() {
+    let (mutex, pipe) = names("cut-off");
+    let dying = first(SingleInstanceGuard::acquire_named(
+        &mutex,
+        &pipe,
+        None,
+        Duration::ZERO,
+    ));
+    let server = create_instance(&to_wide_null(&pipe), true, &UserOnly::new().unwrap()).unwrap();
+    let launch = std::thread::spawn(move || {
+        let launch =
+            SingleInstanceGuard::acquire_named(&mutex, &pipe, Some(&Request::Show), DELIVER_WAIT);
+        matches!(launch, Launch::First(_))
+    });
+    // SAFETY: `server` is a live server instance; a client that is already there counts too.
+    unsafe { ConnectNamedPipe(server, null_mut()) };
+    assert!(Request::decode(|buf| read_exact(server, buf)).is_some());
+    // The process ends: its pipe breaks without an answer, its mutex goes a moment later.
+    close(server);
+    std::thread::sleep(Duration::from_millis(300));
+    drop(dying);
+    assert!(
+        launch.join().unwrap(),
+        "the launch must start Synk once the one that cut it off is gone"
+    );
+}
+
 #[test]
 fn a_second_server_cannot_take_the_pipe_name() {
     let (_first, _mutex, pipe, _rx) = running("squat");
-    assert!(serve(&pipe, |_| {}).is_err());
+    assert!(serve(&pipe, Arc::new(AtomicBool::new(false)), |_| {}).is_err());
 }
 
 #[test]

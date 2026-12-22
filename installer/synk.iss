@@ -73,6 +73,10 @@ Filename: "{app}\synk-windows.exe"; Check: ShouldSilentRelaunch; Flags: nowait s
 [Code]
 const
   SynkMutexName = 'Local\SynkWindowsDaemon_SingleInstance_v1';
+  // A launch made while Synk exits waits and starts in its place within 350 ms (EXITING_RETRY plus
+  // CONNECT_SLICE in crates/synk-windows/src/single_instance.rs), so Synk counts as gone only once
+  // its mutex has stayed free for longer than that.
+  SynkGoneMs = 500;
   // Must match crates/synk-windows/src/autostart/mod.rs:20-23,37-41.
   RunKey = 'Software\Microsoft\Windows\CurrentVersion\Run';
   ApprovedRunKey = 'Software\Microsoft\Windows\CurrentVersion\Explorer\StartupApproved\Run';
@@ -234,6 +238,21 @@ begin
   Result := not CheckForMutexes(SynkMutexName);
 end;
 
+// Whether no Synk runs and none takes over: its mutex stays free for SynkGoneMs. Returns False as
+// soon as a Synk holds it.
+function SynkStaysGone(): Boolean;
+var
+  Elapsed: Integer;
+begin
+  Elapsed := 0;
+  while (not CheckForMutexes(SynkMutexName)) and (Elapsed < SynkGoneMs) do
+  begin
+    Sleep(50);
+    Elapsed := Elapsed + 50;
+  end;
+  Result := not CheckForMutexes(SynkMutexName);
+end;
+
 // Close any running Synk for the current user:
 // 1. In interactive mode, tell the user once that Synk will be closed; in silent mode, say nothing.
 // 2. Ask Synk to quit gracefully via `--quit` (single-instance pipe, bounded to 2 s) and wait up
@@ -241,13 +260,16 @@ end;
 // 3. If still running after 5 seconds (e.g. 0.4.0 from a zip folder which drops unknown pipe
 //    request kinds), terminate this user's `synk-windows.exe` processes regardless of folder and
 //    wait for handles to close.
+// 4. Repeat 2 and 3 for a Synk that starts in the place of the closed one (a launch the user made
+//    while it exited), up to three times.
 function CloseRunningSynk(GracefulExe: String; IsSilent: Boolean; PromptText: String; PathsFile: String): Boolean;
 var
   ResultCode: Integer;
   QuitArgs: String;
+  Attempt: Integer;
 begin
-  Result := True;
-  if not CheckForMutexes(SynkMutexName) then
+  Result := SynkStaysGone;
+  if Result then
   begin
     Exit;
   end;
@@ -257,27 +279,40 @@ begin
     MsgBox(PromptText, mbInformation, MB_OK);
   end;
 
-  if (GracefulExe <> '') and FileExists(GracefulExe) then
+  for Attempt := 1 to 3 do
   begin
-    QuitArgs := '--quit';
-    if PathsFile <> '' then
+    if (GracefulExe <> '') and FileExists(GracefulExe) then
     begin
-      QuitArgs := QuitArgs + ' --write-paths="' + PathsFile + '"';
+      QuitArgs := '--quit';
+      // The file is written anew each time: keep the paths of the copies that ran at first.
+      if (PathsFile <> '') and (Attempt = 1) then
+      begin
+        QuitArgs := QuitArgs + ' --write-paths="' + PathsFile + '"';
+      end;
+      Exec(GracefulExe, QuitArgs, '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
     end;
-    Exec(GracefulExe, QuitArgs, '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
-  end;
 
-  if not WaitForSynkExit(5000) then
-  begin
-    Exec(
-      ExpandConstant('{sys}\taskkill.exe'),
-      '/F /FI "USERNAME eq ' + GetUserNameString + '" /IM synk-windows.exe',
-      '',
-      SW_HIDE,
-      ewWaitUntilTerminated,
-      ResultCode
-    );
-    Result := WaitForSynkExit(2000);
+    if not WaitForSynkExit(5000) then
+    begin
+      Exec(
+        ExpandConstant('{sys}\taskkill.exe'),
+        '/F /FI "USERNAME eq ' + GetUserNameString + '" /IM synk-windows.exe',
+        '',
+        SW_HIDE,
+        ewWaitUntilTerminated,
+        ResultCode
+      );
+      if not WaitForSynkExit(2000) then
+      begin
+        Exit;
+      end;
+    end;
+
+    Result := SynkStaysGone;
+    if Result then
+    begin
+      Exit;
+    end;
   end;
 end;
 
@@ -300,7 +335,7 @@ begin
     RecordOldCopyIfOutsideApp(ExtractExeFromCommand(ExistingRunCmd));
   end;
 
-  if CheckForMutexes(SynkMutexName) then
+  if not SynkStaysGone then
   begin
     ExtractTemporaryFile('synk-windows.exe');
     HelperExe := ExpandConstant('{tmp}\synk-windows.exe');

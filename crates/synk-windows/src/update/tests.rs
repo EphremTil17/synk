@@ -1002,6 +1002,45 @@ fn committed_test_key_verifies_valid_upgrade_and_launches_via_seam() {
 }
 
 #[test]
+fn newer_check_result_preserves_install_started_during_lookup() {
+    let dir = TempDir::new("install-during-check");
+    for status in [UpdateStatus::Downloading, UpdateStatus::Ready] {
+        let transport = Arc::new(FakeTransport::default());
+        for version in ["0.5.1", "0.5.2"] {
+            transport.push(
+                LATEST_RELEASE_URL,
+                ok_response(release_json(version, 1024, 90, true).into_bytes()),
+            );
+        }
+        let mgr = make_manager(
+            "0.5.0",
+            [0; 32],
+            transport,
+            Arc::new(FakeClock(AtomicU64::new(1_700_000_000))),
+            Arc::new(RecordingLauncher::default()),
+        );
+        assert!(mgr
+            .check_on_open_if_due(&dir.0, &default_policy(), |_| {})
+            .unwrap());
+
+        // The user starts installing between fetching and applying the new release.
+        let changed = mgr
+            .check_on_open_if_due(&dir.0, &default_policy(), |_| {
+                mgr.begin_install().unwrap().unwrap();
+                if status == UpdateStatus::Ready {
+                    lock(&mgr.state).as_mut().unwrap().status = UpdateStatus::Ready;
+                }
+            })
+            .unwrap();
+        assert!(!changed);
+        let view = mgr.snapshot_view().unwrap();
+        assert_eq!(view.version, "0.5.1");
+        assert_eq!(view.state, status);
+        assert!(mgr.begin_install().unwrap().is_none());
+    }
+}
+
+#[test]
 fn ready_update_cannot_be_restarted_or_dismissed_mid_handoff() {
     struct LateSlotLauncher {
         slot: Mutex<Option<Arc<UpdateManager>>>,
@@ -1657,4 +1696,233 @@ fn daemon_state_forwards_update_failed_to_the_updater() {
         .expect("DaemonState must forward --update-failed to the updater");
     assert_eq!(view.version, "99.0.0");
     assert_eq!(view.state, UpdateStatus::Failed);
+}
+
+/// VERIFY E4: a failed update restored without its cached details (`pending-install.json` was
+/// never written) is checked again on the next window open instead of after 24 h, so Try again
+/// can install it.
+#[test]
+fn a_failed_update_without_cached_details_is_checked_again_at_once() {
+    let dir = TempDir::new("failed-no-details");
+    let now = 1_700_000_000;
+    let transport = Arc::new(FakeTransport::default());
+    transport.push(
+        LATEST_RELEASE_URL,
+        ok_response(release_json("0.5.1", 1024, 90, true).into_bytes()),
+    );
+    let mgr = make_manager(
+        "0.5.0",
+        [0; 32],
+        transport,
+        Arc::new(FakeClock(AtomicU64::new(now))),
+        Arc::new(RecordingLauncher::default()),
+    );
+    mgr.restore_failed_handoff(&dir.0, Some("0.5.1"));
+    let checked_today = UpdatePolicy {
+        last_checked_unix: now - 60,
+        ..default_policy()
+    };
+    assert!(mgr.should_check_on_open(true, checked_today.last_checked_unix));
+    mgr.check_on_open_if_due(&dir.0, &checked_today, |_| {})
+        .unwrap();
+    assert_eq!(mgr.snapshot_view().unwrap().state, UpdateStatus::Failed);
+    assert!(mgr.begin_install().unwrap().is_some());
+}
+
+/// The daemon's own start: when it gets no thread for the install, the window shows the update as
+/// failed, Try again works, and Synk does not exit.
+#[test]
+fn an_update_the_daemon_cannot_start_is_shown_as_failed() {
+    let dir = TempDir::new("daemon-cannot-start");
+    let data = dir.0.join("data");
+    let version = "99.0.0";
+    let url = format!(
+        "https://github.com/EphremTil17/synk/releases/download/v{version}/Synk-{version}-setup.exe"
+    );
+    let pending = PendingInstall {
+        version: version.to_owned(),
+        notes: String::new(),
+        installer_url: url.clone(),
+        installer_size: 1024,
+        signature_url: format!("{url}.sig"),
+        signature_size: 89,
+    };
+    fs::write(
+        ensure_private_updates_dir(&data)
+            .unwrap()
+            .join(PENDING_INSTALL_FILE),
+        serde_json::to_vec(&pending).unwrap(),
+    )
+    .unwrap();
+    let state = crate::daemon::DaemonState::with_dirs_and_failed_update(
+        data,
+        dir.0.join("downloads"),
+        Some(version),
+    )
+    .unwrap();
+    for _ in 0..2 {
+        let started = state.start_update_install_with(
+            || panic!("must not exit"),
+            |_install| Err(io::Error::other("no thread")),
+        );
+        assert!(started.unwrap_err().contains("no thread"));
+        let shown = state.snapshot().update.unwrap();
+        assert_eq!(shown.state, UpdateStatus::Failed);
+    }
+}
+
+/// GitHub no longer offers the failed release: the early check finds nothing newer, the failed
+/// update goes away, and later window opens wait for the 24 h gate again.
+#[test]
+fn a_failed_update_whose_release_was_withdrawn_is_checked_once_and_cleared() {
+    let dir = TempDir::new("failed-withdrawn");
+    let now = 1_700_000_000;
+    let transport = Arc::new(FakeTransport::default());
+    transport.push(
+        LATEST_RELEASE_URL,
+        ok_response(release_json("0.5.0", 1024, 90, true).into_bytes()),
+    );
+    let mgr = make_manager(
+        "0.5.0",
+        [0; 32],
+        Arc::clone(&transport),
+        Arc::new(FakeClock(AtomicU64::new(now))),
+        Arc::new(RecordingLauncher::default()),
+    );
+    mgr.restore_failed_handoff(&dir.0, Some("0.5.1"));
+    let mut checked = now - 60;
+    let policy = UpdatePolicy {
+        last_checked_unix: checked,
+        ..default_policy()
+    };
+    let changed = mgr.check_on_open_if_due(&dir.0, &policy, |at| checked = at);
+    assert_eq!(checked, now, "the early check ran");
+    assert!(!mgr.should_check_on_open(true, checked), "the 24 h gate");
+    assert_eq!(mgr.snapshot_view(), None);
+    assert_eq!(changed, Ok(true), "the window must drop the banner");
+    assert_eq!(transport.requests().len(), 1);
+}
+
+/// A failed update whose details are cached keeps its Try again when a check offers nothing newer.
+#[test]
+fn a_failed_update_with_its_details_stays_when_nothing_newer_is_offered() {
+    let dir = TempDir::new("failed-kept");
+    let transport = Arc::new(FakeTransport::default());
+    for version in ["0.5.1", "0.5.0"] {
+        transport.push(
+            LATEST_RELEASE_URL,
+            ok_response(release_json(version, 1024, 90, true).into_bytes()),
+        );
+    }
+    let clock = Arc::new(FakeClock(AtomicU64::new(1_700_000_000)));
+    let mgr = make_manager(
+        "0.5.0",
+        [0; 32],
+        transport,
+        Arc::clone(&clock),
+        Arc::new(RecordingLauncher::default()),
+    );
+    mgr.restore_failed_handoff(&dir.0, Some("0.5.1"));
+    for _ in 0..2 {
+        assert_eq!(
+            mgr.check_on_open_if_due(&dir.0, &default_policy(), |_| {}),
+            Ok(false)
+        );
+        clock.0.fetch_add(25 * 3600, Ordering::Relaxed);
+    }
+    assert_eq!(mgr.snapshot_view().unwrap().state, UpdateStatus::Failed);
+    assert!(mgr.begin_install().unwrap().is_some());
+}
+
+/// The check that skips the 24 h gate for a failed update without details waits 15 min after it
+/// failed itself, like any other; once one succeeds the gate holds again.
+#[test]
+fn an_early_check_that_fails_is_retried_after_the_backoff_until_one_succeeds() {
+    let dir = TempDir::new("failed-early-retry");
+    let now = 1_700_000_000;
+    let transport = Arc::new(FakeTransport::default());
+    let clock = Arc::new(FakeClock(AtomicU64::new(now)));
+    let mgr = make_manager(
+        "0.5.0",
+        [0; 32],
+        Arc::clone(&transport),
+        Arc::clone(&clock),
+        Arc::new(RecordingLauncher::default()),
+    );
+    mgr.restore_failed_handoff(&dir.0, Some("0.5.1"));
+    let checked_today = UpdatePolicy {
+        last_checked_unix: now - 60,
+        ..default_policy()
+    };
+    let check = || mgr.check_on_open_if_due(&dir.0, &checked_today, |_| {});
+    assert!(check().is_err(), "no response is scripted");
+    assert_eq!(check(), Ok(false), "inside the backoff");
+    clock.0.fetch_add(16 * 60, Ordering::Relaxed);
+    transport.push(
+        LATEST_RELEASE_URL,
+        ok_response(release_json("0.5.1", 1024, 90, true).into_bytes()),
+    );
+    assert!(check().is_ok());
+    assert!(mgr.begin_install().unwrap().is_some(), "Try again works");
+    assert!(!mgr.should_check_on_open(true, checked_today.last_checked_unix));
+    assert_eq!(transport.requests().len(), 2);
+}
+
+/// VERIFY E5: Later clicked while a check is fetching stays: the check does not bring the
+/// dismissed version back.
+#[test]
+fn later_during_a_running_check_is_not_undone() {
+    let dir = TempDir::new("later-during-check");
+    let transport = Arc::new(FakeTransport::default());
+    for _ in 0..2 {
+        transport.push(
+            LATEST_RELEASE_URL,
+            ok_response(release_json("0.5.1", 1024, 90, true).into_bytes()),
+        );
+    }
+    let clock = Arc::new(FakeClock(AtomicU64::new(1_700_000_000)));
+    let mgr = make_manager(
+        "0.5.0",
+        [0; 32],
+        transport,
+        Arc::clone(&clock),
+        Arc::new(RecordingLauncher::default()),
+    );
+    assert!(mgr
+        .check_on_open_if_due(&dir.0, &default_policy(), |_| {})
+        .unwrap());
+    // A day later the window opens again and the user clicks Later while the check fetches.
+    clock.0.fetch_add(25 * 3600, Ordering::Relaxed);
+    let changed = mgr
+        .check_on_open_if_due(&dir.0, &default_policy(), |_| {
+            assert!(mgr.dismiss("0.5.1").unwrap());
+        })
+        .unwrap();
+    assert!(!changed);
+    assert!(mgr.snapshot_view().is_none());
+}
+
+/// VERIFY E3: an install that cannot start (its thread failed to spawn) leaves the banner at
+/// Failed, where Try again works, not stuck at Downloading.
+#[test]
+fn an_install_that_cannot_start_is_failed_not_downloading() {
+    let dir = TempDir::new("install-cannot-start");
+    let transport = Arc::new(FakeTransport::default());
+    transport.push(
+        LATEST_RELEASE_URL,
+        ok_response(release_json("0.5.1", 1024, 90, true).into_bytes()),
+    );
+    let mgr = make_manager(
+        "0.5.0",
+        [0; 32],
+        transport,
+        Arc::new(FakeClock(AtomicU64::new(1_700_000_000))),
+        Arc::new(RecordingLauncher::default()),
+    );
+    mgr.check_on_open_if_due(&dir.0, &default_policy(), |_| {})
+        .unwrap();
+    let release = mgr.begin_install().unwrap().unwrap();
+    mgr.fail_install(&release);
+    assert_eq!(mgr.snapshot_view().unwrap().state, UpdateStatus::Failed);
+    assert!(mgr.begin_install().unwrap().is_some());
 }

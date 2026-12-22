@@ -39,8 +39,9 @@ use super::lock;
 /// session generation.
 const RECV_TIMEOUT: Duration = Duration::from_millis(250);
 
-/// Shorter `recv` timeout used only while a pinch is active, so its Ctrl hold ends within 100 ms
-/// of `PINCH_CTRL_HOLD` when the final clear packet is lost.
+/// Shorter `recv` timeout used while a pinch is active, so its Ctrl hold ends within 100 ms of
+/// `PINCH_CTRL_HOLD` when the final clear packet is lost, and while a release Windows refused is
+/// owed, so it is tried again that often.
 const PINCH_RECV_TIMEOUT: Duration = Duration::from_millis(100);
 
 /// How often the input thread rereads the Windows pointer settings while a session runs.
@@ -553,15 +554,17 @@ impl Worker {
         }
     }
 
-    /// True while the current session holds an active pinch state.
-    fn has_active_pinch(&self) -> bool {
-        self.local
-            .as_ref()
-            .is_some_and(|local| lock(&local.processor).has_active_pinch())
+    /// True while the current session needs ticks: a pinch holds Ctrl, or Windows refused a
+    /// release that is still owed.
+    fn session_needs_tick(&self) -> bool {
+        self.local.as_ref().is_some_and(|local| {
+            let processor = lock(&local.processor);
+            processor.has_active_pinch() || processor.has_owed_releases()
+        })
     }
 
     /// Release a pinch's Ctrl whose hold ran out while no datagram came, and retry any owed
-    /// teardown releases from ended sessions.
+    /// releases, of this session or of ended ones.
     fn tick(&mut self, now: Instant) {
         if self.has_owed_releases() {
             self.flush_owed(now);
@@ -698,7 +701,7 @@ fn run_with_clock(
         }
         worker.sync_generation();
         worker.tick(clock());
-        let desired = if worker.has_active_pinch() || worker.has_owed_releases() {
+        let desired = if worker.session_needs_tick() || worker.has_owed_releases() {
             PINCH_RECV_TIMEOUT
         } else {
             RECV_TIMEOUT
@@ -1214,6 +1217,53 @@ mod tests {
         }
     }
 
+    /// VERIFY A: a button-up Windows refused mid-session keeps the input thread ticking until a
+    /// tick gets it through.
+    #[test]
+    fn worker_ticks_a_session_that_owes_a_refused_release() {
+        #[derive(Clone, Default)]
+        struct Refusing(Arc<AtomicBool>);
+
+        impl InputSink for Refusing {
+            fn inject(&mut self, inputs: &[INPUT]) -> u32 {
+                if self.0.load(Ordering::Acquire) {
+                    0
+                } else {
+                    u32::try_from(inputs.len()).unwrap()
+                }
+            }
+        }
+
+        let sink = Refusing::default();
+        let hub = Arc::new(InputHub::new(true, 1.0));
+        let processor = processor_with(sink.clone());
+        hub.publish(LOCALHOST, &KEY, Arc::clone(&processor));
+        let mut worker = Worker::new(Arc::clone(&hub), untouched_settings);
+        worker.sync_generation();
+        let held = InputState {
+            buttons: 1,
+            press: [1, 0, 0],
+            ..Default::default()
+        };
+        let released = InputState {
+            press: [1, 0, 0],
+            ..Default::default()
+        };
+        {
+            let mut p = lock(&processor);
+            p.apply(1, &held, 1.0, true);
+            p.flush();
+            sink.0.store(true, Ordering::Release);
+            p.apply(2, &released, 1.0, true);
+            p.flush();
+        }
+        assert!(worker.session_needs_tick());
+
+        sink.0.store(false, Ordering::Release);
+        worker.tick(Instant::now());
+        assert!(!worker.session_needs_tick());
+    }
+
     #[test]
     fn worker_tick_releases_an_expired_pinch_ctrl() {
         let hub = Arc::new(InputHub::new(true, 1.0));
@@ -1228,18 +1278,18 @@ mod tests {
 
         let mut buf = wire;
         worker.burst(&mut buf, (38, LOCALHOST), |_| None, Instant::now());
-        assert!(worker.has_active_pinch());
+        assert!(worker.session_needs_tick());
         assert_eq!(
             *lock(&probe.0),
             [PinchEv::Ctrl { up: false }, PinchEv::Wheel(30)]
         );
 
         worker.tick(Instant::now());
-        assert!(worker.has_active_pinch());
+        assert!(worker.session_needs_tick());
 
         thread::sleep(PINCH_CTRL_HOLD + Duration::from_millis(20));
         worker.tick(Instant::now());
-        assert!(!worker.has_active_pinch());
+        assert!(!worker.session_needs_tick());
         assert_eq!(
             *lock(&probe.0),
             [

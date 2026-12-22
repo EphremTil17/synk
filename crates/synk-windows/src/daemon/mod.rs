@@ -213,7 +213,8 @@ pub(crate) struct DaemonSnapshot {
     /// What stands between a phone and this PC on the network (`network.rs`).
     pub network: NetworkView,
     /// Why the current session's input does not reach Windows (0 flows, 1 an administrator
-    /// window is in front, 2 a UAC prompt is up, 3 the PC is locked); 0 without a session.
+    /// window is in front, 2 a UAC prompt is up, 3 the PC is locked, 4 remote input is off); 0
+    /// without a session.
     pub input_block: u8,
     /// An available, downloading, ready, or failed Windows update; always `None` in Store builds.
     pub update: Option<SnapshotUpdate>,
@@ -406,6 +407,9 @@ pub(crate) struct DaemonState {
     network_source: OnceLock<NetworkSource>,
     /// True when exiting for an update hand-over so the phone auto-reconnects after restart.
     abrupt_shutdown: AtomicBool,
+    /// Set as Synk starts to shut down: the hand-off pipe then leaves a later launch's request to
+    /// the next Synk (`single_instance::serve`).
+    pub exiting: Arc<AtomicBool>,
     /// Check-on-open Ed25519-verified Windows updater (no-op stub in Store builds).
     updater: crate::update::UpdateManager,
     /// How many times the UI was asked to refresh, window or not.
@@ -553,6 +557,7 @@ impl DaemonState {
             network_stale: AtomicBool::new(true),
             network_source: OnceLock::new(),
             abrupt_shutdown: AtomicBool::new(false),
+            exiting: Arc::new(AtomicBool::new(false)),
             updater,
             #[cfg(test)]
             ui_refreshes: AtomicU64::new(0),
@@ -1065,11 +1070,19 @@ impl DaemonState {
         self.abrupt_shutdown.store(true, Ordering::Release);
     }
 
-    /// Called as the app exits: end the live session, let go of any input it holds down and stop
-    /// the input thread. User quits (tray Quit and `--quit`) close the session orderly and wait
+    /// Exit Synk with `exit`. From here on a launch is told to wait and start Synk again, and the
+    /// PC no longer announces itself to phones.
+    pub(crate) fn exit_with(&self, exit: impl FnOnce()) {
+        self.exiting.store(true, Ordering::Release);
+        exit();
+    }
+
+    /// Called as the app exits: stop taking hand-off requests, end the live session, let go of
+    /// any input it holds down and stop the input thread. User quits (tray Quit and `--quit`) close the session orderly and wait
     /// boundedly so TLS `close_notify` reaches the phone (`Disconnected.code = "host_closed"`);
     /// updater exits keep the abrupt close so the phone reconnects automatically.
     pub(crate) fn shutdown(&self) {
+        self.exiting.store(true, Ordering::Release);
         if let Err(err) = self.save_transfers() {
             warn!(error = %err, "could not save the transfer list");
         }
@@ -1284,28 +1297,48 @@ impl DaemonState {
     }
 
     pub(crate) fn start_update_install(self: &Arc<Self>, app: AppHandle) -> Result<(), String> {
+        self.start_update_install_with(
+            move || app.exit(0),
+            |install| {
+                std::thread::Builder::new()
+                    .name("synk-update-install".into())
+                    .spawn(install)
+                    .map(drop)
+            },
+        )
+    }
+
+    /// Start installing the offered update on the thread `spawn` makes; `exit` ends Synk once the
+    /// installer runs. When there is no thread the update is shown as failed.
+    pub(crate) fn start_update_install_with(
+        self: &Arc<Self>,
+        exit: impl FnOnce() + Send + 'static,
+        spawn: impl FnOnce(Box<dyn FnOnce() + Send>) -> io::Result<()>,
+    ) -> Result<(), String> {
         let Some(release) = self.updater.begin_install()? else {
             return Ok(());
         };
         self.notify_ui();
+        let failed = release.clone();
         let state = Arc::clone(self);
         let worker_notify = Arc::clone(self);
         let exit_state = Arc::clone(self);
-        std::thread::Builder::new()
-            .name("synk-update-install".into())
-            .spawn(move || {
-                let _ = state.updater.run_install(
-                    &state.data_dir,
-                    &release,
-                    move || worker_notify.notify_ui(),
-                    move || {
-                        exit_state.mark_abrupt_shutdown();
-                        app.exit(0);
-                    },
-                );
-            })
-            .map_err(|err| format!("could not start update download thread: {err}"))?;
-        Ok(())
+        spawn(Box::new(move || {
+            let _ = state.updater.run_install(
+                &state.data_dir,
+                &release,
+                move || worker_notify.notify_ui(),
+                move || {
+                    exit_state.mark_abrupt_shutdown();
+                    exit_state.exit_with(exit);
+                },
+            );
+        }))
+        .map_err(|err| {
+            self.updater.fail_install(&failed);
+            self.notify_ui();
+            format!("could not start update download thread: {err}")
+        })
     }
 }
 

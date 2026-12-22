@@ -51,12 +51,48 @@ test("PCUI-1: networkNotices marks rule fixable only when network.fixable === tr
   ]);
 });
 
-test("PCUI-1: Public network shows only the Public warning, never a firewall rule notice", () => {
+test("Public alone has no firewall fix", () => {
   const pub = networkNotices({ category: "public", firewall_rule: "missing", fixable: false }, false);
   assert.deepEqual(pub.map((n) => n.kind), ["public"]);
 
-  const pubWrong = networkNotices({ category: "public", firewall_rule: "wrong_profile", fixable: true }, false);
+  const pubWrong = networkNotices({ category: "public", firewall_rule: "wrong_profile" });
   assert.deepEqual(pubWrong.map((n) => n.kind), ["public"]);
+});
+
+test("Public Ethernet keeps its warning alongside one Fix for a Private or Domain network", () => {
+  const mixed = { category: "public", public_networks: ["Ethernet"], fixable: true };
+  for (const firewall_rule of ["ok", "wrong_profile", "blocked"]) {
+    for (const block_all of [false, true]) {
+      const notices = networkNotices({ ...mixed, firewall_rule, block_all });
+      const warning = notices.find((n) => n.kind === "public");
+      assert.equal(warning.title, "Windows treats Ethernet as Public");
+      if (block_all) assert.doesNotMatch(warning.body, /allowed here/);
+      // Block all is on for Public only: saying the phone can't reach Synk would contradict Fix.
+      assert.equal(notices.some((n) => n.kind === "block_all"), false);
+      const rules = notices.filter((n) => n.kind === "rule");
+      assert.equal(rules.length, 1);
+      assert.equal(rules[0].fixable, true);
+      assert.match(rules[0].title, /Private or Domain/);
+      assert.match(rules[0].body, /Public networks unchanged/);
+    }
+  }
+  assert.deepEqual(networkNotices(mixed, true).map((n) => n.kind), ["public"]);
+  // Once Fix has worked, or when the other network was allowed all along, neither text comes back.
+  for (const block_all of [false, true]) {
+    for (const firewall_rule of ["wrong_profile", "blocked"]) {
+      const allowed = { ...mixed, fixable: false, allowed_on_private: true, firewall_rule, block_all };
+      const notices = networkNotices(allowed);
+      assert.deepEqual(notices.map((n) => n.kind), ["public"]);
+      for (const n of [...notices, ...networkNotices({ ...allowed, fixable: true, allowed_on_private: false })]) {
+        assert.doesNotMatch(n.body, /keeps your phone from finding|allowed here/);
+      }
+      const alone = networkNotices({ ...allowed, allowed_on_private: false });
+      assert.match(alone.at(-1).body, /keeps your phone from finding/);
+      assert.equal(alone.some((n) => n.kind === "block_all"), block_all);
+    }
+  }
+  const publicOnly = { category: "public", firewall_rule: "ok", block_all: true, fixable: false };
+  assert.deepEqual(networkNotices(publicOnly).map((n) => n.kind), ["block_all", "public"]);
 });
 
 test("TRUTH-3 / ENVIRONMENT-1: Public warning respects session category, names public_networks when disconnected, and stays truthful when connected/allowed", () => {
@@ -185,7 +221,7 @@ test("PCUI-6: updateBanner handles ready, failed, downloading, available, and ma
   assert.deepEqual(updateBanner({ version: "0.5.1", state: "ready", progress: 1 }), {
     title: ["Synk ", ["0.5.1"], " is ready"],
     sub: ["Synk restarts to finish"],
-    actions: ["install"],
+    actions: [],
   });
 
   assert.deepEqual(updateBanner({ version: "0.5.1", state: "failed", progress: 0 }), {

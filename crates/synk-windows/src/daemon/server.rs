@@ -3,6 +3,7 @@
 
 use std::collections::HashSet;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
@@ -290,11 +291,12 @@ fn bind_input(
     }
 }
 
-/// Build the LAN discovery beacon for this tick, or `None` when the UDP input socket is not bound.
+/// Build the LAN discovery beacon for this tick, or `None` when the UDP input socket is not bound
+/// or Synk is exiting: a phone that hears its PC dials it.
 /// Beacons continue while a session is live so a second paired phone can discover the PC instead
 /// of reporting a false network error (TRUTH-7, contract-050 section 7).
 pub(super) fn build_beacon(state: &DaemonState) -> Option<DiscoveryBeacon> {
-    if state.input.port() == 0 {
+    if state.input.port() == 0 || state.exiting.load(Ordering::Acquire) {
         return None;
     }
     let cfg = super::read_lock(&state.config);
@@ -320,15 +322,16 @@ async fn run_discovery_broadcaster(state: Arc<DaemonState>, port: u16) {
     ticker.set_missed_tick_behavior(MissedTickBehavior::Delay);
     loop {
         ticker.tick().await;
-        let Some(beacon) = build_beacon(&state) else {
-            continue;
-        };
         if targets.needs_refresh(Instant::now()) {
             let listed = tokio::task::spawn_blocking(move || super::net::broadcast_targets(port))
                 .await
                 .unwrap_or_default();
             targets.replace(listed, Instant::now());
         }
+        // Built last, so nothing is announced once Synk is exiting.
+        let Some(beacon) = build_beacon(&state) else {
+            continue;
+        };
         let sent = if targets.targets().is_empty() {
             socket.broadcast(&beacon).await
         } else {
@@ -1132,14 +1135,19 @@ pub(super) struct BlockWatch {
     failures: u64,
     /// When detector A last saw a refused batch that has not yet been followed by an accepted one.
     last_refusal: Option<Instant>,
+    /// The view explained that refusal: the PC was locked or a secure desktop (lock screen or UAC
+    /// prompt) had the input.
+    refusal_explained: bool,
     episode: BlockEpisode,
 }
 
 impl BlockWatch {
     /// Decide the `input_block` value for session `generation` from its count of refused batches
     /// (detector A: stays active after a refusal while `processor_blocked` holds, ending when a
-    /// batch is accepted or after `DETECTOR_A_IDLE_END` with no further refusals), what the system
-    /// shows and whether input is arriving. Also returns the value when a new episode starts.
+    /// batch is accepted, when the lock screen or secure desktop that explained the refusal is
+    /// gone, or, unless the PC is locked, after `DETECTOR_A_IDLE_END` with no further refusals),
+    /// what the system shows and whether input is arriving. Also returns the value when a new
+    /// episode starts.
     #[cfg(test)]
     pub(super) fn decide(
         &mut self,
@@ -1174,15 +1182,28 @@ impl BlockWatch {
                 ..Self::default()
             };
         }
-        if !processor_blocked {
+        let locked = matches!(view.locked, Some(true));
+        // Input refused since the last look counts as refused before the cause went; if refusals go
+        // on, the next look sees them.
+        let cause_gone = self.last_refusal.is_some()
+            && self.refusal_explained
+            && matches!(view.desktop, blocked::InputDesktop::User)
+            && !locked;
+        if !processor_blocked || cause_gone {
             self.last_refusal = None;
         } else if failures > self.failures {
             self.last_refusal = Some(now);
-        } else if self
-            .last_refusal
-            .is_some_and(|at| now.saturating_duration_since(at) >= DETECTOR_A_IDLE_END)
-        {
-            self.last_refusal = None;
+            self.refusal_explained =
+                matches!(view.desktop, blocked::InputDesktop::Secure) || locked;
+        } else {
+            // A PC that stays locked stays blocked, however long the phone is idle.
+            let idle = !locked
+                && self
+                    .last_refusal
+                    .is_some_and(|at| now.saturating_duration_since(at) >= DETECTOR_A_IDLE_END);
+            if idle {
+                self.last_refusal = None;
+            }
         }
         self.failures = failures;
         let refused = self.last_refusal.is_some();
@@ -1335,6 +1356,121 @@ mod tests {
             (2, Some(2)),
             "a new session counts from its own zero"
         );
+    }
+
+    /// VERIFY B: refusals the lock screen or a UAC prompt explains end with it: once the user's
+    /// desktop is back the block clears at the next look, with the phone idle, instead of reading
+    /// "a UAC prompt is up" for up to 30 s.
+    #[test]
+    fn refusals_explained_by_the_lock_screen_or_a_uac_prompt_end_when_it_closes() {
+        let unlocked = SystemView {
+            outranked: false,
+            desktop: blocked::InputDesktop::User,
+            locked: Some(false),
+        };
+        let locked = SystemView {
+            desktop: blocked::InputDesktop::Secure,
+            locked: Some(true),
+            ..unlocked
+        };
+        let uac = SystemView {
+            desktop: blocked::InputDesktop::Secure,
+            ..unlocked
+        };
+        for (cause, view) in [(blocked::LOCKED, locked), (blocked::UAC_PROMPT, uac)] {
+            let mut watch = BlockWatch::default();
+            assert_eq!(watch.decide(1, 3, true, view, true), (cause, Some(cause)));
+            assert_eq!(watch.decide(1, 3, true, view, false), (cause, None));
+            assert_eq!(
+                watch.decide(1, 3, true, unlocked, false),
+                (blocked::FLOWS, None),
+                "cause {cause} gone"
+            );
+        }
+        // A refusal on the user's own desktop has no visible cause to wait for: it keeps detector
+        // A's 30 s.
+        let mut watch = BlockWatch::default();
+        assert_eq!(watch.decide(1, 3, true, unlocked, true), (2, Some(2)));
+        assert_eq!(watch.decide(1, 3, true, unlocked, false), (2, None));
+    }
+
+    /// Input refused in the same second the PC is unlocked or a UAC prompt closes belongs to the
+    /// cause that is gone: it does not turn into "a UAC prompt is up". Refusals that go on there are
+    /// reported at the next look.
+    #[test]
+    fn a_refusal_just_before_its_cause_ends_does_not_outlive_it() {
+        let unlocked = SystemView {
+            outranked: false,
+            desktop: blocked::InputDesktop::User,
+            locked: Some(false),
+        };
+        for (cause, locked) in [(blocked::LOCKED, true), (blocked::UAC_PROMPT, false)] {
+            let refusing = SystemView {
+                desktop: blocked::InputDesktop::Secure,
+                locked: Some(locked),
+                ..unlocked
+            };
+            let mut watch = BlockWatch::default();
+            assert_eq!(
+                watch.decide(1, 3, true, refusing, true),
+                (cause, Some(cause))
+            );
+            assert_eq!(
+                watch.decide(1, 4, true, unlocked, true),
+                (blocked::FLOWS, None),
+                "cause {cause} gone"
+            );
+            assert_eq!(
+                watch.decide(1, 4, true, unlocked, false),
+                (blocked::FLOWS, None)
+            );
+            assert_eq!(watch.decide(1, 5, true, unlocked, true), (2, Some(2)));
+        }
+    }
+
+    /// A locked PC blocks only what Windows refuses: nothing is said while the pointer still moves
+    /// on the lock screen, and from the first refusal the block lasts until the PC is unlocked,
+    /// however long the phone is idle, or takes input again.
+    #[test]
+    fn a_locked_pc_is_reported_only_once_windows_refuses_input() {
+        let secs = Duration::from_secs;
+        let t = Instant::now();
+        for desktop in [blocked::InputDesktop::User, blocked::InputDesktop::Secure] {
+            let locked = SystemView {
+                outranked: false,
+                desktop,
+                locked: Some(true),
+            };
+            let unlocked = SystemView {
+                desktop: blocked::InputDesktop::User,
+                locked: Some(false),
+                ..locked
+            };
+            let mut watch = BlockWatch::default();
+            assert_eq!(watch.decide_at(1, 0, false, locked, true, t), (0, None));
+            assert_eq!(
+                watch.decide_at(1, 2, true, locked, true, t + secs(1)),
+                (3, Some(3))
+            );
+            assert_eq!(
+                watch.decide_at(1, 2, true, locked, false, t + secs(600)),
+                (3, None),
+                "idle while still locked"
+            );
+            assert_eq!(
+                watch.decide_at(1, 2, true, unlocked, false, t + secs(601)),
+                (0, None)
+            );
+            assert_eq!(
+                watch.decide_at(1, 4, true, locked, true, t + secs(700)),
+                (3, Some(3))
+            );
+            assert_eq!(
+                watch.decide_at(1, 4, false, locked, true, t + secs(701)),
+                (0, None),
+                "input goes through again"
+            );
+        }
     }
 
     /// P4: an administrator window in front starts an episode only once input arrives, and it

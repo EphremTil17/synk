@@ -258,7 +258,7 @@ pub(crate) fn init_tray(app: &AppHandle, state: Arc<DaemonState>) -> tauri::Resu
             "open" => show_main_window(app),
             "quit" => {
                 info!("quitting Synk from system tray");
-                app.exit(0);
+                state.exit_with(|| app.exit(0));
             }
             id => {
                 if let Some(toggle) = Toggle::from_menu_id(id) {

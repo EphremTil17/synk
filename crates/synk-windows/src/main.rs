@@ -210,6 +210,7 @@ fn main() {
     let exit_state = Arc::clone(&state);
     let initial_send = args.send.unwrap_or_default();
     let pipe = instance_guard.pipe().to_owned();
+    let hand_off_exiting = Arc::clone(&state.exiting);
 
     let builder = tauri::Builder::default()
         .manage(state)
@@ -253,8 +254,7 @@ fn main() {
 
             let handle = app.handle().clone();
             let hand_off_state = Arc::clone(&daemon_state);
-            let served = single_instance::serve(&pipe, move |request| match request
-            {
+            let on_request = move |request: Request| match request {
                 Request::Show => {
                     let window = handle.clone();
                     let _ = handle.run_on_main_thread(move || tray::show_main_window(&window));
@@ -267,9 +267,12 @@ fn main() {
                 Request::Quit => {
                     info!("received --quit hand-off request; exiting");
                     let app = handle.clone();
-                    let _ = handle.run_on_main_thread(move || app.exit(0));
+                    hand_off_state.exit_with(|| {
+                        let _ = handle.run_on_main_thread(move || app.exit(0));
+                    });
                 }
-            });
+            };
+            let served = single_instance::serve(&pipe, hand_off_exiting, on_request);
             if let Err(err) = served {
                 warn!(error = %err, "could not open the hand-off pipe; later launches cannot reach Synk");
             }

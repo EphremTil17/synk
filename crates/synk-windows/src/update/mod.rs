@@ -105,6 +105,10 @@ mod store {
             Err("No update is available.".to_owned())
         }
 
+        pub(crate) const fn fail_install(&self, _release: &VerifiedRelease) {
+            let _ = self;
+        }
+
         pub(crate) fn run_install(
             &self,
             _data_dir: &Path,

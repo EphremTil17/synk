@@ -734,6 +734,10 @@ async fn the_daemon_binds_its_ports_carries_input_end_to_end_and_stops_cleanly()
     .await;
 
     state.shutdown();
+    assert!(
+        state.exiting.load(Ordering::Acquire),
+        "a launch from now on must start a new Synk"
+    );
     input_thread
         .join()
         .expect("the input thread exits when stopped");
@@ -890,6 +894,7 @@ fn the_network_facts_reach_the_snapshot() {
                         enabled: false,
                         allow: true,
                         profiles: 2,
+                        protocol: crate::firewall::PROTOCOL_ANY,
                     }],
                     on_profiles: 7,
                     block_all_profiles: 0,
@@ -912,7 +917,7 @@ fn the_network_facts_reach_the_snapshot() {
         serde_json::json!({
             "category": "public", "firewall_rule": "disabled",
             "firewall_product": "Example Firewall", "vpn": null, "managed": true, "block_all": false,
-            "fixable": false, "public_networks": ["Cafe Wi-Fi"]
+            "fixable": false, "allowed_on_private": false, "public_networks": ["Cafe Wi-Fi"]
         })
     );
     let before = reads.load(Ordering::Relaxed);
@@ -944,11 +949,13 @@ fn fix_firewall_preserves_public_rules_refuses_public_and_handles_domain() {
             enabled: true,
             allow: true,
             profiles: PUBLIC,
+            protocol: crate::firewall::PROTOCOL_ANY,
         },
         FirewallRule {
             enabled: true,
             allow: false,
             profiles: PRIVATE,
+            protocol: crate::firewall::PROTOCOL_ANY,
         },
     ]));
     let rules_reader = Arc::clone(&rules);
@@ -985,6 +992,7 @@ fn fix_firewall_preserves_public_rules_refuses_public_and_handles_domain() {
                 enabled: true,
                 allow: true,
                 profiles: PROFILE_PRIVATE,
+                protocol: crate::firewall::PROTOCOL_ANY,
             });
             drop(list);
             Elevated::Exited(0)
@@ -1071,6 +1079,7 @@ fn fix_firewall_preserves_public_rules_refuses_public_and_handles_domain() {
                 enabled: true,
                 allow: true,
                 profiles: PROFILE_DOMAIN,
+                protocol: crate::firewall::PROTOCOL_ANY,
             });
             Elevated::Exited(0)
         })
@@ -2943,6 +2952,24 @@ async fn toggling_remote_input_sends_host_notice_4_once_then_0() {
     assert_eq!(h.state.snapshot().input_block, 0);
 }
 
+/// A Synk that is exiting announces itself no more, so no phone dials a PC that is about to go.
+#[test]
+fn an_exiting_synk_sends_no_beacon() {
+    let dir = std::env::temp_dir().join(format!("synk-exit-beacon-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    let state = DaemonState::with_dirs(dir.join("data"), dir.join("downloads")).unwrap();
+    state.input.set_port(41722);
+    assert!(server::build_beacon(&state).is_some());
+    let mut exited = false;
+    state.exit_with(|| {
+        assert!(state.exiting.load(Ordering::Acquire), "set before the exit");
+        assert!(server::build_beacon(&state).is_none());
+        exited = true;
+    });
+    assert!(exited);
+    let _ = fs::remove_dir_all(&dir);
+}
+
 /// AC-34 (TRUTH-7, contract 7): while phone A is live, the PC keeps beaconing; phone B connecting
 /// with features bit 0 clear gets `HostBusy{A's name}` and is closed while A stays untouched; then
 /// B connecting with bit 0 set takes over and A receives `HostBusy{B's name}` + orderly close.
@@ -3130,6 +3157,7 @@ async fn live_session_reports_its_own_network_category_and_public_networks() {
                 enabled: true,
                 allow: true,
                 profiles: PROFILE_PRIVATE_AND_DOMAIN,
+                protocol: crate::firewall::PROTOCOL_ANY,
             });
             Elevated::Exited(0)
         })

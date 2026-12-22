@@ -262,6 +262,10 @@ struct ActiveUpdate {
 }
 
 impl ActiveUpdate {
+    const fn is_installing(&self) -> bool {
+        matches!(self.status, UpdateStatus::Downloading | UpdateStatus::Ready)
+    }
+
     fn view(&self) -> UpdateView {
         UpdateView {
             version: self.version.to_string(),
@@ -300,6 +304,9 @@ pub(crate) struct UpdateManager {
     clock: Arc<dyn Clock>,
     launcher: Arc<dyn InstallerLauncher>,
     state: Mutex<Option<ActiveUpdate>>,
+    /// The highest version dismissed while Synk runs, so a check already fetching cannot offer it
+    /// again. Locked only while `state` is.
+    dismissed: Mutex<Option<SemVer>>,
     last_failed_check_unix: Mutex<Option<u64>>,
     check_in_flight: AtomicBool,
 }
@@ -378,6 +385,7 @@ impl UpdateManager {
             clock,
             launcher,
             state: Mutex::new(None),
+            dismissed: Mutex::new(None),
             last_failed_check_unix: Mutex::new(None),
             check_in_flight: AtomicBool::new(false),
         }
@@ -395,16 +403,26 @@ impl UpdateManager {
     pub(crate) fn should_check_on_open(&self, check_on_open: bool, last_checked_unix: u64) -> bool {
         let now = self.clock.now_unix();
         check_on_open
-            && is_check_due(now, last_checked_unix)
+            && (is_check_due(now, last_checked_unix) || self.details_missing())
             && is_retry_allowed(now, *lock(&self.last_failed_check_unix))
     }
 
+    /// The offered update has no cached release to install (a failed update restored without
+    /// `pending-install.json`): the next check must not wait for the 24 h gate. One that succeeds
+    /// ends this, whether it finds the release or not.
+    fn details_missing(&self) -> bool {
+        lock(&self.state)
+            .as_ref()
+            .is_some_and(|active| active.release.is_none())
+    }
+
     /// Check GitHub once if `policy.check_on_open` is on, >= 24 h elapsed since
-    /// `policy.last_checked_unix`, no retry backoff is active (15 min after a failure), and no
-    /// check is already running.
+    /// `policy.last_checked_unix` (or the offered update's details are missing), no retry backoff
+    /// is active (15 min after a failure), and no check is already running.
     ///
-    /// Records `now` via `record_checked` only after a successful fetch and parse. Returns
-    /// `Ok(true)` if `snapshot_view()` changed.
+    /// Records `now` via `record_checked` only after a successful fetch and parse. A failed update
+    /// without details goes away when that offers nothing newer. Returns `Ok(true)` if
+    /// `snapshot_view()` changed.
     pub(crate) fn check_on_open_if_due(
         &self,
         data_dir: &Path,
@@ -415,7 +433,7 @@ impl UpdateManager {
             return Ok(false);
         }
         let now = self.clock.now_unix();
-        if !is_check_due(now, policy.last_checked_unix) {
+        if !is_check_due(now, policy.last_checked_unix) && !self.details_missing() {
             return Ok(false);
         }
         if !is_retry_allowed(now, *lock(&self.last_failed_check_unix)) {
@@ -430,10 +448,9 @@ impl UpdateManager {
         }
         let _guard = InFlightReset(&self.check_in_flight);
 
-        // Do not clobber an active download or ready state.
         if lock(&self.state)
             .as_ref()
-            .is_some_and(|u| matches!(u.status, UpdateStatus::Downloading | UpdateStatus::Ready))
+            .is_some_and(ActiveUpdate::is_installing)
         {
             return Ok(false);
         }
@@ -469,11 +486,20 @@ impl UpdateManager {
         };
 
         let Some(release) = release else {
-            return Ok(false);
+            let withdrawn = lock(&self.state).take_if(|active| active.release.is_none());
+            return Ok(withdrawn.is_some());
         };
 
         let mut current = lock(&self.state);
+        // Later may have been clicked while the release request was in flight.
+        if lock(&self.dismissed).is_some_and(|version| release.version <= version) {
+            return Ok(false);
+        }
         if let Some(existing) = current.as_mut() {
+            // An install may have started while the release request was in flight.
+            if existing.is_installing() {
+                return Ok(false);
+            }
             if existing.version == release.version {
                 if existing.release.is_none() {
                     existing.notes.clone_from(&release.notes);
@@ -500,12 +526,12 @@ impl UpdateManager {
         let Some(active) = guard.as_ref() else {
             return Ok(false);
         };
-        if matches!(
-            active.status,
-            UpdateStatus::Downloading | UpdateStatus::Ready
-        ) {
+        if active.is_installing() {
             return Err("cannot dismiss an update while it is installing".to_owned());
         }
+        let mut dismissed = lock(&self.dismissed);
+        *dismissed = (*dismissed).max(Some(parsed));
+        drop(dismissed);
         let cleared = if active.version <= parsed {
             *guard = None;
             true
@@ -538,6 +564,17 @@ impl UpdateManager {
         Ok(next)
     }
 
+    /// Show the install of `release` as failed, so Try again can start it again.
+    pub(crate) fn fail_install(&self, release: &VerifiedRelease) {
+        let mut guard = lock(&self.state);
+        if let Some(active) = guard.as_mut() {
+            if active.version == release.version {
+                active.status = UpdateStatus::Failed;
+                active.progress = 0.0;
+            }
+        }
+    }
+
     /// Execute the download, Ed25519 verification, and verified hand-off synchronously.
     /// Intended to be invoked on a blocking worker thread after [`Self::begin_install`].
     pub(crate) fn run_install(
@@ -562,14 +599,7 @@ impl UpdateManager {
         let result = self.download_verify_launch(data_dir, release, &notify, before_lock);
         if let Err(err) = &result {
             warn!(version = %release.version, error = %err, "update install failed");
-            let mut guard = lock(&self.state);
-            if let Some(active) = guard.as_mut() {
-                if active.version == release.version {
-                    active.status = UpdateStatus::Failed;
-                    active.progress = 0.0;
-                }
-            }
-            drop(guard);
+            self.fail_install(release);
             notify();
         } else {
             exit_app();

@@ -41,17 +41,18 @@ function cleanNames(list) {
   return out;
 }
 
-// The network notices to show, in order. While a phone is connected only the Public-network warning shows
-// when the session's own network is Public (nothing else is blocking it). On a Public network the Public
-// warning alone explains what to do, naming `public_networks` while no phone is connected.
-// When Windows Firewall is set to block all incoming connections, block_all replaces the firewall rule notice.
+// While connected, only warn about the session's own Public network.
 export function networkNotices(network, connected = false) {
   if (!network || typeof network !== "object") return [];
   const notices = [];
   const isPublic = network.category === "public";
   const rule = network.firewall_rule;
+  // On Public, block_all describes Public only; when Synk is allowed on another connected network,
+  // or Fix can allow it there, saying the phone can't find or reach this PC would be wrong.
+  const fixElsewhere = isPublic && network.fixable === true;
+  const elsewhere = fixElsewhere || (isPublic && network.allowed_on_private === true);
   if (!connected) {
-    if (network.block_all === true) {
+    if (network.block_all === true && !elsewhere) {
       notices.push({ kind: "block_all" });
     } else if (Object.hasOwn(RULE_TITLES, rule) && !isPublic) {
       notices.push({ kind: "rule", rule, title: RULE_TITLES[rule], fixable: network.fixable === true });
@@ -65,10 +66,21 @@ export function networkNotices(network, connected = false) {
       title: names.length ? `Windows treats ${joinAnd(names)} as Public` : "Windows treats this network as Public",
       body: connected
         ? "Your phone is connected on this Public network. Which network is it?"
-        : rule === "ok"
+        : rule === "ok" && network.block_all !== true
           ? "Synk is allowed here, though shared networks often block devices from seeing each other. Which network is it?"
-          : "That keeps your phone from finding this PC. Which network is it?",
+          : elsewhere
+            ? "Shared networks often block devices from seeing each other. Which network is it?"
+            : "That keeps your phone from finding this PC. Which network is it?",
     });
+    // The rule and block_all describe Public, but Fix targets a different profile.
+    if (!connected && fixElsewhere) {
+      notices.push({
+        kind: "rule",
+        fixable: true,
+        title: "Allow Synk on a Private or Domain network",
+        body: "Fix leaves Public networks unchanged. Windows will ask for an administrator.",
+      });
+    }
   }
   if (!connected) {
     if (typeof network.firewall_product === "string" && network.firewall_product) {
@@ -90,7 +102,7 @@ export function updateBanner(update) {
     case "downloading":
       return { title: ["Downloading Synk ", [update.version]], sub: [[`${percent} %`]], percent, actions: [] };
     case "ready":
-      return { title: ["Synk ", [update.version], " is ready"], sub: ["Synk restarts to finish"], actions: ["install"] };
+      return { title: ["Synk ", [update.version], " is ready"], sub: ["Synk restarts to finish"], actions: [] };
     case "failed":
       return { title: ["Couldn't update to ", [update.version], "."], actions: ["later", "install"] };
     default:

@@ -17,7 +17,8 @@ use windows::core::{Interface, BSTR};
 use windows::Win32::Foundation::{E_INVALIDARG, E_UNEXPECTED, VARIANT_TRUE};
 use windows::Win32::NetworkManagement::WindowsFirewall::{
     INetFwPolicy2, INetFwRule, INetFwRules, NetFwPolicy2, NetFwRule, NET_FW_ACTION_ALLOW,
-    NET_FW_PROFILE2_DOMAIN, NET_FW_PROFILE2_PRIVATE, NET_FW_PROFILE2_PUBLIC, NET_FW_RULE_DIR_IN,
+    NET_FW_IP_PROTOCOL_ANY, NET_FW_IP_PROTOCOL_TCP, NET_FW_IP_PROTOCOL_UDP, NET_FW_PROFILE2_DOMAIN,
+    NET_FW_PROFILE2_PRIVATE, NET_FW_PROFILE2_PUBLIC, NET_FW_RULE_DIR_IN,
 };
 use windows::Win32::System::Com::{
     CoCreateInstance, CoInitializeEx, CoUninitialize, CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED,
@@ -55,6 +56,21 @@ pub(crate) const PROFILE_DOMAIN: i32 = NET_FW_PROFILE2_DOMAIN.0;
 pub(crate) const PROFILE_PRIVATE: i32 = NET_FW_PROFILE2_PRIVATE.0;
 pub(crate) const PROFILE_PUBLIC: i32 = NET_FW_PROFILE2_PUBLIC.0;
 pub(crate) const PROFILE_PRIVATE_AND_DOMAIN: i32 = PROFILE_PRIVATE | PROFILE_DOMAIN;
+
+pub(crate) const PROTOCOL_ANY: i32 = NET_FW_IP_PROTOCOL_ANY.0;
+pub(crate) const PROTOCOL_TCP: i32 = NET_FW_IP_PROTOCOL_TCP.0;
+pub(crate) const PROTOCOL_UDP: i32 = NET_FW_IP_PROTOCOL_UDP.0;
+
+/// True when allow rules of these IP protocols admit all of Synk's traffic between them: TCP for
+/// the control channel, UDP for discovery and input.
+pub(crate) fn admit_synk(protocols: impl IntoIterator<Item = i32>) -> bool {
+    let (mut tcp, mut udp) = (false, false);
+    for protocol in protocols {
+        tcp |= matches!(protocol, PROTOCOL_TCP | PROTOCOL_ANY);
+        udp |= matches!(protocol, PROTOCOL_UDP | PROTOCOL_ANY);
+    }
+    tcp && udp
+}
 
 /// The Windows Firewall profile `fix_firewall_rule` is allowed to configure. Public is never a
 /// target.
@@ -172,6 +188,8 @@ pub(crate) struct PolicyRule {
     pub enabled: bool,
     pub allow: bool,
     pub profiles: i32,
+    /// Its IP protocol number (`NET_FW_IP_PROTOCOL`, 256 for any).
+    pub protocol: i32,
 }
 
 /// Seam over `INetFwPolicy2` / `INetFwRules` so unit tests verify every profile combination
@@ -249,8 +267,9 @@ fn strip_verbatim(path: Vec<u16>) -> Vec<u16> {
 
 /// Apply `action` for `exe` through `policy`.
 ///
-/// - `Allow(target)`: unless an enabled inbound allow rule for `exe` already covers `target`, adds
-///   one for `target` alone, before anything else, so a refused add changes nothing. Then takes
+/// - `Allow(target)`: unless the enabled inbound allow rules for `exe` that cover `target` already
+///   admit its TCP and UDP ([`admit_synk`]), adds one for `target` alone and any protocol, before
+///   anything else, so a refused add changes nothing. Then takes
 ///   `target` out of every enabled inbound Block rule for `exe`, removing a rule left with no
 ///   profile. Public and the other profile keep every rule they had; no allow rule is touched.
 /// - `Remove`: removes every rule belonging to `exe`, leaving all other programs' rules untouched.
@@ -277,7 +296,7 @@ pub(crate) fn apply_action(
                         && own.matches(rule.application_name.as_deref())
                 })
             };
-            if covering(true).next().is_none() {
+            if !admit_synk(covering(true).map(|rule| rule.protocol)) {
                 policy.add_allow(RULE_NAME, exe, profile)?;
             }
             for rule in covering(false) {
@@ -400,6 +419,7 @@ impl FirewallPolicy for ComFirewallPolicy {
                     .Action()
                     .is_ok_and(|action| action == NET_FW_ACTION_ALLOW);
                 let profiles = rule.Profiles().unwrap_or(0);
+                let protocol = rule.Protocol().unwrap_or(0);
                 self.handles.push(rule);
                 out.push(PolicyRule {
                     id,
@@ -409,6 +429,7 @@ impl FirewallPolicy for ComFirewallPolicy {
                     enabled,
                     allow,
                     profiles,
+                    protocol,
                 });
             }
         }
@@ -440,17 +461,26 @@ impl FirewallPolicy for ComFirewallPolicy {
     }
 
     fn add_allow(&mut self, name: &str, exe: &str, profiles: i32) -> windows::core::Result<()> {
-        // SAFETY: creates and configures a fresh `INetFwRule` and adds it to `self.collection`.
-        unsafe {
-            let rule: INetFwRule = CoCreateInstance(&NetFwRule, None, CLSCTX_INPROC_SERVER)?;
-            rule.SetName(&BSTR::from(name))?;
-            rule.SetApplicationName(&BSTR::from(exe))?;
-            rule.SetDirection(NET_FW_RULE_DIR_IN)?;
-            rule.SetAction(NET_FW_ACTION_ALLOW)?;
-            rule.SetProfiles(profiles)?;
-            rule.SetEnabled(VARIANT_TRUE)?;
-            self.collection.Add(&rule)
-        }
+        let rule = allow_rule(name, exe, profiles)?;
+        // SAFETY: valid COM pointers owned by `self` and this call.
+        unsafe { self.collection.Add(&rule) }
+    }
+}
+
+/// An inbound rule, not yet in any policy, that allows `exe` every protocol on `profiles`. Call it
+/// on a thread in COM.
+fn allow_rule(name: &str, exe: &str, profiles: i32) -> windows::core::Result<INetFwRule> {
+    // SAFETY: creates and configures a fresh `INetFwRule`.
+    unsafe {
+        let rule: INetFwRule = CoCreateInstance(&NetFwRule, None, CLSCTX_INPROC_SERVER)?;
+        rule.SetName(&BSTR::from(name))?;
+        rule.SetApplicationName(&BSTR::from(exe))?;
+        rule.SetDirection(NET_FW_RULE_DIR_IN)?;
+        rule.SetAction(NET_FW_ACTION_ALLOW)?;
+        rule.SetProtocol(PROTOCOL_ANY)?;
+        rule.SetProfiles(profiles)?;
+        rule.SetEnabled(VARIANT_TRUE)?;
+        Ok(rule)
     }
 }
 
@@ -623,6 +653,23 @@ mod tests {
         assert_eq!(references(&rule), before);
     }
 
+    /// The rule Fix adds is an enabled inbound allow rule for Synk's exe and every protocol.
+    #[test]
+    fn the_rule_fix_adds_allows_every_protocol() {
+        let _com = Mta::init();
+        let exe = r"C:\Synk\synk-windows.exe";
+        let rule = allow_rule("Synk", exe, NET_FW_PROFILE2_PRIVATE.0).expect("a rule object");
+        // SAFETY: reads a standalone rule object (not added to any policy) on a COM thread.
+        unsafe {
+            assert_eq!(rule.Protocol().unwrap(), PROTOCOL_ANY);
+            assert_eq!(rule.Profiles().unwrap(), NET_FW_PROFILE2_PRIVATE.0);
+            assert_eq!(rule.ApplicationName().unwrap().to_string(), exe);
+            assert_eq!(rule.Direction().unwrap(), NET_FW_RULE_DIR_IN);
+            assert_eq!(rule.Action().unwrap(), NET_FW_ACTION_ALLOW);
+            assert!(rule.Enabled().unwrap().as_bool());
+        }
+    }
+
     fn same_exe(rule_app: Option<&str>, exe: &str) -> bool {
         ExePath::new(exe).matches(rule_app)
     }
@@ -711,6 +758,7 @@ mod tests {
                 enabled: true,
                 allow: true,
                 profiles,
+                protocol: PROTOCOL_ANY,
             });
             Ok(())
         }
@@ -731,6 +779,7 @@ mod tests {
             enabled,
             allow,
             profiles,
+            protocol: PROTOCOL_ANY,
         }
     }
 
@@ -975,6 +1024,33 @@ mod tests {
             String::from_utf16(&strip_verbatim(unc)).unwrap(),
             r"\\pc\share\synk-windows.exe"
         );
+    }
+
+    /// VERIFY H3: a TCP-only allow rule does not stop Fix from adding its own rule, and Windows'
+    /// TCP and UDP pair does.
+    #[test]
+    fn allow_adds_a_rule_unless_the_allow_rules_admit_tcp_and_udp() {
+        let exe = r"C:\Synk\synk-windows.exe";
+        let with = |protocol| PolicyRule {
+            protocol,
+            ..rule("synk-windows.exe", Some(exe), true, true, PROFILE_PRIVATE)
+        };
+        for (existing, adds) in [
+            (vec![with(PROTOCOL_TCP)], true),
+            (vec![with(PROTOCOL_TCP), with(PROTOCOL_UDP)], false),
+        ] {
+            let mut policy = FakePolicy::default();
+            for rule in existing {
+                policy.push(rule);
+            }
+            apply_action(
+                &mut policy,
+                ElevatedAction::Allow(TargetProfile::Private),
+                exe,
+            )
+            .unwrap();
+            assert_eq!(policy.log.contains(&"add_allow"), adds);
+        }
     }
 
     /// AC-42 (R2-3, R2-5): Fix allows only the category it was asked for, adds that allow before it

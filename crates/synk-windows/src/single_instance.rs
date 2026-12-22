@@ -10,6 +10,7 @@ use std::io;
 use std::os::windows::ffi::{OsStrExt, OsStringExt};
 use std::path::{Component, Path, PathBuf, Prefix};
 use std::ptr::{null, null_mut};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -58,6 +59,21 @@ const DELIVER_WAIT: Duration = Duration::from_secs(10);
 /// 0.4.0 serves the same `SYNK1` pipe and drops unknown request kinds without answering, so a
 /// bounded wait lets setup move on to forced termination.
 const QUIT_WAIT: Duration = Duration::from_secs(2);
+
+/// How often a launch asks again while the running Synk answers that it is exiting, or broke off
+/// without an answer.
+const EXITING_RETRY: Duration = Duration::from_millis(100);
+
+/// How long a launch looks for the pipe before it checks again whether a Synk still runs.
+const CONNECT_SLICE: Duration = Duration::from_millis(250);
+
+/// How long a launch goes on asking after a request first broke off: a Synk that ends in the middle
+/// of its answer still holds the mutex for a moment. Longer than its orderly shutdown takes.
+const BROKEN_OFF_WAIT: Duration = Duration::from_secs(3);
+
+/// The answer to a request: taken, or not taken because this Synk is exiting.
+const ACK_TAKEN: u8 = 1;
+const ACK_EXITING: u8 = 2;
 
 /// Every request starts with this, then a kind byte.
 const MAGIC: &[u8; 5] = b"SYNK1";
@@ -347,29 +363,47 @@ impl SingleInstanceGuard {
         wait: Duration,
     ) -> Launch {
         let mutex_name = to_wide_null(mutex_name);
-        // SAFETY: the name is a NUL-terminated UTF-16 string that outlives the call; the attributes are null.
-        let mutex = unsafe { CreateMutexW(null(), 0, mutex_name.as_ptr()) };
-        // SAFETY: reads the calling thread's last error, set by `CreateMutexW`.
-        let last_error = unsafe { GetLastError() };
+        let mut deadline = Instant::now() + wait;
+        let mut broken_off = false;
+        loop {
+            // SAFETY: the name is a NUL-terminated UTF-16 string that outlives the call; the attributes are null.
+            let mutex = unsafe { CreateMutexW(null(), 0, mutex_name.as_ptr()) };
+            // SAFETY: reads the calling thread's last error, set by `CreateMutexW`.
+            let last_error = unsafe { GetLastError() };
 
-        let already_running = last_error == ERROR_ALREADY_EXISTS
-            || (mutex.is_null() && last_error == ERROR_ACCESS_DENIED);
-        if already_running {
+            let already_running = last_error == ERROR_ALREADY_EXISTS
+                || (mutex.is_null() && last_error == ERROR_ACCESS_DENIED);
+            if !already_running {
+                if mutex.is_null() {
+                    return Launch::LockFailed;
+                }
+                return Launch::First(Self {
+                    mutex,
+                    pipe: pipe.to_owned(),
+                });
+            }
             close(mutex);
-            let delivered = request.is_some_and(|request| {
-                user_sid()
-                    .and_then(|me| deliver(pipe, request, wait, &me))
-                    .is_ok()
+            let Some(request) = request else {
+                return Launch::AlreadyRunning { delivered: false };
+            };
+            // No pipe yet (still starting) or no more (ending): nothing was asked, so only the
+            // deadline ends the asking.
+            let answer = user_sid().ok().and_then(|me| {
+                let client = connect(pipe, deadline.min(Instant::now() + CONNECT_SLICE)).ok()?;
+                Some(ask(client, request, deadline, &me))
             });
-            return Launch::AlreadyRunning { delivered };
+            if matches!(answer, Some(Err(_))) && !broken_off {
+                broken_off = true;
+                deadline = deadline.min(Instant::now() + BROKEN_OFF_WAIT);
+            }
+            let delivered = matches!(answer, Some(Ok(ACK_TAKEN)));
+            // The running Synk is exiting, or ended before it answered: wait for it to go, then
+            // start in its place.
+            if delivered || Instant::now() + EXITING_RETRY >= deadline {
+                return Launch::AlreadyRunning { delivered };
+            }
+            std::thread::sleep(EXITING_RETRY);
         }
-        if mutex.is_null() {
-            return Launch::LockFailed;
-        }
-        Launch::First(Self {
-            mutex,
-            pipe: pipe.to_owned(),
-        })
     }
 
     /// The hand-off pipe this instance serves (see [`serve`]).
@@ -560,9 +594,11 @@ fn create_instance(name: &[u16], first: bool, security: &UserOnly) -> io::Result
 }
 
 /// Serve the pipe `name`: each request is acknowledged and handed to `on_request` on a thread of
-/// its own. Fails when the pipe cannot be created (another process already owns the name).
+/// its own, until `exiting` is set; from then on requests are answered as not taken. Fails when
+/// the pipe cannot be created (another process already owns the name).
 pub(crate) fn serve(
     name: &str,
+    exiting: Arc<AtomicBool>,
     on_request: impl Fn(Request) + Send + Sync + 'static,
 ) -> io::Result<()> {
     let wide_name = to_wide_null(name);
@@ -582,10 +618,11 @@ pub(crate) fn serve(
                 let next = create_instance(&wide_name, false, &security);
                 if connected {
                     let on_request = Arc::clone(&on_request);
+                    let exiting = Arc::clone(&exiting);
                     let client = pipe as usize;
                     let spawned = std::thread::Builder::new()
                         .name("synk-hand-off-client".into())
-                        .spawn(move || answer(client as HANDLE, &*on_request));
+                        .spawn(move || answer(client as HANDLE, &exiting, &*on_request));
                     if spawned.is_err() {
                         close(pipe);
                     }
@@ -604,28 +641,36 @@ pub(crate) fn serve(
     spawned.map(drop)
 }
 
-/// Read one request from a connected client, acknowledge it and act on it.
-fn answer(pipe: HANDLE, on_request: &dyn Fn(Request)) {
+/// Read one request from a connected client, acknowledge it and act on it. Once `exiting` is set
+/// the request is answered as not taken, so the launch starts Synk again instead of losing it.
+fn answer(pipe: HANDLE, exiting: &AtomicBool, on_request: &dyn Fn(Request)) {
     let request = Request::decode(|buf| read_exact(pipe, buf)).map(Request::checked);
-    if request.is_some() && write_all(pipe, &[1]).is_ok() {
+    let taken = !exiting.load(Ordering::Acquire);
+    let ack = if taken { ACK_TAKEN } else { ACK_EXITING };
+    if request.is_some() && write_all(pipe, &[ack]).is_ok() {
         // SAFETY: `pipe` is this thread's connected instance.
         unsafe { FlushFileBuffers(pipe) };
     }
     // SAFETY: as above; the instance is closed once and never used again.
     unsafe { DisconnectNamedPipe(pipe) };
     close(pipe);
-    if let Some(request) = request {
-        on_request(request);
-    } else {
-        tracing::debug!("ignored a malformed hand-off request");
+    match request {
+        Some(request) if taken => on_request(request),
+        Some(_) => tracing::debug!("left a hand-off request to the next Synk: this one is exiting"),
+        None => tracing::debug!("ignored a malformed hand-off request"),
     }
 }
 
 /// Hand `request` to the Synk serving `name`, bounding connect, write, and ack read under one
-/// deadline `wait`. Nothing is written unless the pipe is owned and served by the user `me`.
-fn deliver(name: &str, request: &Request, wait: Duration, me: &str) -> io::Result<()> {
+/// deadline `wait`, and return its answer (`ACK_TAKEN` or `ACK_EXITING`). Nothing is written
+/// unless the pipe is owned and served by the user `me`.
+fn deliver(name: &str, request: &Request, wait: Duration, me: &str) -> io::Result<u8> {
     let deadline = Instant::now() + wait;
-    let pipe = connect(name, deadline)?;
+    ask(connect(name, deadline)?, request, deadline, me)
+}
+
+/// [`deliver`] on the connected client handle `pipe`, which this closes.
+fn ask(pipe: HANDLE, request: &Request, deadline: Instant, me: &str) -> io::Result<u8> {
     let event = create_manual_event();
     let sent = event.and_then(|event| {
         let res = pipe_users(pipe)
@@ -643,8 +688,8 @@ fn deliver(name: &str, request: &Request, wait: Duration, me: &str) -> io::Resul
             .and_then(|()| {
                 let mut ack = [0u8];
                 read_exact_until(pipe, &mut ack, event, deadline)?;
-                if ack[0] == 1 {
-                    Ok(())
+                if matches!(ack[0], ACK_TAKEN | ACK_EXITING) {
+                    Ok(ack[0])
                 } else {
                     Err(io::Error::other("the running Synk refused the request"))
                 }
