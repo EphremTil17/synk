@@ -86,6 +86,9 @@ class Outbound(private val app: SynkApp) {
         return Outcome.PENDING
     }
 
+    /** Whether something still waits for a connection. */
+    val waiting: Boolean get() = queue.hasLive()
+
     /** Called when a session is up: sends everything that is still waiting. */
     fun flush() {
         io.execute { synchronized(deliverLock) { deliverQueued() } }

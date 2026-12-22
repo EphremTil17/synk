@@ -70,26 +70,6 @@ object HostFollow {
 
     data class Endpoint(val ip: String, val port: Int)
 
-    /** A pinned PC from the engine's `trusted_hosts`. */
-    data class TrustedHost(val deviceId: String, val deviceName: String, val ip: String)
-
-    /**
-     * Picks the pinned device id for a completed connection to [hostName] at [hostIp], or null
-     * when no trusted host matches unambiguously.
-     */
-    fun resolveLastHostId(
-        trusted: List<TrustedHost>,
-        hostIp: String,
-        hostName: String,
-        preferredId: String? = null,
-    ): String? {
-        if (!preferredId.isNullOrEmpty()) {
-            trusted.firstOrNull { it.deviceId == preferredId }?.let { return it.deviceId }
-        }
-        val matches = trusted.filter { it.ip == hostIp && it.deviceName == hostName && it.deviceId.isNotEmpty() }
-        return matches.singleOrNull()?.deviceId
-    }
-
     /**
      * Where to connect now, or null. Only while the phone [wantsLink] (reconnecting is armed) and
      * is [idle] (not connected, no attempt in flight), at least [MIN_GAP_MS] after the last

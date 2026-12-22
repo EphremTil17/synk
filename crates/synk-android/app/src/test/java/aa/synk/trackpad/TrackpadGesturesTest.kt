@@ -1272,6 +1272,21 @@ class TrackpadGesturesTest {
     }
 
     @Test
+    fun staggeredLiftStillChecksTapSlopBeforeReanchoring() {
+        for ((travel, moveMs) in listOf(3f to 100L, 30f to 100L, 30f to 211L)) {
+            val rig = Rig(2f)
+            rig.down(100f, 100f, 0)
+            rig.countChanged(150f, 100f, 2, inside = true, timeNanos = 20 * ms)
+            rig.countChanged(100f, 100f, 1, inside = true, timeNanos = 60 * ms)
+            rig.move(100f + travel * rig.density, 100f, t = moveMs * ms)
+            val tap = travel == 3f
+            assertEquals(tap, rig.up(maxOf(160L, moveMs + 1)))
+            assertEquals(if (tap) listOf(right, 0) else emptyList<Int>(), rig.masks)
+            assertTrue(rig.steps.isEmpty())
+        }
+    }
+
+    @Test
     fun aStaggeredLiftMovesNoCursorAndStillCoasts() {
         val rig = Rig(2f)
         val lift = flick(rig, 600f) + 8 * ms

@@ -35,6 +35,10 @@ class PendingQueue<T>(
         return live
     }
 
+    /** Whether an item that has not expired is waiting. */
+    @Synchronized
+    fun hasLive(): Boolean = entries.lastOrNull()?.let { it.deadlineMs > nowMs() } == true
+
     /** Discards the expired items and returns how many there were. */
     @Synchronized
     fun purgeExpired(): Int = purgeExpiredLocked()

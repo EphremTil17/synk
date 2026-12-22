@@ -80,6 +80,7 @@ class MainActivity : Activity() {
     private var trackpad: TrackpadScreen.Built? = null
     private var tabBuilt = false
     private var refreshSaveTo: (() -> Unit)? = null
+    private var refreshUpdate: (() -> Unit)? = null
 
     // Debug builds can stand a demo hub in for the engine's (see Demo); release builds never do.
     private var demoHub: TransferHub? = null
@@ -474,6 +475,7 @@ class MainActivity : Activity() {
         navBar.moveTo(tab.ordinal)
         trackpad = null
         refreshSaveTo = null
+        refreshUpdate = null
 
         // The address field outlives the screens: it is moved into each new Devices screen with its
         // text and cursor, and gets focus (and the keyboard) back if it had them.
@@ -512,7 +514,10 @@ class MainActivity : Activity() {
                 updateCrashBanner()
                 syncVisibility()
                 promptUnlock()
-            }.also { refreshSaveTo = it.refreshSaveTo }.view
+            }.also {
+                refreshSaveTo = it.refreshSaveTo
+                refreshUpdate = it.refreshUpdate
+            }.view
         }
 
         val inset = if (tab == Tab.FILES) 0 else SynkTheme.dp(this, SynkTheme.SCREEN_PAD_DP)
@@ -592,7 +597,7 @@ class MainActivity : Activity() {
                     showTab(Tab.TRACKPAD)
                 } else {
                     refreshDevices()
-                    refreshSettings()
+                    refreshUpdate?.invoke()
                 }
                 updateHeaderStatus()
             }
@@ -600,7 +605,7 @@ class MainActivity : Activity() {
             "Disconnected" -> {
                 switchOnConnect = false
                 refreshDevices()
-                refreshSettings()
+                refreshUpdate?.invoke()
                 updateHeaderStatus()
             }
         }
@@ -609,10 +614,6 @@ class MainActivity : Activity() {
     // The address field survives the rebuild (see showTab), so the list refreshes while the user types.
     private fun refreshDevices() {
         if (currentTab == Tab.DEVICES) showTab(Tab.DEVICES)
-    }
-
-    private fun refreshSettings() {
-        if (currentTab == Tab.SETTINGS) showTab(Tab.SETTINGS)
     }
 
     // The dialog always shows the prompt in app.pendingPairing: one that was resolved or replaced

@@ -266,6 +266,9 @@ class TransferBook(
 
     fun hasActive(): Boolean = jobs.any { it.state == TransferState.ACTIVE }
 
+    /** Whether a send or an ask to the PC waits for a connection ([onConnected] sends it). */
+    fun hasWaiting(): Boolean = jobs.any { if (it.outgoing) it.state == TransferState.QUEUED else it.pendingAsk != null }
+
     /**
      * Whether [job] no longer needs what it reads from: a send that is done, or whose shared file
      * is gone. Its grant, held share and cached copy can be let go. A cancelled send keeps them,

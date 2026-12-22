@@ -123,6 +123,33 @@ class PairingRetryTest {
     }
 
     @Test
+    fun anErrorTheUserMustActOnEndsTheRetryAndIsNotAbsorbed() {
+        // Rejected or timed out on the PC (pairing_failed), the PC needs an update (protocol), refused (handshake_rejected).
+        for (code in listOf("pairing_failed", "protocol", "handshake_rejected")) {
+            val rig = Rig()
+            rig.retry.start(pc)
+            rig.ticker.advance(PairingRetry.RETRY_MS)
+            assertFalse("$code in flight must reach the user", rig.retry.onEngineError(code))
+            assertNull(rig.retry.state)
+
+            // The attempt got the PC's code (PairingPrompt cancels the retry), then the user rejected it.
+            rig.retry.start(pc)
+            rig.ticker.advance(PairingRetry.RETRY_MS)
+            rig.retry.cancel()
+            assertFalse("$code after the prompt must reach the user", rig.retry.onEngineError(code))
+        }
+    }
+
+    @Test
+    fun anErrorAfterTheWindowClosedIsAbsorbedBecauseTheUserWasTold() {
+        val rig = Rig()
+        rig.retry.start(pc)
+        rig.ticker.advance(PairingRetry.WINDOW_MS)
+        assertEquals(listOf(pc), rig.expired)
+        assertTrue(rig.retry.onEngineError("pairing_failed"))
+    }
+
+    @Test
     fun aNetworkErrorKeepsRetrying() {
         val rig = Rig()
         rig.retry.start(pc)

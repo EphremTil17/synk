@@ -16,7 +16,8 @@ object SynkNative {
     external fun getSnapshotJson(): String
     external fun waitNextEventJson(): String
 
-    external fun connectHost(ip: String, port: Int, pairingMode: Boolean, userInitiated: Boolean)
+    external fun connectHost(ip: String, port: Int, pairingMode: Boolean, userInitiated: Boolean): Long
+    external fun cancelPairingAttempt(generation: Long)
     external fun respondPairing(approve: Boolean)
     external fun disconnectHost()
     external fun forgetHost(deviceId: String)

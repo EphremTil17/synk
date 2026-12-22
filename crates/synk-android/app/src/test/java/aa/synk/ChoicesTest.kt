@@ -43,7 +43,7 @@ class ChoicesTest {
     }
 
     /** A SharedPreferences kept in a map, enough for [Choices]. */
-    private class MemoryPrefs : SharedPreferences {
+    internal class MemoryPrefs : SharedPreferences {
         val values = mutableMapOf<String, Any?>()
 
         override fun getAll(): MutableMap<String, *> = values

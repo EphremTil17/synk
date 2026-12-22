@@ -25,7 +25,7 @@ object ErrorText {
             "handshake_rejected" -> return NO_LONGER_TRUSTED
             "host_busy" -> return message.ifBlank { "This PC is connected to another phone. Tap Connect to switch." }
             "peer_mismatch" -> "This PC's identity changed, or it is not the PC you paired with. If you reinstalled Synk on the PC, forget it here and pair again."
-            "host_closed" -> "The PC ended the connection (another device connected, or this phone was removed on the PC)."
+            "host_closed" -> "The PC ended the connection (Synk was closed there, or this phone was removed on the PC)."
             "pairing_failed" -> "Pairing failed"
             "protocol" -> "Protocol error"
             "io" -> "Network error"

@@ -53,25 +53,29 @@ class PairingRetry(
 
     /**
      * The attempt in flight failed with engine error [code]. A refusal or a network error tries
-     * again after [RETRY_MS]; anything else needs the user and ends the retry.
+     * again after [RETRY_MS]; anything else needs the user and ends the retry. Returns false when
+     * the user must be told why it ended (not after the window ran out: [onExpired] told them).
      */
-    fun onAttemptEnded(code: String) {
+    fun onAttemptEnded(code: String): Boolean {
         attemptInFlight = false
-        if (target == null) return
-        if (code == "pairing_closed" || code == "io") ticker.post(RETRY_MS, attempt) else stop(keepInFlight = false)
+        if (target == null) return true
+        if (code == "pairing_closed" || code == "io") {
+            ticker.post(RETRY_MS, attempt)
+            return true
+        }
+        stop(keepInFlight = false)
+        return false
     }
 
     /**
-     * Handles an engine `Error` [code] for a retry attempt (active or recently cancelled while in
-     * flight). Returns true when this retry absorbed the error, so the service must neither start a
-     * new retry nor toast it.
+     * Handles an engine `Error` [code] for a retry attempt (active, ended by the window, or
+     * cancelled while in flight). Returns true when this retry absorbed the error, so the service
+     * must neither start a new retry nor toast it; false when the user must be told, as for a
+     * connect they started.
      */
     fun onEngineError(code: String): Boolean {
         if (!ReconnectPolicy.endsConnectAttempt(code)) return false
-        if (attemptInFlight) {
-            onAttemptEnded(code)
-            return true
-        }
+        if (attemptInFlight) return onAttemptEnded(code)
         if (staleInFlight) {
             staleInFlight = false
             return true

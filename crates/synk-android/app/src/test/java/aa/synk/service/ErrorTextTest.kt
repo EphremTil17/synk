@@ -43,7 +43,7 @@ class ErrorTextTest {
     @Test
     fun hostClosedExplainsWhyThePcEndedTheSession() {
         assertEquals(
-            "The PC ended the connection (another device connected, or this phone was removed on the PC). [host_closed]",
+            "The PC ended the connection (Synk was closed there, or this phone was removed on the PC). [host_closed]",
             ErrorText.describe("host_closed", ""),
         )
     }

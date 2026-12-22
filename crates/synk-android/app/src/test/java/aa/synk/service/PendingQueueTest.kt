@@ -34,6 +34,20 @@ class PendingQueueTest {
     }
 
     @Test
+    fun onlyAnItemThatHasNotExpiredIsLive() {
+        val queue = queue()
+        assertFalse(queue.hasLive())
+        queue.offer("a")
+        now += 5_000
+        queue.offer("b")
+        now += 5_000
+        assertTrue("b has 5 s left", queue.hasLive())
+        now += 5_000
+        assertFalse(queue.hasLive())
+        assertEquals("asking discards nothing", emptyList<String>(), discarded)
+    }
+
+    @Test
     fun anItemExpiresAfterTenSecondsAndIsDiscarded() {
         val queue = queue()
         queue.offer("a")

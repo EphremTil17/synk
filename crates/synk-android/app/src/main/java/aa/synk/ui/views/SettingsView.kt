@@ -31,8 +31,11 @@ import java.io.File
 /** The settings screen: toggles, choices and navigation rows in six labelled groups. */
 object SettingsView {
 
-    /** The screen, and [refreshSaveTo] for when the Save to folder changed outside it (the picker). */
-    class Built(val view: View, val refreshSaveTo: () -> Unit)
+    /**
+     * The screen, [refreshSaveTo] for when the Save to folder changed outside it (the picker), and
+     * [refreshUpdate] for when the link changed (the connected PC's version decides the update row).
+     */
+    class Built(val view: View, val refreshSaveTo: () -> Unit, val refreshUpdate: () -> Unit)
 
     /** Quiet attention row shown when the connected PC runs a newer Synk than this app. */
     data class UpdateNotice(val title: String, val subtitle: String, val url: String)
@@ -165,9 +168,15 @@ object SettingsView {
         col.addView(SynkRows.navRow(ctx = ctx, iconRes = R.drawable.ic_lock, title = "Lock Synk now", subtitle = "", onClick = onLockNow))
 
         col.addView(SynkRows.sectionLabel(ctx, "Updates and help"))
-        updateNotice(app.pcIsNewer, app.hostAppVersion)?.let { notice ->
-            col.addView(linkRow(ctx, R.drawable.ic_update, notice.title, notice.subtitle, notice.url, SynkTheme.STATUS_AMBER))
+        val update = LinearLayout(ctx).apply { orientation = LinearLayout.VERTICAL }
+        fun refreshUpdate() {
+            update.removeAllViews()
+            updateNotice(app.pcIsNewer, app.hostAppVersion)?.let { notice ->
+                update.addView(linkRow(ctx, R.drawable.ic_update, notice.title, notice.subtitle, notice.url, SynkTheme.STATUS_AMBER))
+            }
         }
+        refreshUpdate()
+        col.addView(update)
         col.addView(linkRow(ctx, R.drawable.ic_link, "Report a problem", "Opens a short form on GitHub", REPORT_URL))
         col.addView(
             SynkRows.navRow(
@@ -194,7 +203,7 @@ object SettingsView {
         col.addView(SynkRows.row(ctx, R.drawable.ic_synk_mark, "Synk", about.label, iconTint = SynkTheme.TEXT_SECONDARY))
 
         scroll.addView(col)
-        return Built(scroll, ::refreshSaveTo)
+        return Built(scroll, ::refreshSaveTo, ::refreshUpdate)
     }
 
     private fun linkRow(

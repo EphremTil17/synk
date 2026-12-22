@@ -127,6 +127,7 @@ class SynkForegroundService : Service() {
                 mismatchToasted = false
                 app.connect(target.ip, target.port, false, owner = owner, deviceId = app.lastHostId)
             },
+            onNotificationChanged = ::refreshNotification,
         )
         createNotificationChannel()
         try {
@@ -149,7 +150,8 @@ class SynkForegroundService : Service() {
         engineUp = true
         app.serviceWanted = true
 
-        app.onUserConnect = ::onUserConnect
+        app.onStopReconnecting = ::stopReconnecting
+        app.onConnectForSend = ::connectForSend
         app.onHelpChanged = ::refreshNotification
         registerNetworkCallback()
         Thread(::pumpEvents, "synk-events").apply {
@@ -174,7 +176,8 @@ class SynkForegroundService : Service() {
     }
 
     override fun onDestroy() {
-        app.onUserConnect = null
+        app.onStopReconnecting = null
+        app.onConnectForSend = null
         app.onHelpChanged = null
         cancelReconnect()
         networkCallback?.let {
@@ -242,6 +245,7 @@ class SynkForegroundService : Service() {
 
     private fun onEvent(event: JSONObject, token: AttemptToken? = null) {
         val fields = JsonFields(event)
+        if (!app.acceptsEvent(fields)) return
         val type = fields.string("type")
         if (type == "Connected" && token != null && app.attempts.onConnected(token) == null) return
         if (type == "Disconnected" && token != null && app.attempts.current != null && app.attempts.current != token && app.connectedHost == null) return
@@ -252,7 +256,7 @@ class SynkForegroundService : Service() {
                 val host = event.optString("host_name", "Windows PC")
                 val hostIp = event.optString("host_ip")
                 app.connectedHost = host
-                app.onConnected(hostIp, host)
+                app.onConnected(hostIp, host, event.optString("host_id"))
                 auto.onConnected(app.lastHostId, hostIp)
                 app.pairingRetry.cancel()
                 app.detectWatch.onConnected()
@@ -306,22 +310,10 @@ class SynkForegroundService : Service() {
                     when (val owner = app.attempts.onError(token, code)) {
                         null -> {}
                         AttemptOwner.PAIRING_RETRY -> {
-                            app.pairingRetry.onEngineError(code)
-                            if (!connected && app.pairingRetry.state != null) {
-                                app.detectWatch.onAttemptFailed(network = code == "io")
-                            }
+                            onPairingRetryError(code, message, connected)
+                            app.onPairingRetryEnded()
                         }
-                        AttemptOwner.USER_CONNECT -> {
-                            if (!connected) app.detectWatch.onAttemptFailed(network = code == "io")
-                            if (code == "pairing_closed") {
-                                startPairingRetry()
-                                if (ReconnectPolicy.shouldToast(code, automaticAttempt = false, shownAsHelp = app.connectHelp is ConnectHelp.PairingClosed)) {
-                                    toastError(code, message)
-                                }
-                            } else if (ReconnectPolicy.shouldToast(code, automaticAttempt = false)) {
-                                toastError(code, message)
-                            }
-                        }
+                        AttemptOwner.USER_CONNECT -> onUserAttemptFailed(code, message, connected)
                         AttemptOwner.BEACON_FOLLOW, AttemptOwner.AUTO_RECONNECT, AttemptOwner.CONNECT_FOR_SEND -> {
                             val failure = auto.onAttemptFailed(owner, code, message, app.attemptTargetId ?: app.lastHostId, app.attemptAddress?.first)
                             if (failure.hostStatusChanged) app.announce(SynkApp.HOST_STATUS_CHANGED)
@@ -330,20 +322,8 @@ class SynkForegroundService : Service() {
                             refreshNotification()
                         }
                     }
-                } else if (app.pairingRetry.onEngineError(code)) {
-                    if (!connected && app.pairingRetry.state != null) {
-                        app.detectWatch.onAttemptFailed(network = code == "io")
-                    }
                 } else {
-                    if (!connected) app.detectWatch.onAttemptFailed(network = code == "io")
-                    if (code == "pairing_closed") {
-                        startPairingRetry()
-                        if (ReconnectPolicy.shouldToast(code, automaticAttempt = false, shownAsHelp = app.connectHelp is ConnectHelp.PairingClosed)) {
-                            toastError(code, message)
-                        }
-                    } else if (ReconnectPolicy.shouldToast(code, automaticAttempt = false)) {
-                        toastError(code, message)
-                    }
+                    onPairingRetryError(code, message, connected)
                 }
             }
         }
@@ -353,6 +333,28 @@ class SynkForegroundService : Service() {
             listener(event)
         } else when (event.optString("type")) {
             "HostsChanged", "Connected", "Disconnected" -> app.uiStale = true
+        }
+    }
+
+    // The pairing retry absorbs an error it retries or one of an attempt it already ended; any
+    // other is told as for the user's own connect.
+    private fun onPairingRetryError(code: String, message: String, connected: Boolean) {
+        if (!app.pairingRetry.onEngineError(code)) {
+            onUserAttemptFailed(code, message, connected)
+        } else if (!connected && app.pairingRetry.state != null) {
+            app.detectWatch.onAttemptFailed(network = code == "io")
+        }
+    }
+
+    private fun onUserAttemptFailed(code: String, message: String, connected: Boolean) {
+        if (!connected) app.detectWatch.onAttemptFailed(network = code == "io")
+        if (code == "pairing_closed") {
+            startPairingRetry()
+            if (ReconnectPolicy.shouldToast(code, automaticAttempt = false, shownAsHelp = app.connectHelp is ConnectHelp.PairingClosed)) {
+                toastError(code, message)
+            }
+        } else if (ReconnectPolicy.shouldToast(code, automaticAttempt = false)) {
+            toastError(code, message)
         }
     }
 
@@ -382,6 +384,8 @@ class SynkForegroundService : Service() {
         }
     }
 
+    private fun idleForReconnect(): Boolean = app.connectedHost == null && !app.attempts.inFlight && app.pairingRetry.state == null
+
     private fun onHostsChanged() {
         val seen = discovered()
         val targetId = app.lastHostId
@@ -392,7 +396,7 @@ class SynkForegroundService : Service() {
         }
         seenEndpoints = seen.associate { it.deviceId to (it.ip to it.port) }
         app.detectWatch.onHosts(seen.size, targetBeacon)
-        if (auto.onHosts(seen, idle = app.connectedHost == null && !app.attempts.inFlight && app.pairingRetry.state == null)) {
+        if (auto.onHosts(seen, idleForReconnect())) {
             app.announce(SynkApp.HOST_STATUS_CHANGED)
         }
     }
@@ -402,7 +406,8 @@ class SynkForegroundService : Service() {
         if (delayMs == null) return
         val task = Runnable {
             reconnect = null
-            auto.attempt(AttemptOwner.AUTO_RECONNECT)
+            auto.retry(discovered(), idleForReconnect())
+            refreshNotification()
         }
         reconnect = task
         main.postDelayed(task, delayMs)
@@ -413,10 +418,10 @@ class SynkForegroundService : Service() {
         reconnect = null
     }
 
-    // The user started a connect: drop the automatic one so it cannot replace theirs. Reconnecting
-    // stays off until the next successful connection. Runs inline on the main thread so the policy
-    // is disarmed before the connect starts; any other thread posts.
-    private fun onUserConnect() {
+    // The user started a connect (drop the automatic one so it cannot replace theirs) or forgot the
+    // last PC. Reconnecting stays off until the next successful connection. Runs inline on the main
+    // thread, so no timer or engine event comes between that connect and this; any other thread posts.
+    private fun stopReconnecting() {
         if (Looper.myLooper() == Looper.getMainLooper()) {
             dropAutomaticReconnect()
         } else {
@@ -431,11 +436,10 @@ class SynkForegroundService : Service() {
     }
 
     // Something is waiting in Outbound: connect now instead of after the backoff, even if an
-    // earlier failure had stopped the automatic reconnect. Nothing happens while an attempt or a
-    // session is already there.
+    // earlier failure had stopped the automatic reconnect. Nothing happens while an attempt, a
+    // pairing retry or a session is already there; it is called again when a pairing retry ends without one.
     private fun connectForSend() {
-        if (app.connectedHost != null || app.attempts.inFlight) return
-        auto.connectForSend()
+        auto.connectForSend(idleForReconnect())
         refreshNotification()
     }
 
@@ -446,7 +450,7 @@ class SynkForegroundService : Service() {
                 main.post {
                     app.detectWatch.refresh()
                     refreshNotification()
-                    if (app.connectedHost == null && !app.attempts.inFlight && app.pairingRetry.state == null) {
+                    if (idleForReconnect()) {
                         auto.onNetworkAvailable()
                     }
                 }

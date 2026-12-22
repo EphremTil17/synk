@@ -267,6 +267,13 @@ class TrackpadGestures(
             resetRemainders()
             return
         }
+        if (!slopped && distanceSq(x, y, originX, originY) > slopSq) {
+            slopped = true
+            if (dragging && !dragMoved) {
+                dragMoved = true
+                dragListener.dragChanged(true)
+            }
+        }
         if (count < 2 && countDropNanos != NO_TIME) {
             if (eventTimeNanos - countDropNanos < SCROLL_LIFT_MS * NS_PER_MS) return
             countDropNanos = NO_TIME
@@ -278,14 +285,6 @@ class TrackpadGestures(
         val dy = y - anchorY
         anchorX = x
         anchorY = y
-
-        if (!slopped && distanceSq(x, y, originX, originY) > slopSq) {
-            slopped = true
-            if (dragging && !dragMoved) {
-                dragMoved = true
-                dragListener.dragChanged(true)
-            }
-        }
 
         if (count >= 2 && !dragging) {
             twoFingers(x, y, dx, dy, span, eventTimeNanos)

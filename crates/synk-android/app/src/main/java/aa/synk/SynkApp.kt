@@ -14,7 +14,6 @@ import aa.synk.service.DetectWatch
 import aa.synk.service.ErrorText
 import aa.synk.service.EventFields
 import aa.synk.service.HandlerTicker
-import aa.synk.service.HostFollow
 import aa.synk.service.HostStatus
 import aa.synk.service.HotspotSettings
 import aa.synk.service.JsonFields
@@ -95,10 +94,15 @@ class SynkApp : Application() {
 
     /**
      * Set by the foreground service: called when the user starts a connect, so a pending
-     * automatic reconnect is cancelled and cannot replace the user's attempt.
+     * automatic reconnect is cancelled and cannot replace the user's attempt, and when the last PC
+     * is forgotten, so nothing keeps looking for it.
      */
     @Volatile
-    var onUserConnect: (() -> Unit)? = null
+    var onStopReconnecting: (() -> Unit)? = null
+
+    /** Set by the foreground service: called when something waits to be sent and pairing no longer holds it up. */
+    @Volatile
+    var onConnectForSend: (() -> Unit)? = null
 
     /** Set by the foreground service: called when [connectHelp] changes so the notification stays truthful. */
     @Volatile
@@ -207,13 +211,11 @@ class SynkApp : Application() {
         get() = AccelPreset.entries.firstOrNull { it.name == prefs.getString("pointer_accel_preset", null) } ?: AccelPreset.BALANCED
         set(value) = prefs.edit().putString("pointer_accel_preset", value.name).apply()
 
-    var lastHostIp: String?
+    val lastHostIp: String?
         get() = prefs.getString("last_host_ip", null)
-        private set(value) = prefs.edit().putString("last_host_ip", value).apply()
 
-    var lastHostPort: Int
+    val lastHostPort: Int
         get() = prefs.getInt("last_host_port", 41721)
-        private set(value) = prefs.edit().putInt("last_host_port", value).apply()
 
     /** Whether the foreground service was started and has not given up since; read after a reboot. */
     var serviceWanted: Boolean
@@ -221,14 +223,12 @@ class SynkApp : Application() {
         set(value) = prefs.edit().putBoolean("service_wanted", value).apply()
 
     /** Device id of the PC connected last, so it can be followed to a new address. */
-    var lastHostId: String?
+    val lastHostId: String?
         get() = prefs.getString("last_host_id", null)
-        private set(value) = prefs.edit { putString("last_host_id", value) }
 
     /** Name of the PC connected last, shown while reconnecting to it. */
-    var lastHostName: String?
+    val lastHostName: String?
         get() = prefs.getString("last_host_name", null)
-        private set(value) = prefs.edit { putString("last_host_name", value) }
 
     // Where the last connect() was aimed; becomes the last host once the connection is up.
     private var attemptIp: String? = null
@@ -236,8 +236,14 @@ class SynkApp : Application() {
     private var attemptDeviceId: String? = null
 
     // The JNI connect [connect] calls; a JVM test replaces it to read the flags without the native library.
-    internal var nativeConnect: (ip: String, port: Int, pairingMode: Boolean, userInitiated: Boolean) -> Unit =
+    internal var nativeConnect: (ip: String, port: Int, pairingMode: Boolean, userInitiated: Boolean) -> Long =
         { ip, port, pairingMode, userInitiated -> SynkNative.connectHost(ip, port, pairingMode, userInitiated) }
+
+    // Whether something waits to be sent to the last PC, which is still paired; replaced in JVM tests.
+    internal var sendWaiting: () -> Boolean = { (outbound.waiting || hub.waiting) && lastHostIsPaired() }
+
+    internal var nativeCancelRetry: (Long) -> Unit = { SynkNative.cancelPairingAttempt(it) }
+    private var generation: Long? = null
 
     /** Whether the last connect() asked to pair. */
     var attemptPairing: Boolean = false
@@ -263,7 +269,10 @@ class SynkApp : Application() {
             ticker,
             connect = { connect(it.ip, it.port, pairingMode = true, owner = AttemptOwner.PAIRING_RETRY) },
             onChange = ::helpChanged,
-            onExpired = { Toast.makeText(this, ErrorText.notPaired(it.pcName), Toast.LENGTH_LONG).show() },
+            onExpired = {
+                Toast.makeText(this, ErrorText.notPaired(it.pcName), Toast.LENGTH_LONG).show()
+                onPairingRetryEnded()
+            },
         )
         networkProbe = NetworkProbe(this)
         detectWatch = DetectWatch(ticker, networkProbe::facts, ::helpChanged)
@@ -322,7 +331,8 @@ class SynkApp : Application() {
     /**
      * Starts a connection to a PC and remembers it as the reconnect target once connected.
      * A [AttemptOwner.USER_CONNECT] connect (the default) also cancels any pending automatic
-     * reconnect and pairing retry.
+     * reconnect and pairing retry. One that the engine refuses to start (an address it can't use)
+     * leaves the session that is up and its reconnecting as they are.
      */
     fun connect(
         ip: String,
@@ -332,53 +342,54 @@ class SynkApp : Application() {
         deviceId: String? = null,
     ): AttemptToken? {
         if (!ensureEngine()) return null
-        if (owner == AttemptOwner.USER_CONNECT) {
-            onUserConnect?.invoke()
-            pairingRetry.cancel()
-        }
+        if (owner == AttemptOwner.USER_CONNECT) pairingRetry.cancel()
         attemptIp = ip
         attemptPort = port
         attemptDeviceId = deviceId
         attemptPairing = pairingMode
         detectWatch.onAttemptStarted()
-        return attempts.start(owner, ip, port, pairingMode, nativeConnect)
+        return attempts.start(owner, ip, port, pairingMode) { address, portNumber, pairing, userInitiated ->
+            val started = nativeConnect(address, portNumber, pairing, userInitiated)
+            generation = started
+            if (owner == AttemptOwner.USER_CONNECT && (started != 0L || connectedHost == null)) onStopReconnecting?.invoke()
+        }
     }
 
     /** Called by the service when the engine reports a connection to [hostName] at [hostIp]. */
-    fun onConnected(hostIp: String, hostName: String) {
-        val preferredId = attemptDeviceId
+    fun onConnected(hostIp: String, hostName: String, hostId: String) {
         attemptDeviceId = null
         attemptPairing = false
-        lastHostName = hostName.takeIf { it.isNotBlank() }
-        attemptIp?.let {
-            lastHostIp = it
-            lastHostPort = attemptPort
+        prefs.edit {
+            putString("last_host_id", hostId.takeIf { it.isNotBlank() })
+            putString("last_host_name", hostName.takeIf { it.isNotBlank() })
+            putString("last_host_ip", hostIp.ifBlank { attemptIp })
+            putInt("last_host_port", attemptPort)
         }
-        val trusted = try {
-            JSONObject(SynkNative.getSnapshotJson()).optJSONArray("trusted_hosts")
-        } catch (_: JSONException) {
-            null
-        }
-        val hosts = if (trusted != null) {
-            (0 until trusted.length()).mapNotNull { trusted.optJSONObject(it) }.map {
-                HostFollow.TrustedHost(
-                    deviceId = it.optString("device_id"),
-                    deviceName = it.optString("device_name"),
-                    ip = it.optString("ip"),
-                )
-            }
-        } else {
-            emptyList()
-        }
-        lastHostId = HostFollow.resolveLastHostId(hosts, hostIp, hostName, preferredId)
     }
 
     /** Stops the quiet pairing retry (the user cancelled it). */
     fun cancelPairingRetry() {
-        attemptPairing = false
-        if (attempts.isInFlight(AttemptOwner.PAIRING_RETRY)) attempts.clear()
+        if (attempts.isInFlight(AttemptOwner.PAIRING_RETRY)) {
+            attemptPairing = false
+            attempts.clear()
+            generation?.let(nativeCancelRetry)
+            generation = null
+        }
         pairingRetry.cancel(swallowInFlight = true)
+        onPairingRetryEnded()
     }
+
+    /**
+     * The quiet pairing retry, or an attempt of it, ended without a connection. Once nothing of it
+     * is left, what was shared meanwhile and still waits is sent through a connect to the last PC.
+     */
+    fun onPairingRetryEnded() {
+        if (connectedHost != null || attempts.inFlight || pairingRetry.state != null) return
+        if (sendWaiting()) onConnectForSend?.invoke()
+    }
+
+    /** Whether the service handles engine [event]: one without a `generation`, or from the latest connect(). */
+    internal fun acceptsEvent(event: EventFields): Boolean = event.long("generation").let { it == null || it == generation }
 
     internal fun consumeAttemptPairing(): Boolean = attemptPairing.also { attemptPairing = false }
 
@@ -551,6 +562,7 @@ class SynkApp : Application() {
         }
         attemptIp = null
         attemptDeviceId = null
+        onStopReconnecting?.invoke()
     }
 
     fun markUnlocked() {

@@ -80,6 +80,7 @@ class TransferBookTest {
         now += 3 * 24 * 3600 * 1000L
         assertEquals(TransferState.QUEUED, row(job.id).state)
         assertTrue(engine.sent.isEmpty())
+        assertTrue(book.hasWaiting())
 
         connect()
         assertEquals(listOf("a.pdf"), engine.sent.map { it.name })
@@ -88,6 +89,7 @@ class TransferBookTest {
         assertNull(row(job.id).reason)
         book.onStatus(false, 100L, "active", "", false, "")
         assertEquals(TransferState.ACTIVE, row(job.id).state)
+        assertFalse(book.hasWaiting())
         book.onProgress(false, 100L, 400L, 2_000L)
         assertEquals(400L, row(job.id).doneBytes)
         assertEquals(2_000L, row(job.id).bytesPerSec)

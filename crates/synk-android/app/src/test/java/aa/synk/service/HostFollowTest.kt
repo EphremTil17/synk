@@ -68,50 +68,6 @@ class HostFollowTest {
     }
 
     @Test
-    fun ac7TwoPairedPcsSharingAnIpFollowOnlyTheLastConnectedDeviceId() {
-        val pc2 = HostFollow.TrustedHost("pc-2", "Office PC", "192.168.1.10")
-        val pc1 = HostFollow.TrustedHost("pc-1", "Home PC", "192.168.1.10")
-        // PC-2 appears first in the trust list with the same IP as PC-1.
-        val lastId = HostFollow.resolveLastHostId(
-            trusted = listOf(pc2, pc1),
-            hostIp = "192.168.1.10",
-            hostName = "Home PC",
-        )
-        assertEquals("pc-1", lastId)
-
-        // PC-2 announces the same IP: beacon follow triggers nothing.
-        val pc2Beacon = Seen("pc-2", "192.168.1.10", 41721, trusted = true, compatible = true, name = "Office PC")
-        assertNull(HostFollow.target(lastId, listOf(pc2Beacon), wantsLink = true, idle = true, nowMs = 10_000, lastTriggerMs = null))
-
-        // PC-1 announces (at the same IP or a new IP): beacon follow connects only to PC-1.
-        val pc1Beacon = Seen("pc-1", "192.168.1.10", 41721, trusted = true, compatible = true, name = "Home PC")
-        assertEquals(
-            Endpoint("192.168.1.10", 41721),
-            HostFollow.target(lastId, listOf(pc1Beacon), wantsLink = true, idle = true, nowMs = 10_000, lastTriggerMs = null),
-        )
-    }
-
-    @Test
-    fun resolveLastHostIdUsesPreferredIdAndClearsWhenUnmatchedOrAmbiguous() {
-        val pc2 = HostFollow.TrustedHost("pc-2", "DESKTOP", "192.168.1.10")
-        val pc1 = HostFollow.TrustedHost("pc-1", "DESKTOP", "192.168.1.10")
-
-        // When two paired PCs share both IP and name, a known target device id disambiguates them.
-        assertEquals(
-            "pc-1",
-            HostFollow.resolveLastHostId(listOf(pc2, pc1), "192.168.1.10", "DESKTOP", preferredId = "pc-1"),
-        )
-        // Without a preferred id, an ambiguous (ip, name) pair clears lastHostId rather than guessing.
-        assertNull(
-            HostFollow.resolveLastHostId(listOf(pc2, pc1), "192.168.1.10", "DESKTOP"),
-        )
-        // When nothing matches, returns null so any stale previous lastHostId is cleared.
-        assertNull(
-            HostFollow.resolveLastHostId(listOf(pc2), "10.0.0.5", "Other PC"),
-        )
-    }
-
-    @Test
     fun ac1ForgedBeaconFailingPeerMismatchIsSilentKeepsArmedAndBlocksForFiveMinutes() {
         var now = 0L
         val policy = ReconnectPolicy { now }

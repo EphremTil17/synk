@@ -145,7 +145,7 @@ class EngineJsonTest {
     }
 
     /** Minimal RFC 8259 parser so JVM tests exercise exact Rust JSON text without `org.json`. */
-    private class TestJson private constructor(private val map: Map<String, Any?>) : EventFields {
+    internal class TestJson private constructor(private val map: Map<String, Any?>) : EventFields {
 
         override fun string(name: String): String = map[name] as? String ?: ""
 
@@ -153,6 +153,8 @@ class EngineJsonTest {
             (map[name] as? Number)?.toInt() ?: fallback
 
         override fun bool(name: String): Boolean = map[name] as? Boolean ?: false
+
+        override fun long(name: String): Long? = (map[name] as? Number)?.toLong()
 
         companion object {
             fun parse(raw: String): EventFields {

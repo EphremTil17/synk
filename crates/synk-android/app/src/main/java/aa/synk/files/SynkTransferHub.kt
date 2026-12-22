@@ -266,6 +266,9 @@ class SynkTransferHub(private val app: SynkApp) : TransferHub {
             if (app.engineRunning) SynkNative.setFilesReceive(value)
         }
 
+    /** Whether a send or an ask to the PC waits for a connection. */
+    val waiting: Boolean get() = book.hasWaiting()
+
     /** The service saw a session start. */
     fun onConnected(host: String) {
         app.prefs.edit().putString(PREF_LAST_PEER, host).apply()
