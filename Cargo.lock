@@ -3152,7 +3152,7 @@ dependencies = [
 
 [[package]]
 name = "synk-bench"
-version = "0.5.1"
+version = "0.6.0"
 dependencies = [
  "synk-core",
  "windows-sys 0.61.2",
@@ -3160,7 +3160,7 @@ dependencies = [
 
 [[package]]
 name = "synk-core"
-version = "0.5.1"
+version = "0.6.0"
 dependencies = [
  "blake3",
  "hex",
@@ -3182,7 +3182,7 @@ dependencies = [
 
 [[package]]
 name = "synk-ffi"
-version = "0.5.1"
+version = "0.6.0"
 dependencies = [
  "jni",
  "libc",
@@ -3198,7 +3198,7 @@ dependencies = [
 
 [[package]]
 name = "synk-helper"
-version = "0.5.1"
+version = "0.6.0"
 dependencies = [
  "tauri-winres",
  "windows-sys 0.61.2",
@@ -3206,7 +3206,7 @@ dependencies = [
 
 [[package]]
 name = "synk-windows"
-version = "0.5.1"
+version = "0.6.0"
 dependencies = [
  "image",
  "ring",
