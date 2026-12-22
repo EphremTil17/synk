@@ -7,20 +7,18 @@ multi-ecosystem-groups:
   dependencies:
     schedule:
       interval: monthly
+    commit-message:
+      prefix: build
 updates:
   - package-ecosystem: github-actions
     directory: /
     patterns: ["*"]
     multi-ecosystem-group: dependencies
-    commit-message:
-      prefix: build
 
   - package-ecosystem: cargo
     directory: /
     patterns: ["*"]
     multi-ecosystem-group: dependencies
-    commit-message:
-      prefix: build
     ignore:
       - dependency-name: "*"
         update-types: ["version-update:semver-major"]
@@ -36,8 +34,6 @@ updates:
     directory: /crates/synk-android
     patterns: ["*"]
     multi-ecosystem-group: dependencies
-    commit-message:
-      prefix: build
     ignore:
       - dependency-name: "*"
         update-types: ["version-update:semver-major"]
