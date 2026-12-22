@@ -145,9 +145,37 @@ export function peerStatusText(peer, active, nowMs = Date.now()) {
   return "Paired";
 }
 
-const ADMIN_HELPER_STATES = new Set(["off", "on", "working", "failed"]);
+// The line under the title and the small button (or none) of the admin helper row, by `admin_helper`.
+const ADMIN_HELPER = {
+  working: { line: "Waiting for administrator approval…" },
+  off: { line: "Adds a small helper service. Asks for administrator approval." },
+  failed: { line: "The helper is installed but did not answer.", button: "Repair helper" },
+  outdated: { line: "An update for the helper is ready. It asks for administrator approval.", button: "Update helper" },
+  on: { line: "Your phone can control administrator windows and UAC prompts." },
+};
 
-// The admin helper switch and notice action appear only when the daemon reports an admin_helper state.
-export function hasAdminHelper(snapshot) {
-  return typeof snapshot?.admin_helper === "string" && ADMIN_HELPER_STATES.has(snapshot.admin_helper);
+// The admin helper row, or null when the daemon reports no known admin_helper state (a Store build). While an
+// administrator step runs the switch shows what was asked for and does not react.
+export function adminHelperRow(snapshot) {
+  const state = snapshot?.admin_helper;
+  if (typeof state !== "string" || !Object.hasOwn(ADMIN_HELPER, state)) return null;
+  const { line, button = "" } = ADMIN_HELPER[state];
+  const busy = state === "working";
+  return {
+    on: busy ? snapshot.admin_helper_turning_on === true : state !== "off",
+    busy,
+    failed: state === "failed",
+    line,
+    button,
+  };
+}
+
+// The blocked-input notice offers the helper where turning it on, repairing or updating it can help: not while
+// it works, and not for a locked PC or remote input that is off.
+export function offersAdminHelper(snapshot) {
+  return (
+    ["off", "failed", "outdated"].includes(snapshot?.admin_helper) &&
+    snapshot.input_block !== 3 &&
+    snapshot.input_block !== 4
+  );
 }

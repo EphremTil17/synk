@@ -3197,6 +3197,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "synk-helper"
+version = "0.5.1"
+dependencies = [
+ "tauri-winres",
+ "windows-sys 0.61.2",
+]
+
+[[package]]
 name = "synk-windows"
 version = "0.5.1"
 dependencies = [
@@ -3206,6 +3214,7 @@ dependencies = [
  "serde",
  "serde_json",
  "synk-core",
+ "synk-helper",
  "tauri",
  "tauri-build",
  "tokio",

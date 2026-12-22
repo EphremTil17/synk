@@ -3,16 +3,9 @@
 //! refuses input, 4 remote input is off), decided once a second from what the daemon can see, with one notice per
 //! episode.
 
-use std::ptr::null_mut;
-
-use windows_sys::Win32::Foundation::{GetLastError, ERROR_ACCESS_DENIED};
-use windows_sys::Win32::System::RemoteDesktop::{
-    WTSFreeMemory, WTSQuerySessionInformationW, WTSSessionInfoEx, WTSINFOEXW,
-    WTS_CURRENT_SERVER_HANDLE, WTS_CURRENT_SESSION, WTS_SESSIONSTATE_LOCK, WTS_SESSIONSTATE_UNLOCK,
-};
-use windows_sys::Win32::System::StationsAndDesktops::{
-    CloseDesktop, GetUserObjectInformationW, OpenInputDesktop, DESKTOP_READOBJECTS, UOI_NAME,
-};
+use synk_helper::desktop::{self, session_locked};
+use windows_sys::Win32::Foundation::ERROR_ACCESS_DENIED;
+use windows_sys::Win32::System::StationsAndDesktops::DESKTOP_READOBJECTS;
 
 use super::foreground::{foreground_window, window_outranks_synk, ForegroundWatch};
 
@@ -149,71 +142,17 @@ impl SystemLook {
 
 /// Which desktop receives input. A desktop Synk is not allowed to open is a secure one.
 pub(crate) fn input_desktop() -> InputDesktop {
-    // SAFETY: a plain call; a null handle is handled below.
-    let desktop = unsafe { OpenInputDesktop(0, 0, DESKTOP_READOBJECTS) };
-    if desktop.is_null() {
-        // SAFETY: reads the calling thread's last error.
-        return if unsafe { GetLastError() } == ERROR_ACCESS_DENIED {
-            InputDesktop::Secure
-        } else {
-            InputDesktop::Unknown
-        };
-    }
-    let mut name = [0u16; 64];
-    let mut needed = 0u32;
-    // SAFETY: the pointer and byte size describe `name`; `needed` is a valid out-pointer.
-    let named = unsafe {
-        GetUserObjectInformationW(
-            desktop,
-            UOI_NAME,
-            name.as_mut_ptr().cast(),
-            size_of_val(&name).try_into().unwrap_or(0),
-            &raw mut needed,
-        )
-    } != 0;
-    // SAFETY: `desktop` was opened above and is closed once.
-    unsafe { CloseDesktop(desktop) };
-    if !named {
-        return InputDesktop::Unknown;
-    }
-    let len = name.iter().position(|&c| c == 0).unwrap_or(name.len());
-    if String::from_utf16_lossy(&name[..len]).eq_ignore_ascii_case("Default") {
-        InputDesktop::User
-    } else {
-        InputDesktop::Secure
-    }
-}
-
-/// Whether this session is locked (`WTSINFOEX_LEVEL1_W.SessionFlags`); `None` when not known.
-pub(crate) fn session_locked() -> Option<bool> {
-    let mut buffer: *mut u16 = null_mut();
-    let mut bytes = 0u32;
-    // SAFETY: both out-pointers are valid; on success the buffer is freed below.
-    let queried = unsafe {
-        WTSQuerySessionInformationW(
-            WTS_CURRENT_SERVER_HANDLE,
-            WTS_CURRENT_SESSION,
-            WTSSessionInfoEx,
-            &raw mut buffer,
-            &raw mut bytes,
-        )
-    } != 0;
-    if !queried || buffer.is_null() {
-        return None;
-    }
-    let enough = usize::try_from(bytes).is_ok_and(|n| n >= size_of::<WTSINFOEXW>());
-    // SAFETY: Windows returned a WTSINFOEXW of `bytes` bytes, checked to be large enough; level 1
-    // is the only level and its union member is the one read.
-    let flags = enough.then(|| unsafe {
-        let info = buffer.cast::<WTSINFOEXW>().read_unaligned();
-        (info.Level == 1).then_some(info.Data.WTSInfoExLevel1.SessionFlags)
-    });
-    // SAFETY: frees the buffer Windows allocated above, once.
-    unsafe { WTSFreeMemory(buffer.cast()) };
-    match flags.flatten().map(i32::cast_unsigned) {
-        Some(WTS_SESSIONSTATE_LOCK) => Some(true),
-        Some(WTS_SESSIONSTATE_UNLOCK) => Some(false),
-        _ => None,
+    let desktop = match desktop::InputDesktop::open(DESKTOP_READOBJECTS) {
+        Ok(desktop) => desktop,
+        Err(err) if err.raw_os_error() == Some(ERROR_ACCESS_DENIED.cast_signed()) => {
+            return InputDesktop::Secure;
+        }
+        Err(_) => return InputDesktop::Unknown,
+    };
+    match desktop.name() {
+        Ok(name) if name.eq_ignore_ascii_case("Default") => InputDesktop::User,
+        Ok(_) => InputDesktop::Secure,
+        Err(_) => InputDesktop::Unknown,
     }
 }
 

@@ -9,6 +9,7 @@ mod crash;
 mod daemon;
 mod files;
 mod firewall;
+mod helper;
 mod notify;
 mod shell;
 mod single_instance;
@@ -107,6 +108,11 @@ impl Args {
         parsed
     }
 
+    /// Whether the user just started Synk, with nothing particular to do.
+    fn is_plain(&self) -> bool {
+        self.request() == Some(Request::Show) && self.update_failed.is_none()
+    }
+
     /// What a running Synk is asked to do: quit, send the paths, show the window, or (the silent
     /// login start) nothing.
     fn request(&self) -> Option<Request> {
@@ -148,6 +154,10 @@ fn main() {
     }
     // A Send to launch that becomes Synk itself starts in the tray; notifications tell the rest.
     let start_minimized = args.minimized || args.send.is_some();
+
+    if args.is_plain() {
+        single_instance::explain_administrator_launch();
+    }
 
     // Enforce single running daemon BEFORE binding ports or creating tray/UI. A later launch hands
     // its request to the running one and exits quietly.
@@ -231,6 +241,7 @@ fn main() {
             commands::clear_activity,
             commands::dismiss_crash_notice,
             commands::fix_firewall_rule,
+            commands::set_admin_helper,
             commands::open_network_settings,
             commands::open_link,
             commands::pick_save_dir,
@@ -313,6 +324,15 @@ mod tests {
         let parse = |args: &[&str]| Args::parse(args.iter().map(OsString::from));
         assert_eq!(parse(&[]).request(), Some(Request::Show));
         assert_eq!(parse(&["--minimized"]).request(), None);
+        assert!(parse(&[]).is_plain());
+        for args in [
+            &["--minimized"][..],
+            &["--quit"],
+            &["--send", "C:\\x"],
+            &["--update-failed=0.5.1"],
+        ] {
+            assert!(!parse(args).is_plain(), "{args:?}");
+        }
         assert_eq!(parse(&["--quit"]).request(), Some(Request::Quit));
         assert!(parse(&["--quit"]).quit);
         assert_eq!(

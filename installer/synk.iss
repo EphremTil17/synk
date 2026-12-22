@@ -56,6 +56,8 @@ Name: "desktopicon"; Description: "{cm:CreateDesktopIcon}"; GroupDescription: "{
 
 [Files]
 Source: "{#BuildDir}\synk-windows.exe"; DestDir: "{app}"; Flags: ignoreversion
+; Installed as a service only when the user turns on "Control administrator windows and UAC prompts".
+Source: "{#BuildDir}\synk-helper.exe"; DestDir: "{app}"; Flags: ignoreversion
 Source: "..\LICENSE"; DestDir: "{app}"; Flags: ignoreversion
 
 [Icons]
@@ -88,6 +90,9 @@ const
   // https://learn.microsoft.com/en-us/microsoft-edge/webview2/concepts/distribution
   WebView2ClientKeyWow64 = 'SOFTWARE\WOW6432Node\Microsoft\EdgeUpdate\Clients\{F3017226-FE2A-4295-8BDF-00C3A9A7E4C5}';
   WebView2ClientKey = 'Software\Microsoft\EdgeUpdate\Clients\{F3017226-FE2A-4295-8BDF-00C3A9A7E4C5}';
+  // Must match the state key and the folder in crates/synk-helper.
+  HelperStateKey = 'SOFTWARE\Synk Helper';
+  HelperInstalledExe = '{commonpf64}\Synk Helper\synk-helper.exe';
   WebView2DownloadUrl = 'https://developer.microsoft.com/en-us/microsoft-edge/webview2/';
 
 var
@@ -429,6 +434,46 @@ begin
   end;
 end;
 
+// Offer to remove the admin helper, which is installed for the whole PC and not part of this per-user
+// install. Its own installed copy does the removal, so the program that gets administrator rights is
+// one only administrators can change; the copy beside Synk serves when that one is missing.
+procedure OfferHelperRemoval();
+var
+  HelperExe: String;
+  ResultCode: Integer;
+  Removed: Boolean;
+begin
+  if not RegKeyExists(HKLM64, HelperStateKey) then
+  begin
+    Exit;
+  end;
+  Removed := False;
+  if MsgBox(
+    'Also remove Synk''s helper service? It is removed for every user of this PC.' + #13#10#13#10 +
+    '(Windows will ask for administrator permission.)',
+    mbConfirmation,
+    MB_YESNO or MB_DEFBUTTON1
+  ) = IDYES then
+  begin
+    HelperExe := ExpandConstant(HelperInstalledExe);
+    if not FileExists(HelperExe) then
+    begin
+      HelperExe := ExpandConstant('{app}\synk-helper.exe');
+    end;
+    Removed :=
+      ShellExec('runas', HelperExe, '--uninstall', '', SW_HIDE, ewWaitUntilTerminated, ResultCode) and
+      (ResultCode = 0);
+  end;
+  if not Removed then
+  begin
+    MsgBox(
+      'Synk''s helper service is still on this PC. You can remove it in Settings > Apps > Synk Helper.',
+      mbInformation,
+      MB_OK
+    );
+  end;
+end;
+
 procedure CurUninstallStepChanged(CurUninstallStep: TUninstallStep);
 var
   DataDir: String;
@@ -485,6 +530,7 @@ begin
           );
         end;
       end;
+      OfferHelperRemoval();
     end;
     RegDeleteValue(HKEY_CURRENT_USER, RunKey, StartupValueName);
     RegDeleteValue(HKEY_CURRENT_USER, ApprovedRunKey, StartupValueName);

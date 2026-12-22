@@ -5,7 +5,7 @@ lines. Every release from 0.5.0 on publishes the symbols of exactly the builds i
 
 | Release file | Holds | Decodes |
 | --- | --- | --- |
-| `Synk-<version>-symbols-windows.zip` | `synk_windows.pdb` | addresses in `synk-windows.exe` |
+| `Synk-<version>-symbols-windows.zip` | `synk_windows.pdb`, and from 0.6.0 on `synk_helper.pdb` | addresses in `synk-windows.exe` and `synk-helper.exe` |
 | `Synk-<version>-symbols-android.zip` | `libsynk_ffi.so` with line tables, `mapping.txt` | native addresses in the phone's engine, shortened Kotlin names |
 
 Symbols fit only the build they were made with: take them from the release whose version the
@@ -118,6 +118,6 @@ id (`# pg_map_id:`), which the APK records too (in `classes.dex`).
 
 A local release build leaves the same files where it made them, and they fit only that build:
 
-- Windows: `target/release/synk_windows.pdb`, beside `synk-windows.exe`.
+- Windows: `target/release/synk_windows.pdb` and `synk_helper.pdb`, beside their exes.
 - Android: `target/aarch64-linux-android/release/libsynk_ffi.so` (the APK holds a stripped copy
   of it) and `crates/synk-android/app/build/outputs/mapping/release/mapping.txt`.

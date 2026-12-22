@@ -88,8 +88,27 @@ jobs:
         run: cargo test --workspace --locked
       - name: Store build tests
         run: cargo test -p synk-windows --features store --locked -- update
-      - name: Build binary for installer script check
-        run: cargo build --locked -p synk-windows
+      - name: Build binaries for installer script check
+        run: cargo build --locked -p synk-windows -p synk-helper
+      - name: Admin helper (dependencies, release exe)
+        shell: pwsh
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $true
+          # Runs with system rights: the Win32 bindings and nothing else.
+          $crates = cargo tree --locked -p synk-helper -e normal --prefix none --format "{p}" |
+            ForEach-Object { ($_ -split " ")[0] } | Sort-Object -Unique
+          $unexpected = $crates | Where-Object { $_ -notin "synk-helper", "windows-sys", "windows-link" }
+          if ($unexpected) {
+            Write-Output "::error::synk-helper depends on $($unexpected -join ', '); only windows-sys is allowed"
+            exit 1
+          }
+          cargo build --release --locked -p synk-helper
+          ./scripts/check-helper-exe.ps1 target/release/synk-helper.exe
+      # On the real service manager, registry and Program Files, which the unit tests never touch.
+      - name: Admin helper (install, connect, uninstall on this runner)
+        shell: pwsh
+        timeout-minutes: 5
+        run: ./scripts/test-helper-install.ps1 -ThrowawayPc -Exe target/release/synk-helper.exe
       - name: Install pinned Inno Setup 6.6.1 (SHA-256 verified)
         shell: pwsh
         run: |

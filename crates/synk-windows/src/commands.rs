@@ -22,6 +22,7 @@ use crate::tray;
 pub(crate) fn get_snapshot(state: State<'_, Arc<DaemonState>>) -> DaemonSnapshot {
     // The window asks when it opens: the network facts it gets now are refreshed right after.
     state.refresh_network();
+    state.reread_helper();
     state.snapshot()
 }
 
@@ -251,6 +252,24 @@ pub(crate) async fn fix_firewall_rule(
     tauri::async_runtime::spawn_blocking(move || {
         let exe = std::env::current_exe().map_err(|err| err.to_string())?;
         state.fix_firewall(&exe, |program, arguments| {
+            firewall::run_elevated(owner, program, arguments)
+        })
+    })
+    .await
+    .map_err(|err| err.to_string())?
+}
+
+/// Turn the admin helper on (also: update or repair it) or off, through one administrator prompt.
+#[tauri::command]
+pub(crate) async fn set_admin_helper(
+    app: AppHandle,
+    state: State<'_, Arc<DaemonState>>,
+    enabled: bool,
+) -> Result<DaemonSnapshot, String> {
+    let state = Arc::clone(state.inner());
+    let owner = owner_window(&app);
+    tauri::async_runtime::spawn_blocking(move || {
+        state.set_admin_helper(enabled, |program, arguments| {
             firewall::run_elevated(owner, program, arguments)
         })
     })

@@ -1760,15 +1760,33 @@ fn an_update_the_daemon_cannot_start_is_shown_as_failed() {
         Some(version),
     )
     .unwrap();
+    // The other half of "an update waits for the administrator step": setup, which runs at the end
+    // of the download, could not replace a `synk-helper.exe` that a step has running.
+    let fake = crate::helper::link::tests::Fake::new();
+    let exe = dir.0.join("synk-helper.exe");
+    fs::write(&exe, "").unwrap();
+    state.start_helper(crate::helper::HelperSystem {
+        shipped_exe: exe,
+        ..fake.system()
+    });
     for _ in 0..2 {
         let started = state.start_update_install_with(
             || panic!("must not exit"),
-            |_install| Err(io::Error::other("no thread")),
+            |_install| {
+                let step = state.set_admin_helper(true, |_, _| panic!("a prompt"));
+                assert_eq!(
+                    step.unwrap_err(),
+                    "Synk is being updated. Try again when that is done."
+                );
+                Err(io::Error::other("no thread"))
+            },
         );
         assert!(started.unwrap_err().contains("no thread"));
         let shown = state.snapshot().update.unwrap();
         assert_eq!(shown.state, UpdateStatus::Failed);
     }
+    let step = state.set_admin_helper(true, |_, _| crate::firewall::Elevated::Exited(0));
+    assert!(step.is_ok(), "the failed update is over");
 }
 
 /// GitHub no longer offers the failed release: the early check finds nothing newer, the failed

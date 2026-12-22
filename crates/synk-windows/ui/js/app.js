@@ -4,7 +4,6 @@ import { createHomeView } from "./views/home.js";
 import { createPairingModal } from "./views/pairing_modal.js";
 import { createSettingsView } from "./views/settings.js";
 import { IN_PROGRESS } from "./views/transfer_row.js";
-import { hasAdminHelper } from "./status.js";
 
 const MAX_TRANSFERS = 200;
 
@@ -189,7 +188,6 @@ const handlers = {
   dismissCrashNotice: () => applyResult(api.dismissCrashNotice()),
   updateInstall: () => applyResult(api.updateInstall(), "Could not start the update"),
   updateDismiss: (version) => applyResult(api.updateDismiss(version)),
-  adminHelperAvailable: hasAdminHelper,
   setAdminHelper: (enabled) => applyResult(api.setAdminHelper(enabled), "Could not change the setting"),
 };
 

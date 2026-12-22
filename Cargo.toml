@@ -3,6 +3,7 @@ resolver = "2"
 members = [
     "crates/synk-core",
     "crates/synk-bench",
+    "crates/synk-helper",
     "crates/synk-windows",
     "crates/synk-ffi",
 ]

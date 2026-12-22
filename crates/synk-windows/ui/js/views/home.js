@@ -1,6 +1,6 @@
 import { icons, sized } from "../icons.js";
 import { SEP, formatCountdown, html, keepFocus, reconcile, setParts, setText } from "../dom.js";
-import { delayParts, inputBlockText, networkNotices, peerStatusText, updateBanner } from "../status.js";
+import { delayParts, inputBlockText, networkNotices, offersAdminHelper, peerStatusText, updateBanner } from "../status.js";
 import { formatRate } from "./transfer_row.js";
 
 const FLASH_MS = 2400;
@@ -507,7 +507,7 @@ export function createHomeView(handlers, countdowns) {
         }
         if (n.kind === "input") {
           const isRemoteOff = n.block === 4;
-          const showHelper = !isRemoteOff && n.block !== 3 && handlers.adminHelperAvailable(snapshot) && snapshot.admin_helper !== "on";
+          const showHelper = offersAdminHelper(snapshot);
           const helperBtn = box.querySelector('[data-field="helper"]');
           const remoteBtn = box.querySelector('[data-field="remote-input"]');
           helperBtn.hidden = !showHelper;

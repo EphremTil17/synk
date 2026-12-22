@@ -46,6 +46,9 @@ pub(crate) fn foreground_window() -> isize {
     unsafe { GetForegroundWindow() as isize }
 }
 
+/// The integrity level of a normal program.
+const MEDIUM: u32 = 0x2000;
+
 /// What a token's integrity level is, or why it is not known.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Integrity {
@@ -82,9 +85,26 @@ pub(crate) fn window_outranks_synk(window: isize) -> bool {
     outranks(theirs, own_integrity())
 }
 
+/// True when this process runs above the level normal programs have.
+pub(crate) fn synk_is_above_normal() -> bool {
+    matches!(own_integrity(), Integrity::Level(level) if level > MEDIUM)
+}
+
+/// True when this process runs at a higher integrity level than the process `pid`.
+pub(crate) fn synk_outranks_process(pid: u32) -> bool {
+    // SAFETY: a plain call; a null result is handled below.
+    let process = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) };
+    if process.is_null() {
+        return false;
+    }
+    let theirs = process_integrity(process);
+    // SAFETY: `process` was opened above and is closed once.
+    unsafe { CloseHandle(process) };
+    matches!(theirs, Integrity::Level(_)) && outranks(own_integrity(), theirs)
+}
+
 /// Whether `theirs` is above `ours`; an unknown level of Synk's own compares as medium.
 const fn outranks(theirs: Integrity, ours: Integrity) -> bool {
-    const MEDIUM: u32 = 0x2000;
     let ours = match ours {
         Integrity::Level(level) => level,
         Integrity::Denied | Integrity::Unknown => MEDIUM,
@@ -186,6 +206,13 @@ mod tests {
             outranks(Level(0x3000), Unknown),
             "own level unknown counts as medium"
         );
+    }
+
+    #[test]
+    fn synk_does_not_outrank_itself_or_a_process_it_cannot_ask() {
+        assert!(!synk_outranks_process(std::process::id()));
+        // Process 0 cannot be opened.
+        assert!(!synk_outranks_process(0));
     }
 
     #[test]

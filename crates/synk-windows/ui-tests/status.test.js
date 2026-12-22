@@ -4,7 +4,15 @@ import fs from "node:fs";
 import * as status from "../ui/js/status.js";
 import { icons } from "../ui/js/icons.js";
 
-const { delayParts, inputBlockText, networkNotices, peerStatusText, updateBanner } = status;
+const {
+  adminHelperRow,
+  delayParts,
+  inputBlockText,
+  networkNotices,
+  offersAdminHelper,
+  peerStatusText,
+  updateBanner,
+} = status;
 
 test("TRUTH-10: inputBlockText handles input_block 4 (remote input off), 1-3, unknown, and invalid inputs", () => {
   assert.equal(inputBlockText(4), "Remote input is off.");
@@ -204,16 +212,42 @@ test("PCUI-8: peerStatusText formats natural relative dates with injected now", 
   assert.equal(peerStatusText({ last_connected_unix: "123", paired_at_unix: null }, false, nowMs), "Paired");
 });
 
-test("PCUI-4: hasAdminHelper accepts only valid state strings and drops isUnknownCommand", () => {
-  assert.equal("isUnknownCommand" in status, false);
-  assert.equal(typeof status.hasAdminHelper, "function");
-  assert.equal(status.hasAdminHelper({}), false);
-  assert.equal(status.hasAdminHelper({ admin_helper: null }), false);
-  assert.equal(status.hasAdminHelper({ admin_helper: 789 }), false);
-  assert.equal(status.hasAdminHelper({ admin_helper: "bogus" }), false);
-  assert.equal(status.hasAdminHelper(null), false);
-  for (const state of ["off", "on", "working", "failed"]) {
-    assert.equal(status.hasAdminHelper({ admin_helper: state }), true);
+test("the admin helper row is hidden unless the daemon reports a state it knows", () => {
+  for (const snapshot of [null, {}, { admin_helper: null }, { admin_helper: 789 }, { admin_helper: "bogus" }, { admin_helper: "toString" }]) {
+    assert.equal(adminHelperRow(snapshot), null);
+    assert.equal(offersAdminHelper(snapshot), false);
+  }
+});
+
+test("A9: each admin helper state has its switch, line and button", () => {
+  const rows = [
+    // state, switch on, busy, failed, line, button
+    ["off", false, false, false, "Adds a small helper service. Asks for administrator approval.", ""],
+    ["failed", true, false, true, "The helper is installed but did not answer.", "Repair helper"],
+    ["outdated", true, false, false, "An update for the helper is ready. It asks for administrator approval.", "Update helper"],
+    ["on", true, false, false, "Your phone can control administrator windows and UAC prompts.", ""],
+  ];
+  for (const [state, on, busy, failed, line, button] of rows) {
+    assert.deepEqual(adminHelperRow({ admin_helper: state }), { on, busy, failed, line, button }, state);
+  }
+  // While the administrator step runs the switch shows what was asked for.
+  for (const on of [true, false]) {
+    assert.deepEqual(adminHelperRow({ admin_helper: "working", admin_helper_turning_on: on }), {
+      on,
+      busy: true,
+      failed: false,
+      line: "Waiting for administrator approval…",
+      button: "",
+    });
+  }
+});
+
+test("A9: the blocked-input notice offers the helper only where it can help", () => {
+  for (const state of ["off", "failed", "outdated", "working", "on"]) {
+    for (const block of [1, 2, 3, 4]) {
+      const want = ["off", "failed", "outdated"].includes(state) && block < 3;
+      assert.equal(offersAdminHelper({ admin_helper: state, input_block: block }), want, `${state} ${block}`);
+    }
   }
 });
 

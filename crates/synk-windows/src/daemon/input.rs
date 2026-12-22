@@ -7,7 +7,6 @@
 
 use std::ffi::c_void;
 use std::io::{self, ErrorKind};
-use std::mem::size_of;
 use std::net::IpAddr;
 use std::sync::atomic::{AtomicBool, AtomicU16, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -19,16 +18,8 @@ use synk_core::host_input::{
     pointer_compensation, windows_pointer_multiplier, HostInputProcessor, DEFAULT_POINTER_SPEED,
 };
 use synk_core::transport::UdpInputReceiver;
+use synk_helper::speed::prefer_speed;
 use tracing::{debug, info, warn};
-use windows_sys::Win32::System::Threading::{
-    GetCurrentProcess, GetCurrentThread, ProcessPowerThrottling, SetProcessInformation,
-    SetThreadInformation, SetThreadPriority, ThreadPowerThrottling,
-    PROCESS_POWER_THROTTLING_CURRENT_VERSION, PROCESS_POWER_THROTTLING_EXECUTION_SPEED,
-    PROCESS_POWER_THROTTLING_STATE, THREAD_POWER_THROTTLING_CURRENT_VERSION,
-    THREAD_POWER_THROTTLING_EXECUTION_SPEED, THREAD_POWER_THROTTLING_STATE,
-    THREAD_PRIORITY_HIGHEST,
-};
-
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     SystemParametersInfoW, SPI_GETMOUSE, SPI_GETMOUSESPEED,
 };
@@ -53,18 +44,6 @@ const MAX_BURST: usize = 64;
 
 /// Maximum ended session processors kept waiting to retry refused teardown releases.
 const MAX_OWED_PROCESSORS: usize = 8;
-
-#[expect(
-    clippy::cast_possible_truncation,
-    reason = "the size of a small struct"
-)]
-const THREAD_STATE_SIZE: u32 = size_of::<THREAD_POWER_THROTTLING_STATE>() as u32;
-
-#[expect(
-    clippy::cast_possible_truncation,
-    reason = "the size of a small struct"
-)]
-const PROCESS_STATE_SIZE: u32 = size_of::<PROCESS_POWER_THROTTLING_STATE>() as u32;
 
 /// Settings, counters and the current session, shared between the input thread and the daemon.
 pub(crate) struct InputHub {
@@ -616,51 +595,6 @@ fn next_queued<'a>(
     }
 }
 
-/// Raise this thread's priority and keep Windows from throttling it (`EcoQoS`) or the process it
-/// belongs to for power saving. Each step that fails is logged once and skipped.
-fn prefer_speed() {
-    // SAFETY: plain call on the current thread's pseudo handle.
-    if unsafe { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_HIGHEST) } == 0 {
-        warn!("could not raise the input thread priority");
-    }
-
-    let thread = THREAD_POWER_THROTTLING_STATE {
-        Version: THREAD_POWER_THROTTLING_CURRENT_VERSION,
-        ControlMask: THREAD_POWER_THROTTLING_EXECUTION_SPEED,
-        StateMask: 0,
-    };
-    // SAFETY: the pointer and size describe a live THREAD_POWER_THROTTLING_STATE.
-    let thread_ok = unsafe {
-        SetThreadInformation(
-            GetCurrentThread(),
-            ThreadPowerThrottling,
-            (&raw const thread).cast::<c_void>(),
-            THREAD_STATE_SIZE,
-        )
-    };
-    if thread_ok == 0 {
-        warn!("could not opt the input thread out of power throttling");
-    }
-
-    let process = PROCESS_POWER_THROTTLING_STATE {
-        Version: PROCESS_POWER_THROTTLING_CURRENT_VERSION,
-        ControlMask: PROCESS_POWER_THROTTLING_EXECUTION_SPEED,
-        StateMask: 0,
-    };
-    // SAFETY: the pointer and size describe a live PROCESS_POWER_THROTTLING_STATE.
-    let process_ok = unsafe {
-        SetProcessInformation(
-            GetCurrentProcess(),
-            ProcessPowerThrottling,
-            (&raw const process).cast::<c_void>(),
-            PROCESS_STATE_SIZE,
-        )
-    };
-    if process_ok == 0 {
-        warn!("could not opt the process out of power throttling");
-    }
-}
-
 fn run(receiver: &UdpInputReceiver, hub: &Arc<InputHub>, read_settings: PointerSettings) {
     run_with_clock(receiver, hub, read_settings, Instant::now);
 }
@@ -671,7 +605,9 @@ fn run_with_clock(
     read_settings: PointerSettings,
     clock: impl Fn() -> Instant,
 ) {
-    prefer_speed();
+    for failure in prefer_speed() {
+        warn!("{failure}");
+    }
     let mut current_timeout = RECV_TIMEOUT;
     if let Err(err) = receiver.set_read_timeout(Some(current_timeout)) {
         warn!(error = %err, "could not set the input socket timeout");
@@ -718,7 +654,7 @@ fn run_with_clock(
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use std::alloc::{GlobalAlloc, Layout, System};
     use std::cell::Cell;
     use std::net::{Ipv4Addr, SocketAddr, UdpSocket};
@@ -768,7 +704,7 @@ mod tests {
     #[global_allocator]
     static ALLOCATOR: CountingAllocator = CountingAllocator;
 
-    fn allocations() -> u64 {
+    pub(crate) fn allocations() -> u64 {
         ALLOCATIONS.with(Cell::get)
     }
 

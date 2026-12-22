@@ -9,6 +9,18 @@ Lean, encrypted, LAN-only companion between **Windows** and **Android** built on
 - **Resumable, Verified File & Folder Transfers** — Both ways, from Explorer's Send to, a drop tile or the phone's Files tab: BLAKE3-hashed 4 MiB pieces that pause, resume and retry where they stopped, credit flow control that keeps keys and clicks ahead of file data, and strict NTFS path-traversal/ADS sanitization into `Downloads\Synk` (PC) and `Download/Synk` (phone).
 - **LAN-First Security & Privacy** — Local UDP discovery (`41720`), TOFU Ed25519 certificate pinning with 6-digit SAS pairing (`41721`), ephemeral per-session ChaCha20-Poly1305 UDP keys (`41722`) with a 64-packet replay window, and process-scoped Android `BiometricPrompt` gating. All device communication stays on your LAN.
 
+## Administrator Windows and UAC Prompts
+
+Windows does not let an ordinary program control administrator windows or UAC prompts, so by default Synk's pointer and keys stop there. **Settings > Control administrator windows and UAC prompts** changes that. It is off unless you turn it on.
+
+- **What it installs:** one small Windows service, Synk Helper, in `%ProgramFiles%\Synk Helper`, with its own entry in Windows' Settings > Apps. It starts when a phone connects and stops shortly after the phone is gone, and it receives finished pointer and key events from Synk, nothing else.
+- **What it does not do:** it never works on the lock screen or before you sign in, and it opens no network connection.
+- **What to know first:** while it is on, another program running under your Windows account could use it too, for example to approve a UAC prompt. Leave it off if you don't need it.
+- **Administrator approval:** once to turn it on, once to turn it off (which removes the service for every user of the PC), and once for an update of the helper itself. Synk's own updates never ask.
+- **Not supported:** accounts without administrator rights, and Windows' Administrator Protection.
+
+How it works and how it is kept small is in [crates/synk-helper](crates/synk-helper/README.md).
+
 ## Internet Access
 
 Synk uses your local network only for everything between your PC and phone, and sends zero telemetry, crash uploads, or analytics. While Synk runs on the PC, it announces the PC's name and a random Synk device id on the local network (UDP port `41720`) so your phone can find it, and never sends them beyond the local network.
@@ -26,6 +38,7 @@ crates/
 ├── synk-core/      # Shared Rust engine: config, logging, crypto, protocol, sanitize, discovery, transport, transfers
 ├── synk-bench/     # Empirical 60–1000 Hz encrypted UDP + Win32 SendInput latency benchmark
 ├── synk-windows/   # Windows User-Session tray daemon + minimal destroy-on-close Tauri v2 UI (Outfit font)
+├── synk-helper/    # Optional Windows service that passes input on to administrator windows and UAC prompts
 ├── synk-ffi/       # Thin Rust JNI bridge compiled to arm64-v8a libsynk_ffi.so
 └── synk-android/   # Native Kotlin Android app (code namespace aa.synk; application id in gradle.properties)
 ```

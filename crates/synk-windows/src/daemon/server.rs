@@ -40,6 +40,7 @@ use super::{lock, wifi, DaemonState, NetworkReader, Notice};
 use crate::clipboard::monitor::spawn_clipboard_listener;
 use crate::clipboard::{LocalClipboardItem, WindowsClipboard};
 use crate::files::{sweep_partials, volume_of, FreeSpace, PARTIAL_MAX_AGE};
+use crate::helper::{HelperSystem, LinkState, LinkView};
 use crate::notify::Notifier;
 
 /// Connections that may be in the handshake at the same time; further ones are closed at once.
@@ -81,10 +82,6 @@ const IMAGE_VERDICT_WAIT: Duration = Duration::from_secs(60);
 /// Private, or a firewall rule changed elsewhere, raises no event). Never while hidden or
 /// minimized to tray.
 const NETWORK_REFRESH_EVERY: u32 = 5;
-
-/// Whether the administrator helper runs, for `HostNotice.helper_on`: never in 0.5.0 until the
-/// helper package lands.
-const ADMIN_HELPER_ON: bool = false;
 
 /// Input that arrived within this long counts as arriving, for starting a block episode: two
 /// housekeeping ticks, so input that arrives just after a tick is seen at the next one.
@@ -137,6 +134,8 @@ pub(crate) struct Services {
     pub commit_threads: usize,
     /// Extra time every received chunk takes to write (a slow disk, in tests).
     pub write_delay: Duration,
+    /// The admin helper; `None` where there is none.
+    pub helper: Option<HelperSystem>,
     /// Which volume holds the save root and how much room it has (a full disk, in tests).
     pub free_space: FreeSpace,
 }
@@ -157,6 +156,7 @@ impl Services {
             watch_adapters: Some(network::watch_adapters),
             commit_threads: COMMIT_THREADS,
             write_delay: Duration::ZERO,
+            helper: HelperSystem::real(),
             free_space: Arc::new(volume_of),
         }
     }
@@ -179,6 +179,7 @@ impl Services {
             watch_adapters: None,
             commit_threads: COMMIT_THREADS,
             write_delay: Duration::ZERO,
+            helper: None,
             free_space: Arc::new(volume_of),
         }
     }
@@ -221,7 +222,7 @@ pub(crate) fn spawn_daemon_loops(state: Arc<DaemonState>, send: Vec<std::path::P
 pub(crate) async fn start(
     state: Arc<DaemonState>,
     listen: Listen,
-    services: Services,
+    mut services: Services,
 ) -> SynkResult<Started> {
     let listener = match TcpListener::bind(listen.control).await {
         Ok(listener) => listener,
@@ -239,6 +240,9 @@ pub(crate) async fn start(
 
     sweep_partials(&state.current_save_root(), PARTIAL_MAX_AGE);
     state.set_notifier(Arc::clone(&services.notifier));
+    if let Some(helper) = services.helper.take() {
+        state.start_helper(helper);
+    }
     state.start_network_watch(Arc::clone(&services.network), services.watch_adapters);
     tokio::spawn(run_transfer_events(Arc::clone(&state)));
 
@@ -631,7 +635,9 @@ async fn run_session(
 ) {
     let allow_replace_other =
         outcome.paired_now || (outcome.peer_features & FEATURE_USER_INITIATED) != 0;
-    let processor = Arc::new(Mutex::new(HostInputProcessor::new((services.input_sink)())));
+    let processor = Arc::new(Mutex::new(HostInputProcessor::new(
+        state.input_sink((services.input_sink)()),
+    )));
     let paired_now = outcome.paired_now;
     let peer_fp = outcome.peer_fp;
     // From here to `install` nothing waits: the registry stays locked, so no other session can
@@ -751,7 +757,7 @@ async fn run_session(
     );
     state.on_session_started(&session);
     if !state.input.enabled() {
-        state.set_input_block(Some(&session), blocked::REMOTE_INPUT_OFF, ADMIN_HELPER_ON);
+        state.set_input_block(Some(&session), blocked::REMOTE_INPUT_OFF);
     }
     let mut router = Router::default();
 
@@ -1053,6 +1059,7 @@ pub(super) async fn run_housekeeping_with(
             state.refresh_network();
         }
 
+        state.note_helper_session();
         let session = state.sessions.current();
         let on = streaming.as_ref().is_some_and(wifi::MediaStreaming::is_on);
         let want = wifi::wanted(session.is_some(), state.input.since_last_packet(), on);
@@ -1069,12 +1076,12 @@ pub(super) async fn run_housekeeping_with(
 
         let Some(session) = session else {
             blocks.reset();
-            state.set_input_block(None, blocked::FLOWS, ADMIN_HELPER_ON);
+            state.set_input_block(None, blocked::FLOWS);
             continue;
         };
         if !state.input.enabled() {
             blocks.reset();
-            state.set_input_block(Some(&session), blocked::REMOTE_INPUT_OFF, ADMIN_HELPER_ON);
+            state.set_input_block(Some(&session), blocked::REMOTE_INPUT_OFF);
             continue;
         }
         let (failures, processor_blocked) = {
@@ -1090,6 +1097,7 @@ pub(super) async fn run_housekeeping_with(
         } else {
             SystemView::UNKNOWN
         };
+        blocks.link = state.helper_link();
         let (value, started) = blocks.decide_at(
             session.generation,
             failures,
@@ -1101,7 +1109,7 @@ pub(super) async fn run_housekeeping_with(
         if let Some(value) = started {
             report_block(&state, value);
         }
-        state.set_input_block(Some(&session), value, ADMIN_HELPER_ON);
+        state.set_input_block(Some(&session), value);
     }
 }
 
@@ -1138,6 +1146,10 @@ pub(super) struct BlockWatch {
     /// The view explained that refusal: the PC was locked or a secure desktop (lock screen or UAC
     /// prompt) had the input.
     refusal_explained: bool,
+    /// When the PC was last seen locked.
+    locked_at: Option<Instant>,
+    /// How the link to the admin helper stands at this look.
+    pub(super) link: LinkView,
     episode: BlockEpisode,
 }
 
@@ -1146,8 +1158,8 @@ impl BlockWatch {
     /// (detector A: stays active after a refusal while `processor_blocked` holds, ending when a
     /// batch is accepted, when the lock screen or secure desktop that explained the refusal is
     /// gone, or, unless the PC is locked, after `DETECTOR_A_IDLE_END` with no further refusals),
-    /// what the system shows and whether input is arriving. Also returns the value when a new
-    /// episode starts.
+    /// what the system shows, how `link` stands and whether input is arriving. Also returns the
+    /// value when a new episode starts.
     #[cfg(test)]
     pub(super) fn decide(
         &mut self,
@@ -1179,10 +1191,14 @@ impl BlockWatch {
         if generation != self.generation {
             *self = Self {
                 generation,
+                link: self.link,
                 ..Self::default()
             };
         }
         let locked = matches!(view.locked, Some(true));
+        if locked {
+            self.locked_at = Some(now);
+        }
         // Input refused since the last look counts as refused before the cause went; if refusals go
         // on, the next look sees them.
         let cause_gone = self.last_refusal.is_some()
@@ -1207,7 +1223,19 @@ impl BlockWatch {
         }
         self.failures = failures;
         let refused = self.last_refusal.is_some();
-        let started = self.episode.update(block_cause(refused, view), arriving);
+        let blocked = locked
+            || match self.link.state {
+                LinkState::Up => self.link.refuses(self.locked_at, now),
+                // The helper may take the input in a moment: say nothing new until it is known.
+                LinkState::Starting => self.is_active(),
+                LinkState::Down => true,
+            };
+        let cause = if blocked {
+            block_cause(refused, view)
+        } else {
+            blocked::FLOWS
+        };
+        let started = self.episode.update(cause, arriving);
         (self.episode.value(), started)
     }
 
@@ -1224,6 +1252,7 @@ impl BlockWatch {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::helper::Refusals;
 
     /// AC-17 (PCD-6): alternating refused batches and 2 s pauses stay one episode (one
     /// notification and one activity entry); an accepted batch ends it, and 30 s with no input
@@ -1491,6 +1520,199 @@ mod tests {
         assert_eq!(watch.decide(1, 0, false, admin, true), (1, Some(1)));
         assert_eq!(watch.decide(1, 0, false, admin, false), (1, None));
         assert_eq!(watch.decide(1, 0, false, clear, false), (0, None));
+    }
+
+    /// The view with an administrator window in front.
+    const ADMIN: SystemView = SystemView {
+        outranked: true,
+        desktop: blocked::InputDesktop::User,
+        locked: Some(false),
+    };
+    /// The view with a UAC prompt up.
+    const UAC: SystemView = SystemView {
+        outranked: false,
+        desktop: blocked::InputDesktop::Secure,
+        locked: Some(false),
+    };
+
+    /// A look with the helper's link up whose injector refused from `first` to `last`.
+    fn up(run: Option<(Instant, Instant)>) -> LinkView {
+        LinkView {
+            state: LinkState::Up,
+            refusals: run.map(|(first, last)| Refusals { first, last }),
+        }
+    }
+
+    const STARTING: LinkView = LinkView {
+        state: LinkState::Starting,
+        refusals: None,
+    };
+
+    /// A8: every combination of link state, how long the injector has refused, whether `SendInput`
+    /// took the input, the window in front, the input desktop and the lock state, for a fresh
+    /// episode with input arriving.
+    #[test]
+    fn a_fresh_block_depends_on_the_link_and_what_the_injector_refuses() {
+        use blocked::InputDesktop::{Secure, Unknown, User};
+        let now = Instant::now() + Duration::from_secs(100);
+        let ago = |ms| now.checked_sub(Duration::from_millis(ms)).unwrap();
+        // (link, whether an injector that behaves like this keeps input out)
+        let links = [
+            (LinkView::default(), None),
+            (STARTING, None),
+            (up(None), Some(false)),
+            (up(Some((ago(1_999), ago(0)))), Some(false)),
+            (up(Some((ago(2_000), ago(0)))), Some(true)),
+            (up(Some((ago(31_999), ago(29_999)))), Some(true)),
+            (up(Some((ago(40_000), ago(30_000)))), Some(false)),
+        ];
+        let mut rows = 0;
+        for (link, keeps_out) in links {
+            for refused in [false, true] {
+                for outranked in [false, true] {
+                    for desktop in [User, Secure, Unknown] {
+                        for locked in [Some(false), Some(true), None] {
+                            let view = SystemView {
+                                outranked,
+                                desktop,
+                                locked,
+                            };
+                            let without_helper = if locked == Some(true) {
+                                if refused {
+                                    3
+                                } else {
+                                    0
+                                }
+                            } else if desktop == Secure {
+                                2
+                            } else if outranked {
+                                1
+                            } else if refused {
+                                2
+                            } else {
+                                0
+                            };
+                            let silent = locked != Some(true)
+                                && (link.state == LinkState::Starting || keeps_out == Some(false));
+                            let want = if silent { 0 } else { without_helper };
+                            let mut watch = BlockWatch {
+                                link,
+                                ..BlockWatch::default()
+                            };
+                            assert_eq!(
+                                watch.decide_at(1, u64::from(refused), refused, view, true, now),
+                                (want, (want != 0).then_some(want)),
+                                "{link:?} {refused} {view:?}"
+                            );
+                            rows += 1;
+                        }
+                    }
+                }
+            }
+        }
+        assert_eq!(rows, 7 * 2 * 2 * 3 * 3);
+    }
+
+    /// A8: a UAC prompt that takes 1.5 s to open, and one last batch refused while it opens with
+    /// the phone idle afterwards, raise nothing; an injector that goes on refusing for 2 s does,
+    /// also when `SendInput` reports success over an administrator window. The input refused while
+    /// the PC was locked does not count once it is unlocked.
+    #[test]
+    fn with_the_link_up_only_an_injector_that_goes_on_refusing_is_a_block() {
+        let t = Instant::now();
+        let at = |ms| t + Duration::from_millis(ms);
+        let mut watch = BlockWatch {
+            link: up(Some((at(0), at(900)))),
+            ..BlockWatch::default()
+        };
+        assert_eq!(watch.decide_at(1, 9, true, UAC, true, at(1_000)), (0, None));
+        watch.link = up(None);
+        assert_eq!(
+            watch.decide_at(1, 15, false, UAC, true, at(2_000)),
+            (0, None)
+        );
+
+        watch.link = up(Some((at(3_000), at(3_000))));
+        for second in 4..40 {
+            let look = watch.decide_at(1, 16, true, UAC, second < 6, at(second * 1_000));
+            assert_eq!(look, (0, None), "{second} s");
+        }
+
+        watch.link = up(Some((at(50_000), at(51_900))));
+        assert_eq!(
+            watch.decide_at(1, 30, true, UAC, true, at(52_000)),
+            (0, None)
+        );
+        watch.link = up(Some((at(50_000), at(52_900))));
+        assert_eq!(
+            watch.decide_at(1, 40, true, UAC, true, at(53_000)),
+            (2, Some(2))
+        );
+        watch.link = up(None);
+        assert_eq!(
+            watch.decide_at(1, 40, false, UAC, true, at(54_000)),
+            (0, None)
+        );
+
+        watch.link = up(Some((at(60_000), at(62_100))));
+        assert_eq!(
+            watch.decide_at(1, 40, false, ADMIN, true, at(63_000)),
+            (1, Some(1)),
+            "SendInput reports success, but the window never gets the input"
+        );
+
+        let locked = SystemView {
+            locked: Some(true),
+            ..UAC
+        };
+        let mut watch = BlockWatch {
+            link: up(Some((at(70_000), at(74_900)))),
+            ..BlockWatch::default()
+        };
+        assert_eq!(
+            watch.decide_at(1, 50, true, locked, true, at(75_000)),
+            (3, Some(3))
+        );
+        watch.link = up(Some((at(70_000), at(75_500))));
+        assert_eq!(
+            watch.decide_at(1, 55, true, ADMIN, true, at(76_000)),
+            (0, None),
+            "those refusals were the lock"
+        );
+    }
+
+    /// A8: connecting with an administrator window in front says nothing if the link comes up, and
+    /// says it once if it does not. A link lost while a prompt is up brings the normal notice, and
+    /// a link that comes up ends a running episode.
+    #[test]
+    fn a_link_that_starts_holds_a_notice_back_and_a_lost_one_brings_it() {
+        let t = Instant::now();
+        let at = |secs| t + Duration::from_secs(secs);
+        let mut watch = BlockWatch {
+            link: STARTING,
+            ..BlockWatch::default()
+        };
+        assert_eq!(watch.decide_at(1, 0, false, ADMIN, true, at(0)), (0, None));
+        watch.link = up(None);
+        assert_eq!(watch.decide_at(1, 0, false, ADMIN, true, at(1)), (0, None));
+        watch.link = LinkView::default();
+        assert_eq!(watch.decide_at(1, 2, true, UAC, true, at(2)), (2, Some(2)));
+        watch.link = STARTING;
+        assert_eq!(watch.decide_at(1, 4, true, UAC, true, at(3)), (2, None));
+        watch.link = up(None);
+        assert_eq!(watch.decide_at(1, 4, true, UAC, true, at(4)), (0, None));
+
+        let mut watch = BlockWatch {
+            link: STARTING,
+            ..BlockWatch::default()
+        };
+        assert_eq!(watch.decide_at(2, 0, false, ADMIN, true, at(4)), (0, None));
+        watch.link = LinkView::default();
+        assert_eq!(
+            watch.decide_at(2, 0, false, ADMIN, true, at(5)),
+            (1, Some(1))
+        );
+        assert_eq!(watch.decide_at(2, 0, false, ADMIN, true, at(6)), (1, None));
     }
 
     #[test]

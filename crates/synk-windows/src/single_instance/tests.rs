@@ -1,10 +1,5 @@
 use std::sync::mpsc;
 
-use windows_sys::Win32::Security::Authorization::{
-    ConvertSecurityDescriptorToStringSecurityDescriptorW,
-    ConvertStringSecurityDescriptorToSecurityDescriptorW, GetSecurityInfo, SE_KERNEL_OBJECT,
-};
-use windows_sys::Win32::Security::{DACL_SECURITY_INFORMATION, OWNER_SECURITY_INFORMATION};
 use windows_sys::Win32::System::Threading::CreateEventW;
 
 use super::*;
@@ -67,6 +62,32 @@ fn a_second_launch_shows_the_first_through_the_pipe_and_does_not_start() {
     );
 }
 
+/// The look at the running Synk's process, for a launch as administrator, asks it for nothing: it
+/// gets the next launch's request as usual.
+#[test]
+fn a_look_at_the_running_synk_leaves_it_undisturbed() {
+    let (_first, mutex, pipe, rx) = running("look");
+    let me = user_sid().unwrap();
+    for below in [true, false] {
+        let asked = |pid| {
+            assert_eq!(pid, std::process::id(), "the process serving the pipe");
+            below
+        };
+        assert_eq!(runs_below(&pipe, &me, asked), below);
+    }
+    assert!(
+        !runs_below(&pipe, "S-1-5-18", |_| true),
+        "someone else's pipe says nothing about Synk"
+    );
+    let (_, nobody) = names("look-nobody");
+    assert!(!runs_below(&nobody, &me, |_| true), "no Synk runs");
+    assert!(rx.try_recv().is_err());
+
+    let launch =
+        SingleInstanceGuard::acquire_named(&mutex, &pipe, Some(&Request::Show), DELIVER_WAIT);
+    assert!(delivered(&launch));
+}
+
 #[test]
 fn the_silent_autostart_launch_asks_nothing() {
     let (_first, mutex, pipe, rx) = running("silent");
@@ -109,42 +130,12 @@ fn a_send_of_168_long_paths_arrives_unchanged() {
 )]
 fn the_pipe_admits_only_the_current_user() {
     let (_first, _mutex, pipe, _rx) = running("dacl");
-    let client = connect(&pipe, Instant::now() + DELIVER_WAIT).unwrap();
-    let mut descriptor = null_mut();
-    // SAFETY: `client` is an open pipe handle; the descriptor is freed below.
-    let status = unsafe {
-        GetSecurityInfo(
-            client,
-            SE_KERNEL_OBJECT,
-            OWNER_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION,
-            null_mut(),
-            null_mut(),
-            null_mut(),
-            null_mut(),
-            &raw mut descriptor,
-        )
-    };
-    assert_eq!(status, 0);
-    let mut text = null_mut();
-    // SAFETY: `descriptor` came from `GetSecurityInfo`; `text` is freed below.
-    let ok = unsafe {
-        ConvertSecurityDescriptorToStringSecurityDescriptorW(
-            descriptor,
-            SDDL_REVISION_1,
-            OWNER_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION,
-            &raw mut text,
-            null_mut(),
-        )
-    };
-    assert_ne!(ok, 0);
-    // SAFETY: a NUL-terminated string from the call above.
-    let sddl = unsafe { from_wide_ptr(text) };
-    // SAFETY: both were allocated by the calls above.
-    unsafe {
-        LocalFree(text.cast());
-        LocalFree(descriptor);
-    }
-    close(client);
+    let client = Pipe::connect(&pipe, Instant::now() + DELIVER_WAIT).unwrap();
+    let sddl = Descriptor::of(client.as_handle())
+        .unwrap()
+        .to_sddl()
+        .unwrap();
+    drop(client);
     println!("W10: pipe DACL {sddl}");
     let user = user_sid().unwrap();
     assert_eq!(sddl, canonical(&format!("O:{user}D:P(A;;FA;;;{user})")));
@@ -153,38 +144,7 @@ fn the_pipe_admits_only_the_current_user() {
 /// `sddl` as Windows itself writes it back, so two descriptors compare by meaning rather than by
 /// spelling: a well-known account comes back as its alias (the built-in Administrator as `LA`).
 fn canonical(sddl: &str) -> String {
-    let wide = to_wide_null(sddl);
-    let mut descriptor = null_mut();
-    // SAFETY: `wide` is NUL-terminated; the descriptor is freed below.
-    let ok = unsafe {
-        ConvertStringSecurityDescriptorToSecurityDescriptorW(
-            wide.as_ptr(),
-            SDDL_REVISION_1,
-            &raw mut descriptor,
-            null_mut(),
-        )
-    };
-    assert_ne!(ok, 0);
-    let mut text = null_mut();
-    // SAFETY: `descriptor` came from the call above; `text` is freed below.
-    let ok = unsafe {
-        ConvertSecurityDescriptorToStringSecurityDescriptorW(
-            descriptor,
-            SDDL_REVISION_1,
-            OWNER_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION,
-            &raw mut text,
-            null_mut(),
-        )
-    };
-    assert_ne!(ok, 0);
-    // SAFETY: a NUL-terminated string from the call above.
-    let written = unsafe { from_wide_ptr(text) };
-    // SAFETY: both were allocated by the calls above.
-    unsafe {
-        LocalFree(text.cast());
-        LocalFree(descriptor);
-    }
-    written
+    Descriptor::from_sddl(sddl).unwrap().to_sddl().unwrap()
 }
 
 /// W10b: a client reaching the pipe through the network redirector (SMB loopback, so nothing
@@ -193,7 +153,7 @@ fn canonical(sddl: &str) -> String {
 fn a_client_through_the_network_is_refused() {
     let (_first, _mutex, pipe, rx) = running("remote");
     let remote = pipe.replacen(r"\\.\", r"\\127.0.0.1\", 1);
-    let err = connect(&remote, Instant::now()).expect_err("a remote client must be refused");
+    let err = Pipe::connect(&remote, Instant::now()).expect_err("a remote client must be refused");
     assert_eq!(
         err.raw_os_error(),
         i32::try_from(ERROR_ACCESS_DENIED).ok(),
@@ -201,7 +161,7 @@ fn a_client_through_the_network_is_refused() {
     );
     assert!(rx.recv_timeout(Duration::from_millis(200)).is_err());
     // The same pipe, by its local name, is open to this user.
-    close(connect(&pipe, Instant::now() + DELIVER_WAIT).unwrap());
+    drop(Pipe::connect(&pipe, Instant::now() + DELIVER_WAIT).unwrap());
 }
 
 /// W10b: a launch hands nothing to a pipe that is not owned and served by its own user. Another
@@ -210,9 +170,9 @@ fn a_client_through_the_network_is_refused() {
 fn a_pipe_of_another_user_gets_nothing() {
     let (_first, _mutex, pipe, rx) = running("owner");
     let me = user_sid().unwrap();
-    let pipe_handle = connect(&pipe, Instant::now() + DELIVER_WAIT).unwrap();
-    assert_eq!(pipe_users(pipe_handle).unwrap(), (me.clone(), me.clone()));
-    close(pipe_handle);
+    let pipe_handle = Pipe::connect(&pipe, Instant::now() + DELIVER_WAIT).unwrap();
+    assert_eq!(pipe_users(&pipe_handle).unwrap(), (me.clone(), me.clone()));
+    drop(pipe_handle);
 
     let err = deliver(&pipe, &Request::Show, DELIVER_WAIT, "S-1-5-18").unwrap_err();
     assert_eq!(err.kind(), io::ErrorKind::PermissionDenied);
@@ -261,16 +221,14 @@ fn relative_and_device_paths_from_a_launch_are_dropped() {
 fn a_malformed_request_is_ignored_and_the_pipe_keeps_serving() {
     let (_first, mutex, pipe, rx) = running("junk");
     let deadline = Instant::now() + DELIVER_WAIT;
-    let client = connect(&pipe, deadline).unwrap();
-    let ev = create_manual_event().unwrap();
-    write_all_until(client, b"hello, not a request", ev, deadline).unwrap();
+    let mut client = Pipe::connect(&pipe, deadline).unwrap();
+    client.write_all(b"hello, not a request", deadline).unwrap();
     let mut ack = [0u8];
     assert!(
-        read_exact_until(client, &mut ack, ev, deadline).is_err(),
+        client.read_exact(&mut ack, deadline).is_err(),
         "no acknowledgement"
     );
-    close(ev);
-    close(client);
+    drop(client);
     let launch =
         SingleInstanceGuard::acquire_named(&mutex, &pipe, Some(&Request::Show), DELIVER_WAIT);
     assert!(delivered(&launch));
@@ -325,7 +283,7 @@ fn a_launch_cut_off_by_a_synk_that_just_ended_starts_synk() {
         None,
         Duration::ZERO,
     ));
-    let server = create_instance(&to_wide_null(&pipe), true, &UserOnly::new().unwrap()).unwrap();
+    let server = create_instance(&wide(&pipe), true, &user_only().unwrap()).unwrap();
     let launch = std::thread::spawn(move || {
         let launch =
             SingleInstanceGuard::acquire_named(&mutex, &pipe, Some(&Request::Show), DELIVER_WAIT);
@@ -355,7 +313,7 @@ fn a_mutex_holder_without_a_pipe_is_not_counted_as_answering() {
     let (mutex, pipe) = names("old");
     // What an older Synk does: it holds the mutex and serves no pipe.
     // SAFETY: the name is a NUL-terminated UTF-16 string that outlives the call; the attributes are null.
-    let old_mutex = unsafe { CreateMutexW(null(), 0, to_wide_null(&mutex).as_ptr()) };
+    let old_mutex = unsafe { CreateMutexW(null(), 0, wide(&mutex).as_ptr()) };
     assert!(!old_mutex.is_null());
 
     let launch = SingleInstanceGuard::acquire_named(
@@ -375,7 +333,7 @@ fn a_mutex_holder_without_a_pipe_is_not_counted_as_answering() {
 fn a_name_taken_by_another_kind_of_object_is_a_lock_failure_not_a_running_instance() {
     let (mutex, pipe) = names("clash");
     // SAFETY: the name is a NUL-terminated UTF-16 string that outlives the call; the attributes are null.
-    let squatter = unsafe { CreateEventW(null(), 0, 0, to_wide_null(&mutex).as_ptr()) };
+    let squatter = unsafe { CreateEventW(null(), 0, 0, wide(&mutex).as_ptr()) };
     assert!(!squatter.is_null());
 
     assert!(matches!(
@@ -490,7 +448,7 @@ fn quit_request_reaches_running_instance_and_exits_at_once_when_none_runs() {
     // covers a live pipe that does not answer.)
     let (old_mutex_name, old_pipe) = names("quit_old");
     // SAFETY: NUL-terminated UTF-16 string; null attributes.
-    let old_mutex = unsafe { CreateMutexW(null(), 0, to_wide_null(&old_mutex_name).as_ptr()) };
+    let old_mutex = unsafe { CreateMutexW(null(), 0, wide(&old_mutex_name).as_ptr()) };
     assert!(!old_mutex.is_null());
     let old = request_quit_named(&old_mutex_name, &old_pipe, Duration::from_millis(150));
     assert_eq!(old, QuitOutcome::NoAnswer);
@@ -504,7 +462,8 @@ fn quit_request_enforces_same_user_and_local_pipe_acl() {
 
     // 1. Remote client via SMB loopback is refused with ERROR_ACCESS_DENIED.
     let remote = pipe.replacen(r"\\.\", r"\\127.0.0.1\", 1);
-    let err = connect(&remote, Instant::now()).expect_err("remote quit client must be refused");
+    let err =
+        Pipe::connect(&remote, Instant::now()).expect_err("remote quit client must be refused");
     assert_eq!(
         err.raw_os_error(),
         i32::try_from(ERROR_ACCESS_DENIED).ok(),
@@ -519,15 +478,13 @@ fn quit_request_enforces_same_user_and_local_pipe_acl() {
 
     // 3. Unknown kind byte on the pipe is ignored and never triggers Quit.
     let deadline = Instant::now() + DELIVER_WAIT;
-    let client = connect(&pipe, deadline).unwrap();
-    let ev = create_manual_event().unwrap();
+    let mut client = Pipe::connect(&pipe, deadline).unwrap();
     let mut bad = MAGIC.to_vec();
     bad.push(99);
-    write_all_until(client, &bad, ev, deadline).unwrap();
+    client.write_all(&bad, deadline).unwrap();
     let mut ack = [0u8];
-    assert!(read_exact_until(client, &mut ack, ev, deadline).is_err());
-    close(ev);
-    close(client);
+    assert!(client.read_exact(&mut ack, deadline).is_err());
+    drop(client);
 
     assert!(
         rx.recv_timeout(Duration::from_millis(200)).is_err(),
@@ -542,11 +499,11 @@ fn quit_returns_no_answer_within_bound_when_server_accepts_and_never_answers() {
     // Run under a bounded wait so a regression fails cleanly instead of hanging.
     let (mutex_name, pipe_name) = names("quit_silent_server");
     // SAFETY: NUL-terminated UTF-16 string; null attributes.
-    let mutex_handle = unsafe { CreateMutexW(null(), 0, to_wide_null(&mutex_name).as_ptr()) };
+    let mutex_handle = unsafe { CreateMutexW(null(), 0, wide(&mutex_name).as_ptr()) };
     assert!(!mutex_handle.is_null());
 
-    let wide_pipe = to_wide_null(&pipe_name);
-    let security = UserOnly::new().unwrap();
+    let wide_pipe = wide(&pipe_name);
+    let security = user_only().unwrap();
     let server_pipe = create_instance(&wide_pipe, true, &security).unwrap() as usize;
 
     let (accepted_tx, accepted_rx) = mpsc::channel();

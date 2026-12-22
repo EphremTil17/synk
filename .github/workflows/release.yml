@@ -117,10 +117,13 @@ jobs:
           $dependency = (cargo metadata --locked --format-version 1 | ConvertFrom-Json).packages.Where({ $_.source }, 'First')[0]
           $registry = Split-Path (Split-Path $dependency.manifest_path)
           $env:RUSTFLAGS = "--remap-path-prefix=$env:GITHUB_WORKSPACE=. --remap-path-prefix=$registry="
-          cargo build --release --locked -p synk-windows
-          if (Select-String -Path target/release/synk-windows.exe -SimpleMatch -Quiet -Pattern $registry) {
-            Write-Output "::warning::synk-windows.exe still holds paths under $registry; check the --remap-path-prefix flags of this step"
+          cargo build --release --locked -p synk-windows -p synk-helper
+          foreach ($exe in "synk-windows.exe", "synk-helper.exe") {
+            if (Select-String -Path "target/release/$exe" -SimpleMatch -Quiet -Pattern $registry) {
+              Write-Output "::warning::$exe still holds paths under $registry; check the --remap-path-prefix flags of this step"
+            }
           }
+          ./scripts/check-helper-exe.ps1 target/release/synk-helper.exe
       - name: Install pinned Inno Setup 6.6.1 (SHA-256 verified)
         shell: pwsh
         run: |
@@ -151,8 +154,9 @@ jobs:
           $buildDir = (Resolve-Path target/release).Path
           $distDir = (Resolve-Path dist).Path
           ISCC.exe "/DMyAppVersion=$env:VERSION" "/DBuildDir=$buildDir" "/DOutputDir=$distDir" installer/synk.iss
-          # The PDB of this exact exe: the exe names it (synk_windows.pdb) and holds its id.
-          Compress-Archive -Path target/release/synk_windows.pdb -DestinationPath "dist/Synk-$env:VERSION-symbols-windows.zip"
+          # The PDBs of these exact exes: each exe names its own (synk_windows.pdb,
+          # synk_helper.pdb) and holds its id.
+          Compress-Archive -Path target/release/synk_windows.pdb, target/release/synk_helper.pdb -DestinationPath "dist/Synk-$env:VERSION-symbols-windows.zip"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: windows

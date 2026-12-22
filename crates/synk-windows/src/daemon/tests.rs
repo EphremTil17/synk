@@ -28,6 +28,8 @@ use super::server::{self, forward_item, serve, start, Listen, Services};
 use super::transfers::{ClipboardWriter, SanitizeOnly};
 use super::*;
 use crate::clipboard::LocalClipboardItem;
+use crate::firewall::Elevated;
+use crate::helper::link::tests::Fake;
 use crate::notify::{Notifier, Received};
 
 struct TempDir(PathBuf);
@@ -848,7 +850,7 @@ fn a_crash_marker_is_reported_at_the_next_start_until_dismissed() {
     assert_eq!(json["crashed_last_run"], false);
     assert!(
         json.get("admin_helper").is_none(),
-        "admin_helper must be omitted from the 0.5.0 snapshot"
+        "admin_helper must be omitted where there is no helper"
     );
     assert!(json["update"].is_null());
     assert_eq!(json["app"]["version"], synk_core::APP_VERSION);
@@ -2296,7 +2298,7 @@ async fn input_block_resets_immediately_when_session_ends() {
     let (phone, _) = h.connect().await.unwrap();
     wait_for("the session", || h.state.sessions.is_active()).await;
     let session = h.state.sessions.current().unwrap();
-    h.state.set_input_block(Some(&session), 2, false);
+    h.state.set_input_block(Some(&session), 2);
     assert_eq!(h.state.snapshot().input_block, 2);
 
     drop(session);
@@ -2950,6 +2952,112 @@ async fn toggling_remote_input_sends_host_notice_4_once_then_0() {
         }
     );
     assert_eq!(h.state.snapshot().input_block, 0);
+}
+
+/// A8, A9: with the helper's link up a session's input goes through it, the phone is told, and no
+/// change of the block value takes that back, turning remote input on again included.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_session_uses_the_helper_and_the_phone_is_told() {
+    let sink = RecordingSink::default();
+    let h = harness_with("helper-session", true, isolated(&sink)).await;
+    let fake = Fake::new();
+    h.state.start_helper(fake.system());
+    let json = serde_json::to_value(h.state.snapshot()).unwrap();
+    assert_eq!(json["admin_helper"], "on", "also with no phone connected");
+    assert!(json.get("admin_helper_turning_on").is_none());
+
+    let (stream, _) = h.connect_raw(&h.phone, true).await.unwrap();
+    let (reader, writer) = stream.into_split();
+    let mut phone = Session::start(reader, writer);
+    wait_for("the link", || h.state.helper_link().state == LinkState::Up).await;
+    let key = KeyEventFrame {
+        text: "a".into(),
+        virtual_key: 0,
+        is_down: true,
+    };
+    phone.hi.send(ControlFrame::KeyEvent(key)).await.unwrap();
+    wait_for("the injector to get the key", || fake.injected_count() == 2).await;
+    assert_eq!(sink.0.load(Ordering::Relaxed), 0, "SendInput got nothing");
+
+    let session = h.state.sessions.current().unwrap();
+    h.state
+        .set_input_block(Some(&session), blocked::REMOTE_INPUT_OFF);
+    let on = SettingsPatch {
+        remote_input_enabled: Some(true),
+        ..Default::default()
+    };
+    h.state.apply_settings_patch(&on).unwrap();
+    for input_block in [4, 0] {
+        let told = tokio::time::timeout(Duration::from_secs(2), phone.incoming.recv())
+            .await
+            .expect("a HostNotice")
+            .expect("stream open");
+        let helper_on = true;
+        assert_eq!(
+            told,
+            ControlFrame::HostNotice {
+                input_block,
+                helper_on,
+            }
+        );
+    }
+}
+
+/// A9: while the administrator step runs the window sees `working` with what was asked for, and an
+/// update does not start.
+#[test]
+fn an_update_waits_for_the_administrator_step() {
+    let dir = TempDir::new("helper-step");
+    let state = DaemonState::with_dirs(dir.0.join("data"), dir.0.join("downloads")).unwrap();
+    let fake = Fake::new();
+    let exe = dir.0.join("synk-helper.exe");
+    fs::write(&exe, "").unwrap();
+    state.start_helper(HelperSystem {
+        shipped_exe: exe,
+        ..fake.system()
+    });
+    for asked in [true, false] {
+        let refreshes = state.ui_refreshes.load(Ordering::Relaxed);
+        let after = state.set_admin_helper(asked, |_, _| {
+            assert!(state.ui_refreshes.load(Ordering::Relaxed) > refreshes);
+            let json = serde_json::to_value(state.snapshot()).unwrap();
+            assert_eq!(json["admin_helper"], "working");
+            assert_eq!(json["admin_helper_turning_on"], asked);
+            let update = state.start_update_install_with(
+                || unreachable!("Synk must not exit"),
+                |_| unreachable!("nothing is installed"),
+            );
+            assert_eq!(
+                update.unwrap_err(),
+                "Finish the administrator prompt first."
+            );
+            Elevated::Exited(0)
+        });
+        assert_eq!(after.unwrap().admin_helper, Some("on"));
+    }
+}
+
+/// A9: without a helper (a Store build) the row is hidden and the command fails without a prompt.
+/// Nothing else in a Store build looks for one either.
+#[test]
+fn without_a_helper_there_is_no_row_and_the_command_fails() {
+    let dir = TempDir::new("no-helper");
+    let state = DaemonState::with_dirs(dir.0.join("data"), dir.0.join("downloads")).unwrap();
+    state.note_helper_session();
+    state.reread_helper();
+    let json = serde_json::to_value(state.snapshot()).unwrap();
+    assert!(json.get("admin_helper").is_none());
+    for enabled in [true, false] {
+        let refused = state.set_admin_helper(enabled, |_, _| unreachable!("a prompt"));
+        assert_eq!(
+            refused.unwrap_err(),
+            "This version of Synk has no admin helper."
+        );
+    }
+    if cfg!(feature = "store") {
+        assert!(HelperSystem::real().is_none());
+        assert_eq!(crate::helper::installed_revision("S-1-5-18"), None);
+    }
 }
 
 /// A Synk that is exiting announces itself no more, so no phone dials a PC that is about to go.

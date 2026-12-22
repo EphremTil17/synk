@@ -395,6 +395,16 @@ impl UpdateManager {
         lock(&self.state).as_ref().map(ActiveUpdate::view)
     }
 
+    /// Whether an update is being downloaded or installed.
+    pub(crate) fn is_installing(&self) -> bool {
+        lock(&self.state).as_ref().is_some_and(|update| {
+            matches!(
+                update.status,
+                UpdateStatus::Downloading | UpdateStatus::Ready
+            )
+        })
+    }
+
     pub(crate) fn offered_version(&self) -> Option<String> {
         lock(&self.state).as_ref().map(|u| u.version.to_string())
     }

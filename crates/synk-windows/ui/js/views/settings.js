@@ -1,5 +1,6 @@
 import { icons, sized } from "../icons.js";
-import { SEP, html, onActivate, setParts, setSelect, setText } from "../dom.js";
+import { SEP, html, keepFocus, onActivate, setParts, setSelect, setText } from "../dom.js";
+import { adminHelperRow } from "../status.js";
 import { flipSwitch, rowToggles, setSwitch } from "../switch.js";
 
 const SENS_MIN = 0.4;
@@ -103,12 +104,14 @@ export function createSettingsView(handlers) {
                 <button class="info-btn" type="button" id="btn-admin-info" aria-label="Why Windows blocks this" aria-expanded="false" aria-controls="tip-admin">${sized(icons.info, 16)}</button>
               </div>
               <div class="set-row-sub" id="sub-admin-helper"></div>
+              <button class="btn-small" type="button" id="btn-admin-helper" hidden></button>
               <div class="tip" role="group" aria-labelledby="tip-admin-title" id="tip-admin" hidden>
                 <div class="tip-title" id="tip-admin-title">Why Windows blocks this</div>
-                <p>Ordinary programs may not control administrator windows or UAC prompts. It is a Windows safety feature, so Synk stops there today.</p>
-                <p>Turning this on installs one small Windows service. Its only job is to pass your phone's pointer and keys on to those windows.</p>
-                <p>Remote-control apps such as AnyDesk, TeamViewer and RustDesk work the same way.</p>
-                <p>It needs one administrator approval. Turning it off removes the service completely.</p>
+                <p>Ordinary programs may not control administrator windows or UAC prompts. It is a Windows safety feature, so Synk stops there on its own.</p>
+                <p>Turning this on installs one small Windows service that passes your phone's pointer and keys on to them. It never works on the lock screen.</p>
+                <p>Remote-control apps such as AnyDesk, TeamViewer and RustDesk also use a service.</p>
+                <p>While it is on, another program running under your Windows account could use it too, for example to approve a UAC prompt. Leave it off if you don't need it.</p>
+                <p>It needs one administrator approval, and one more to turn it off, which removes the service completely.</p>
                 <button class="tip-link" type="button" id="btn-helper-source">See the helper's source code${sized(icons.open, 14)}</button>
               </div>
             </div>
@@ -191,6 +194,7 @@ export function createSettingsView(handlers) {
   const autostartToggle = $("#tgl-autostart");
   const checkUpdatesToggle = $("#tgl-check-updates");
   const adminToggle = $("#tgl-admin-helper");
+  const adminButton = $("#btn-admin-helper");
   const saveButton = $("#btn-save-dir");
   const resetButton = $("#btn-save-reset");
   const infoButton = $("#btn-admin-info");
@@ -220,7 +224,10 @@ export function createSettingsView(handlers) {
   checkUpdatesToggle.addEventListener("click", () =>
     flipSwitch(checkUpdatesToggle, (on) => handlers.updateSettings({ updates: { check_on_open: on } }))
   );
-  adminToggle.addEventListener("click", () => flipSwitch(adminToggle, handlers.setAdminHelper));
+  adminToggle.addEventListener("click", () => {
+    if (adminToggle.getAttribute("aria-disabled") !== "true") flipSwitch(adminToggle, handlers.setAdminHelper);
+  });
+  adminButton.addEventListener("click", () => handlers.setAdminHelper(true));
   otpSelect.addEventListener("change", () => handlers.updateSettings({ otp_auto_clear_secs: Number(otpSelect.value) }));
   logSelect.addEventListener("change", () => handlers.updateSettings({ log_level: logSelect.value }));
 
@@ -339,21 +346,19 @@ export function createSettingsView(handlers) {
       checkUpdatesToggle.parentElement.hidden = !hasCheckOnOpen;
       if (hasCheckOnOpen) setSwitch(checkUpdatesToggle, checkOnOpen);
 
-      const helper = snapshot.admin_helper;
+      const helper = adminHelperRow(snapshot);
       const helperRow = $("#row-admin-helper");
-      helperRow.hidden = !handlers.adminHelperAvailable(snapshot);
-      if (helperRow.hidden) closeTip();
-      setSwitch(adminToggle, helper === "on" || helper === "working");
-      const failed = helper === "failed";
-      helperRow.classList.toggle("has-error", failed);
-      setText(
-        $("#sub-admin-helper"),
-        failed
-          ? "The helper did not start. Turn this off and on to try again."
-          : helper === "working"
-            ? "Setting up the helper service…"
-            : "Adds a small helper service. Asks for administrator approval once."
-      );
+      helperRow.hidden = !helper;
+      if (helper) {
+        setSwitch(adminToggle, helper.on);
+        adminToggle.setAttribute("aria-disabled", String(helper.busy));
+        helperRow.classList.toggle("has-error", helper.failed);
+        setText($("#sub-admin-helper"), helper.line);
+        const wasFocused = document.activeElement === adminButton;
+        adminButton.hidden = !helper.button;
+        setText(adminButton, helper.button);
+        if (wasFocused) keepFocus(() => adminToggle);
+      } else closeTip();
 
       // The Save to choice lasts until Synk restarts; every start uses Downloads\Synk again.
       const custom = files.save_dir_default === false;

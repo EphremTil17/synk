@@ -100,6 +100,11 @@ mod store {
             Ok(false)
         }
 
+        pub(crate) const fn is_installing(&self) -> bool {
+            let _ = self;
+            false
+        }
+
         pub(crate) fn begin_install(&self) -> Result<Option<VerifiedRelease>, String> {
             let _ = self;
             Err("No update is available.".to_owned())

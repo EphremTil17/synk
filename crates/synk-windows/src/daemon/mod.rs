@@ -1,7 +1,7 @@
 //! Background daemon state, filesystem layout, pairing coordination, and telemetry.
 
 mod blocked;
-mod foreground;
+pub(crate) mod foreground;
 pub(crate) mod hub;
 pub(crate) mod input;
 mod net;
@@ -33,6 +33,7 @@ use synk_core::config::{
 use synk_core::crypto::{build_server_config, random_bytes, DeviceIdentity, PeerTrustMode};
 use synk_core::error::{SynkError, SynkResult};
 use synk_core::fsutil::write_atomic;
+use synk_core::host_input::InputSink;
 use tauri::{AppHandle, Emitter, Manager};
 use tracing::{info, warn};
 use windows_sys::core::GUID;
@@ -45,6 +46,7 @@ use windows_sys::Win32::UI::Shell::{
 use crate::clipboard::WindowsClipboard;
 use crate::crash::{self, AppIdentity};
 use crate::files::{current_root, sweep_partials, SaveRoot, PARTIAL_MAX_AGE};
+use crate::helper::{HelperLink, HelperSystem, LinkState, LinkView, Row};
 use crate::notify::{Notifier, Silent};
 use crate::shell;
 use hub::{Book, Launch, TransferRow, TRANSFERS_FILE};
@@ -216,6 +218,13 @@ pub(crate) struct DaemonSnapshot {
     /// window is in front, 2 a UAC prompt is up, 3 the PC is locked, 4 remote input is off); 0
     /// without a session.
     pub input_block: u8,
+    /// The admin helper's Settings row: `off`, `on`, `failed`, `outdated`, or `working` while an
+    /// administrator step runs. Left out where there is no helper (Store builds).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub admin_helper: Option<&'static str>,
+    /// While `admin_helper` is `working`: whether the step turns the helper on.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub admin_helper_turning_on: Option<bool>,
     /// An available, downloading, ready, or failed Windows update; always `None` in Store builds.
     pub update: Option<SnapshotUpdate>,
     /// A panic was logged during the previous run and the notice has not been dismissed.
@@ -402,6 +411,8 @@ pub(crate) struct DaemonState {
     network_facts: Mutex<NetworkFacts>,
     /// True until network facts are read after startup or after an interface change while hidden.
     network_stale: AtomicBool,
+    /// The link to the admin helper; set when the daemon's loops start, never in a Store build.
+    helper: OnceLock<Arc<HelperLink>>,
     /// Where the network facts come from and how to ask for a fresh read; set when the daemon's
     /// loops start.
     network_source: OnceLock<NetworkSource>,
@@ -555,6 +566,7 @@ impl DaemonState {
             input_block: AtomicU8::new(0),
             network_facts: Mutex::new(NetworkFacts::default()),
             network_stale: AtomicBool::new(true),
+            helper: OnceLock::new(),
             network_source: OnceLock::new(),
             abrupt_shutdown: AtomicBool::new(false),
             exiting: Arc::new(AtomicBool::new(false)),
@@ -720,6 +732,7 @@ impl DaemonState {
             &lock(&self.network_facts),
             session.as_ref().and_then(|s| s.local_ip),
         );
+        let helper = self.helper.get().map(|helper| helper.row());
 
         DaemonSnapshot {
             listen_error: lock(&self.listen_error).clone(),
@@ -735,6 +748,8 @@ impl DaemonState {
             app: crash::app_identity(),
             input_block: self.input_block.load(Ordering::Relaxed),
             network,
+            admin_helper: helper.map(Row::name),
+            admin_helper_turning_on: helper.and_then(Row::turning_on),
             update: self.updater.snapshot_view(),
             crashed_last_run: self.crashed_last_run.load(Ordering::Relaxed),
         }
@@ -898,15 +913,80 @@ impl DaemonState {
         is_window_shown(&window.is_visible(), &window.is_minimized())
     }
 
-    /// Record the current session's blocked-input value: the phone is told (`HostNotice`, sent
-    /// only when it or `helper_on` changed) and the window hears of a change.
-    pub(crate) fn set_input_block(
+    /// How the link to the admin helper stands.
+    pub(crate) fn helper_link(&self) -> LinkView {
+        self.helper
+            .get()
+            .map_or_else(LinkView::default, |helper| helper.view())
+    }
+
+    /// Start keeping the link to the admin helper that `system` describes.
+    pub(crate) fn start_helper(self: &Arc<Self>, system: HelperSystem) {
+        let state = Arc::downgrade(self);
+        let started = HelperLink::start(system, move || {
+            if let Some(state) = state.upgrade() {
+                state.notify_ui();
+            }
+        });
+        match started {
+            Ok(helper) => {
+                let _ = self.helper.set(helper);
+                self.notify_ui();
+            }
+            Err(err) => warn!(error = %err, "could not start the admin helper's link"),
+        }
+    }
+
+    /// Where a new session's input goes: through the admin helper while its link is up, else to
+    /// `local`.
+    pub(crate) fn input_sink(&self, local: Box<dyn InputSink>) -> Box<dyn InputSink> {
+        match self.helper.get() {
+            Some(helper) => helper.sink(local),
+            None => local,
+        }
+    }
+
+    /// Tell the link whether a phone is connected and remote input is on.
+    pub(crate) fn note_helper_session(&self) {
+        if let Some(helper) = self.helper.get() {
+            let session = self.sessions.current().map(|s| s.generation);
+            helper.note_session(session, self.input.enabled());
+        }
+    }
+
+    /// Look again whether the admin helper is installed.
+    pub(crate) fn reread_helper(&self) {
+        if let Some(helper) = self.helper.get() {
+            helper.reread();
+        }
+    }
+
+    /// Install, update or repair the admin helper, or remove it, through one administrator prompt
+    /// that `elevate` raises. Waits until that is over.
+    pub(crate) fn set_admin_helper(
         &self,
-        session: Option<&sessions::ActiveSession>,
-        value: u8,
-        helper_on: bool,
-    ) {
+        enabled: bool,
+        elevate: impl FnOnce(&Path, &str) -> crate::firewall::Elevated,
+    ) -> Result<DaemonSnapshot, String> {
+        let helper = self
+            .helper
+            .get()
+            .ok_or("This version of Synk has no admin helper.")?;
+        // Setup runs when the download ends, and could not replace a `synk-helper.exe` that is
+        // running.
+        if self.updater.is_installing() {
+            return Err("Synk is being updated. Try again when that is done.".into());
+        }
+        helper.run_step(enabled, elevate)?;
+        Ok(self.snapshot())
+    }
+
+    /// Record the current session's blocked-input value: the phone is told (`HostNotice`, sent
+    /// only when it or whether the admin helper's link is up changed) and the window hears of a
+    /// change.
+    pub(crate) fn set_input_block(&self, session: Option<&sessions::ActiveSession>, value: u8) {
         if let Some(session) = session {
+            let helper_on = self.helper_link().state == LinkState::Up;
             session.notify_host(value, helper_on);
         }
         if self.input_block.swap(value, Ordering::Relaxed) != value {
@@ -1183,12 +1263,13 @@ impl DaemonState {
 
         *write_lock(&self.config) = next.clone();
         self.input.set_enabled(next.input.remote_input_enabled);
+        self.note_helper_session();
         if patch.remote_input_enabled.is_some() {
             if let Some(session) = self.sessions.current() {
                 if !next.input.remote_input_enabled {
-                    self.set_input_block(Some(&session), blocked::REMOTE_INPUT_OFF, false);
+                    self.set_input_block(Some(&session), blocked::REMOTE_INPUT_OFF);
                 } else if self.input_block.load(Ordering::Relaxed) == blocked::REMOTE_INPUT_OFF {
-                    self.set_input_block(Some(&session), blocked::FLOWS, false);
+                    self.set_input_block(Some(&session), blocked::FLOWS);
                 }
             }
         }
@@ -1315,6 +1396,10 @@ impl DaemonState {
         exit: impl FnOnce() + Send + 'static,
         spawn: impl FnOnce(Box<dyn FnOnce() + Send>) -> io::Result<()>,
     ) -> Result<(), String> {
+        // Setup could not replace a `synk-helper.exe` that is running.
+        if (self.helper.get()).is_some_and(|helper| helper.row().turning_on().is_some()) {
+            return Err("Finish the administrator prompt first.".into());
+        }
         let Some(release) = self.updater.begin_install()? else {
             return Ok(());
         };

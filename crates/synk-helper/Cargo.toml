@@ -1,0 +1,46 @@
+[package]
+name = "synk-helper"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+build = "build.rs"
+
+[lib]
+
+# Only starts the library: every test lives there, and the exe never runs in one.
+[[bin]]
+name = "synk-helper"
+path = "src/main.rs"
+test = false
+doc = false
+
+[lints]
+workspace = true
+
+# Runs with system rights: nothing but the Win32 bindings and `std`, so that all of it can be read.
+[dependencies]
+windows-sys = { workspace = true, features = [
+    "Win32_Foundation",
+    "Win32_Security",
+    "Win32_Security_Authorization",
+    "Win32_Storage_FileSystem",
+    "Win32_System_Com",
+    "Win32_System_EventLog",
+    "Win32_System_IO",
+    "Win32_System_LibraryLoader",
+    "Win32_System_Pipes",
+    "Win32_System_Registry",
+    "Win32_System_RemoteDesktop",
+    "Win32_System_Services",
+    "Win32_System_StationsAndDesktops",
+    "Win32_System_SystemInformation",
+    "Win32_System_Threading",
+    "Win32_UI_Input_KeyboardAndMouse",
+    "Win32_UI_Shell",
+    "Win32_UI_WindowsAndMessaging",
+] }
+
+# The icon and version information, with the crate Tauri's own build step uses.
+[build-dependencies]
+tauri-winres = "0.3"

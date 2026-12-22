@@ -1566,6 +1566,7 @@ impl DaemonState {
     /// A session became live: queued sends start on it.
     pub(crate) fn on_session_started(self: &Arc<Self>, session: &ActiveSession) {
         *lock(&self.last_peer) = Some(session.device_name.clone());
+        self.note_helper_session();
         let queued: Vec<u64> = lock(&self.transfers)
             .entries
             .iter()

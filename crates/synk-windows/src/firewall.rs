@@ -35,7 +35,7 @@ use windows_sys::Win32::UI::Shell::{
 use windows_sys::Win32::UI::WindowsAndMessaging::SW_HIDE;
 
 /// What the user sees when they decline the administrator prompt (contract wording).
-pub(crate) const DECLINED: &str = "Windows did not get permission to change the firewall.";
+pub(crate) const DECLINED: &str = "Windows did not get permission to make the change.";
 
 /// Returned when the user asks to fix the firewall on a Public network (Decision PCD-3).
 pub(crate) const PUBLIC_REFUSED: &str = "Synk does not change the firewall for Public networks.";
@@ -509,6 +509,17 @@ pub(crate) enum Elevated {
     Failed(String),
 }
 
+impl Elevated {
+    /// The code the program exited with, or why it never ran, for the user.
+    pub(crate) fn exit_code(self) -> Result<u32, String> {
+        match self {
+            Self::Exited(code) => Ok(code),
+            Self::Declined => Err(DECLINED.into()),
+            Self::Failed(reason) => Err(format!("Windows could not ask for permission: {reason}")),
+        }
+    }
+}
+
 /// Check that `exe` is a usable Windows executable path: non-empty valid UTF-8 with no quotes or
 /// control characters (which are illegal in Windows paths). Characters such as `&`, `^`, `!`, `%`,
 /// spaces, parentheses, and non-ASCII letters are all valid and accepted.
@@ -531,19 +542,17 @@ pub(crate) fn fix_rule(
     elevate: impl FnOnce(&Path, &str) -> Elevated,
 ) -> Result<(), String> {
     let _ = validate_exe_path(exe)?;
-    match elevate(exe, target.allow_args()) {
-        Elevated::Exited(0) => Ok(()),
+    match elevate(exe, target.allow_args()).exit_code()? {
+        0 => Ok(()),
         // The elevated mode exits with the failure's HRESULT (`dispatch_elevated`).
-        Elevated::Exited(code) if code.cast_signed() < 0 => Err(format!(
+        code if code.cast_signed() < 0 => Err(format!(
             "Windows could not update the firewall rule: {}",
             windows::core::Error::from_hresult(windows::core::HRESULT(code.cast_signed()))
                 .message()
         )),
-        Elevated::Exited(code) => Err(format!(
+        code => Err(format!(
             "Windows could not update the firewall rule (helper ended with {code})."
         )),
-        Elevated::Declined => Err(DECLINED.into()),
-        Elevated::Failed(reason) => Err(format!("Windows could not ask for permission: {reason}")),
     }
 }
 

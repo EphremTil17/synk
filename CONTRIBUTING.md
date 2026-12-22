@@ -14,6 +14,7 @@ crates/
 ├── synk-core/      shared Rust engine: protocol, crypto, sessions, transfers (Windows, Linux, Android)
 ├── synk-ffi/       the Android engine: synk-core behind a JNI bridge, built as libsynk_ffi.so
 ├── synk-windows/   the PC app: a Tauri v2 tray app with a plain ES-module UI (Windows only)
+├── synk-helper/    the optional admin helper, a Windows service: windows-sys and std only (Windows only)
 ├── synk-bench/     input-latency benchmark for the Windows host path (Windows only)
 └── synk-android/   the Android app: Kotlin, Views, Gradle
 ```
@@ -22,8 +23,8 @@ crates/
 
 - **Rust** through rustup. `rust-toolchain.toml` pins the compiler (with rustfmt, clippy and the
   `aarch64-linux-android` target), and rustup installs it on first use.
-- **Windows 10 or 11** to build and test `synk-windows` and `synk-bench` (WebView2 is part of
-  Windows). `synk-core` and `synk-ffi` also build and test on Linux.
+- **Windows 10 or 11** to build and test `synk-windows`, `synk-helper` and `synk-bench` (WebView2 is
+  part of Windows). `synk-core` and `synk-ffi` also build and test on Linux.
 - **For the Android app:** JDK 21, Gradle 8.11.1, the Android SDK (platform 35), NDK
   27.1.12297006 and `cargo install cargo-ndk --version 4.1.2`.
   `scripts/build-android.ps1` expects them in an untracked `.toolchain/` folder at the repo root
@@ -190,14 +191,16 @@ will need to download and install the new release manually once. The signed mess
 To build the Windows installer locally (Inno Setup 6.6.1+):
 
 ```powershell
-cargo build --release --locked -p synk-windows
+cargo build --release --locked -p synk-windows -p synk-helper
 ISCC.exe /DMyAppVersion=0.5.0 /DBuildDir=..\target\release /DOutputDir=..\dist installer\synk.iss
 ```
 
 Note: uninstalling Synk removes the program folder, shortcuts, Start menu and Send to entries, and
 the per-user `Run` startup value. Interactive uninstall asks once whether to remove Synk's Windows
 Firewall rule (running `synk-windows.exe --fix-firewall remove` with administrator permission before
-files are deleted); silent uninstall leaves the firewall rule untouched.
+files are deleted); silent uninstall leaves the firewall rule untouched. When the admin helper is
+installed, interactive uninstall also asks whether to remove it, again with administrator permission;
+silent uninstall leaves it, and it can be removed in Settings > Apps > Synk Helper.
 
 Local release builds use the same key when the same variables are set (`SYNK_KEYSTORE_FILE` may
 point at the keystore instead of `SYNK_KEYSTORE_BASE64`), or from an untracked

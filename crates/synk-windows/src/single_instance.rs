@@ -8,46 +8,42 @@
 use std::ffi::OsString;
 use std::io;
 use std::os::windows::ffi::{OsStrExt, OsStringExt};
+use std::os::windows::io::{AsHandle, AsRawHandle, BorrowedHandle, FromRawHandle, OwnedHandle};
 use std::path::{Component, Path, PathBuf, Prefix};
 use std::ptr::{null, null_mut};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use synk_helper::pipe::Pipe;
+use synk_helper::security::{self, process_user, user_sid, Descriptor};
+use synk_helper::wide;
 use windows_sys::Win32::Foundation::{
-    CloseHandle, GetLastError, LocalFree, ERROR_ACCESS_DENIED, ERROR_ALREADY_EXISTS,
-    ERROR_IO_PENDING, ERROR_PIPE_BUSY, ERROR_PIPE_CONNECTED, GENERIC_READ, GENERIC_WRITE, HANDLE,
-    INVALID_HANDLE_VALUE, WAIT_OBJECT_0,
+    CloseHandle, GetLastError, ERROR_ACCESS_DENIED, ERROR_ALREADY_EXISTS, ERROR_PIPE_CONNECTED,
+    HANDLE, INVALID_HANDLE_VALUE,
 };
-use windows_sys::Win32::Security::Authorization::{
-    ConvertSidToStringSidW, ConvertStringSecurityDescriptorToSecurityDescriptorW, GetSecurityInfo,
-    SDDL_REVISION_1, SE_KERNEL_OBJECT,
-};
-use windows_sys::Win32::Security::{
-    GetTokenInformation, TokenUser, OWNER_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR, PSID,
-    SECURITY_ATTRIBUTES, TOKEN_QUERY, TOKEN_USER,
-};
+use windows_sys::Win32::Security::SECURITY_ATTRIBUTES;
 use windows_sys::Win32::Storage::FileSystem::{
-    CreateFileW, FlushFileBuffers, GetLongPathNameW, ReadFile, WriteFile,
-    FILE_FLAG_FIRST_PIPE_INSTANCE, FILE_FLAG_OVERLAPPED, OPEN_EXISTING, PIPE_ACCESS_DUPLEX,
-    SECURITY_IDENTIFICATION, SECURITY_SQOS_PRESENT, SYNCHRONIZE,
+    FlushFileBuffers, GetLongPathNameW, ReadFile, WriteFile, FILE_FLAG_FIRST_PIPE_INSTANCE,
+    PIPE_ACCESS_DUPLEX, SYNCHRONIZE,
 };
 use windows_sys::Win32::System::Diagnostics::ToolHelp::{
     CreateToolhelp32Snapshot, Process32FirstW, Process32NextW, PROCESSENTRY32W, TH32CS_SNAPPROCESS,
 };
 use windows_sys::Win32::System::Pipes::{
     ConnectNamedPipe, CreateNamedPipeW, DisconnectNamedPipe, GetNamedPipeServerProcessId,
-    WaitNamedPipeW, PIPE_READMODE_BYTE, PIPE_REJECT_REMOTE_CLIENTS, PIPE_TYPE_BYTE,
-    PIPE_UNLIMITED_INSTANCES, PIPE_WAIT,
+    PIPE_READMODE_BYTE, PIPE_REJECT_REMOTE_CLIENTS, PIPE_TYPE_BYTE, PIPE_UNLIMITED_INSTANCES,
+    PIPE_WAIT,
 };
 use windows_sys::Win32::System::RemoteDesktop::ProcessIdToSessionId;
 use windows_sys::Win32::System::Threading::{
-    CreateEventW, CreateMutexW, GetCurrentProcess, GetCurrentProcessId, OpenMutexW, OpenProcess,
-    OpenProcessToken, QueryFullProcessImageNameW, ResetEvent, WaitForSingleObject,
+    CreateMutexW, GetCurrentProcessId, OpenMutexW, OpenProcess, QueryFullProcessImageNameW,
     PROCESS_QUERY_LIMITED_INFORMATION,
 };
-use windows_sys::Win32::System::IO::{CancelIoEx, GetOverlappedResult, OVERLAPPED};
 use windows_sys::Win32::UI::WindowsAndMessaging::{MessageBoxW, MB_ICONINFORMATION, MB_OK};
+
+use crate::daemon::foreground::{synk_is_above_normal, synk_outranks_process};
+use crate::helper;
 
 const MUTEX_NAME: &str = "Local\\SynkWindowsDaemon_SingleInstance_v1";
 
@@ -242,7 +238,9 @@ fn query_user_process_path(pid: u32, expected_sid: &str) -> Option<PathBuf> {
     if proc.is_null() {
         return None;
     }
-    let matches_user = process_user(proc).is_ok_and(|sid| sid == expected_sid);
+    // SAFETY: `proc` is open and closed only at the end of this function.
+    let process = unsafe { BorrowedHandle::borrow_raw(proc) };
+    let matches_user = process_user(process).is_ok_and(|sid| sid == expected_sid);
     let path = if matches_user {
         let mut buf = vec![0u16; 32_768];
         let mut len = len_u32(buf.len());
@@ -269,7 +267,7 @@ pub(crate) fn request_quit() -> QuitOutcome {
 }
 
 pub(crate) fn request_quit_named(mutex_name: &str, pipe: &str, wait: Duration) -> QuitOutcome {
-    let wide = to_wide_null(mutex_name);
+    let wide = wide(mutex_name);
     // SAFETY: `wide` is a NUL-terminated UTF-16 string that outlives the call.
     let existing = unsafe { OpenMutexW(SYNCHRONIZE, 0, wide.as_ptr()) };
     if existing.is_null() {
@@ -362,7 +360,7 @@ impl SingleInstanceGuard {
         request: Option<&Request>,
         wait: Duration,
     ) -> Launch {
-        let mutex_name = to_wide_null(mutex_name);
+        let mutex_name = wide(mutex_name);
         let mut deadline = Instant::now() + wait;
         let mut broken_off = false;
         loop {
@@ -389,7 +387,8 @@ impl SingleInstanceGuard {
             // No pipe yet (still starting) or no more (ending): nothing was asked, so only the
             // deadline ends the asking.
             let answer = user_sid().ok().and_then(|me| {
-                let client = connect(pipe, deadline.min(Instant::now() + CONNECT_SLICE)).ok()?;
+                let client =
+                    Pipe::connect(pipe, deadline.min(Instant::now() + CONNECT_SLICE)).ok()?;
                 Some(ask(client, request, deadline, &me))
             });
             if matches!(answer, Some(Err(_))) && !broken_off {
@@ -428,145 +427,43 @@ fn pipe_name() -> io::Result<String> {
     Ok(format!(r"\\.\pipe\Synk-{}-{session}", user_sid()?))
 }
 
-/// The current user's SID as text (`S-1-5-21-...`).
-pub(crate) fn user_sid() -> io::Result<String> {
-    // SAFETY: the pseudo-handle of this process is always valid and needs no closing.
-    process_user(unsafe { GetCurrentProcess() })
-}
-
-/// The SID, as text, of the user the process `process` runs as.
-fn process_user(process: HANDLE) -> io::Result<String> {
-    let mut token: HANDLE = null_mut();
-    // SAFETY: `process` is a live process handle; `token` is closed below.
-    if unsafe { OpenProcessToken(process, TOKEN_QUERY, &raw mut token) } == 0 {
-        return Err(io::Error::last_os_error());
-    }
-    let mut buffer = vec![0u64; 64];
-    let mut needed = 0;
-    // SAFETY: the buffer is 512 bytes, 8-byte aligned, and its size is passed.
-    let ok = unsafe {
-        GetTokenInformation(
-            token,
-            TokenUser,
-            buffer.as_mut_ptr().cast(),
-            len_u32(buffer.len() * 8),
-            &raw mut needed,
-        )
-    };
-    let result = if ok == 0 {
-        Err(io::Error::last_os_error())
-    } else {
-        // SAFETY: on success the buffer starts with a TOKEN_USER whose SID points into it, and
-        // the SID stays valid while `buffer` lives.
-        unsafe { sid_text((*buffer.as_ptr().cast::<TOKEN_USER>()).User.Sid) }
-    };
-    close(token);
-    result
-}
-
-/// # Safety
-/// `sid` must point to a valid SID.
-unsafe fn sid_text(sid: PSID) -> io::Result<String> {
-    let mut text = null_mut();
-    // SAFETY: the caller promises a valid SID; `text` is freed with LocalFree.
-    if unsafe { ConvertSidToStringSidW(sid, &raw mut text) } == 0 {
-        return Err(io::Error::last_os_error());
-    }
-    // SAFETY: `text` is a NUL-terminated wide string from the call above.
-    let sid = unsafe { from_wide_ptr(text) };
-    // SAFETY: allocated by `ConvertSidToStringSidW`.
-    unsafe { LocalFree(text.cast()) };
-    Ok(sid)
-}
-
-/// The owner of the pipe the client handle `pipe` is connected to, and the user of the process
+/// The owner of the pipe `pipe` is connected to, and the user of the process
 /// serving it. Another user can create a pipe of this name first (names are machine-wide and
 /// guessable), but can neither make this user its owner nor serve it from this user's process.
-fn pipe_users(pipe: HANDLE) -> io::Result<(String, String)> {
-    let mut owner: PSID = null_mut();
-    let mut descriptor = null_mut();
-    // SAFETY: `pipe` is an open client handle with read-control access; the descriptor that
-    // `owner` points into is freed below.
-    let status = unsafe {
-        GetSecurityInfo(
-            pipe,
-            SE_KERNEL_OBJECT,
-            OWNER_SECURITY_INFORMATION,
-            &raw mut owner,
-            null_mut(),
-            null_mut(),
-            null_mut(),
-            &raw mut descriptor,
-        )
-    };
-    if status != 0 {
-        return Err(io::Error::from_raw_os_error(
-            i32::try_from(status).unwrap_or(i32::MAX),
-        ));
-    }
-    // SAFETY: `owner` points into `descriptor`, which is still allocated.
-    let owner_sid = unsafe { sid_text(owner) };
-    // SAFETY: allocated by `GetSecurityInfo`.
-    unsafe { LocalFree(descriptor) };
+fn pipe_users(pipe: &Pipe) -> io::Result<(String, String)> {
+    let owner = security::owner(pipe.as_handle())?;
     let mut pid = 0;
     // SAFETY: `pipe` is an open client handle; the out-pointer is valid.
-    if unsafe { GetNamedPipeServerProcessId(pipe, &raw mut pid) } == 0 {
+    if unsafe { GetNamedPipeServerProcessId(pipe.as_handle().as_raw_handle(), &raw mut pid) } == 0 {
         return Err(io::Error::last_os_error());
     }
-    // SAFETY: plain call; the handle is closed below.
+    // SAFETY: plain call; the handle is owned below.
     let server = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) };
     if server.is_null() {
         return Err(io::Error::last_os_error());
     }
-    let server_user = process_user(server);
-    close(server);
-    Ok((owner_sid?, server_user?))
+    // SAFETY: just opened, and owned by nothing else.
+    let server = unsafe { OwnedHandle::from_raw_handle(server) };
+    Ok((owner, process_user(server.as_handle())?))
 }
 
-/// A security descriptor that lets only the current user open the pipe, freed on drop.
-struct UserOnly(PSECURITY_DESCRIPTOR);
-
-// SAFETY: the descriptor is immutable once built and only read by `CreateNamedPipeW`.
-unsafe impl Send for UserOnly {}
-
-impl UserOnly {
-    fn new() -> io::Result<Self> {
-        // Owned by this user, with a protected DACL of one entry, generic all for this user: no one
-        // else, not even administrators or SYSTEM, may open the pipe. The owner is named outright:
-        // left out, an elevated Synk's pipe would be owned by the Administrators group, and its own
-        // second launch would refuse it as a stranger's.
-        let user = user_sid()?;
-        let sddl = to_wide_null(&format!("O:{user}D:P(A;;GA;;;{user})"));
-        let mut descriptor = null_mut();
-        // SAFETY: `sddl` is NUL-terminated; the descriptor is freed in `drop`.
-        let ok = unsafe {
-            ConvertStringSecurityDescriptorToSecurityDescriptorW(
-                sddl.as_ptr(),
-                SDDL_REVISION_1,
-                &raw mut descriptor,
-                null_mut(),
-            )
-        };
-        if ok == 0 {
-            return Err(io::Error::last_os_error());
-        }
-        Ok(Self(descriptor))
-    }
-}
-
-impl Drop for UserOnly {
-    fn drop(&mut self) {
-        // SAFETY: allocated by `ConvertStringSecurityDescriptorToSecurityDescriptorW`.
-        unsafe { LocalFree(self.0) };
-    }
+/// A security descriptor that lets only the current user open the pipe.
+///
+/// Owned by this user, with a protected DACL of one entry, generic all for this user: no one
+/// else, not even administrators or SYSTEM, may open the pipe. The owner is named outright:
+/// left out, an elevated Synk's pipe would be owned by the Administrators group, and its own
+/// second launch would refuse it as a stranger's.
+fn user_only() -> io::Result<Descriptor> {
+    let user = user_sid()?;
+    Descriptor::from_sddl(&format!("O:{user}D:P(A;;GA;;;{user})"))
 }
 
 /// Create one instance of the pipe `name`. The first one claims the name, so no one else can
 /// create it; remote clients are refused.
-fn create_instance(name: &[u16], first: bool, security: &UserOnly) -> io::Result<HANDLE> {
+fn create_instance(name: &[u16], first: bool, security: &Descriptor) -> io::Result<HANDLE> {
     let attributes = SECURITY_ATTRIBUTES {
         nLength: len_u32(size_of::<SECURITY_ATTRIBUTES>()),
-        lpSecurityDescriptor: security.0,
+        lpSecurityDescriptor: security.as_ptr(),
         bInheritHandle: 0,
     };
     let flags = if first {
@@ -601,8 +498,8 @@ pub(crate) fn serve(
     exiting: Arc<AtomicBool>,
     on_request: impl Fn(Request) + Send + Sync + 'static,
 ) -> io::Result<()> {
-    let wide_name = to_wide_null(name);
-    let security = UserOnly::new()?;
+    let wide_name = wide(name);
+    let security = user_only()?;
     let first = create_instance(&wide_name, true, &security)? as usize;
     let on_request = Arc::new(on_request);
     let spawned = std::thread::Builder::new()
@@ -666,225 +563,26 @@ fn answer(pipe: HANDLE, exiting: &AtomicBool, on_request: &dyn Fn(Request)) {
 /// unless the pipe is owned and served by the user `me`.
 fn deliver(name: &str, request: &Request, wait: Duration, me: &str) -> io::Result<u8> {
     let deadline = Instant::now() + wait;
-    ask(connect(name, deadline)?, request, deadline, me)
+    ask(Pipe::connect(name, deadline)?, request, deadline, me)
 }
 
-/// [`deliver`] on the connected client handle `pipe`, which this closes.
-fn ask(pipe: HANDLE, request: &Request, deadline: Instant, me: &str) -> io::Result<u8> {
-    let event = create_manual_event();
-    let sent = event.and_then(|event| {
-        let res = pipe_users(pipe)
-            .and_then(|(owner, server)| {
-                if owner == me && server == me {
-                    Ok(())
-                } else {
-                    Err(io::Error::new(
-                        io::ErrorKind::PermissionDenied,
-                        format!("the hand-off pipe belongs to {owner}, served as {server}"),
-                    ))
-                }
-            })
-            .and_then(|()| write_all_until(pipe, &request.encode(), event, deadline))
-            .and_then(|()| {
-                let mut ack = [0u8];
-                read_exact_until(pipe, &mut ack, event, deadline)?;
-                if matches!(ack[0], ACK_TAKEN | ACK_EXITING) {
-                    Ok(ack[0])
-                } else {
-                    Err(io::Error::other("the running Synk refused the request"))
-                }
-            });
-        close(event);
-        res
-    });
-    close(pipe);
-    sent
-}
-
-fn create_manual_event() -> io::Result<HANDLE> {
-    // SAFETY: manual-reset, initially non-signaled, unnamed event; caller closes handle.
-    let event = unsafe { CreateEventW(null(), 1, 0, null()) };
-    if event.is_null() {
-        Err(io::Error::last_os_error())
-    } else {
-        Ok(event)
-    }
-}
-
-fn remaining_ms(deadline: Instant) -> Option<u32> {
-    let rem = deadline.checked_duration_since(Instant::now())?;
-    if rem.is_zero() {
-        return None;
-    }
-    let ms = rem.as_millis().clamp(1, u128::from(u32::MAX - 1));
-    u32::try_from(ms).ok()
-}
-
-/// An overlapped client handle on the pipe `name`; retries until `deadline` while it does not
-/// exist yet or is busy.
-fn connect(name: &str, deadline: Instant) -> io::Result<HANDLE> {
-    let wide_name = to_wide_null(name);
-    loop {
-        // SAFETY: `wide_name` is NUL-terminated; the server may only identify, not impersonate.
-        let pipe = unsafe {
-            CreateFileW(
-                wide_name.as_ptr(),
-                GENERIC_READ | GENERIC_WRITE,
-                0,
-                null(),
-                OPEN_EXISTING,
-                FILE_FLAG_OVERLAPPED | SECURITY_SQOS_PRESENT | SECURITY_IDENTIFICATION,
-                null_mut(),
-            )
-        };
-        if pipe != INVALID_HANDLE_VALUE {
-            return Ok(pipe);
-        }
-        let err = io::Error::last_os_error();
-        let Some(rem_ms) = remaining_ms(deadline) else {
-            return Err(err);
-        };
-        if err.raw_os_error() == i32::try_from(ERROR_PIPE_BUSY).ok() {
-            // SAFETY: as above.
-            unsafe { WaitNamedPipeW(wide_name.as_ptr(), rem_ms.min(200)) };
-        } else {
-            std::thread::sleep(Duration::from_millis(u64::from(rem_ms.min(50))));
-        }
-    }
-}
-
-fn wait_overlapped(pipe: HANDLE, ov: &mut OVERLAPPED, deadline: Instant) -> io::Result<u32> {
-    let mut transferred = 0u32;
-    let Some(rem_ms) = remaining_ms(deadline) else {
-        // SAFETY: `pipe` and `ov` are live for this pending I/O; wait for cancellation to complete
-        // before returning so the kernel cannot touch `ov` or caller buffers after stack unwind.
-        unsafe {
-            CancelIoEx(pipe, &raw const *ov);
-            GetOverlappedResult(pipe, &raw const *ov, &raw mut transferred, 1);
-        }
+/// [`deliver`] on the connected client end `pipe`.
+fn ask(mut pipe: Pipe, request: &Request, deadline: Instant, me: &str) -> io::Result<u8> {
+    let (owner, server) = pipe_users(&pipe)?;
+    if owner != me || server != me {
         return Err(io::Error::new(
-            io::ErrorKind::TimedOut,
-            "hand-off pipe timed out",
+            io::ErrorKind::PermissionDenied,
+            format!("the hand-off pipe belongs to {owner}, served as {server}"),
         ));
-    };
-    // SAFETY: `ov.hEvent` is a live manual-reset event created by `create_manual_event`.
-    let waited = unsafe { WaitForSingleObject(ov.hEvent, rem_ms) };
-    if waited == WAIT_OBJECT_0 {
-        // SAFETY: the overlapped operation has completed because its event is signaled.
-        let ok = unsafe { GetOverlappedResult(pipe, &raw const *ov, &raw mut transferred, 0) };
-        if ok == 0 {
-            return Err(io::Error::last_os_error());
-        }
-        return Ok(transferred);
     }
-    // SAFETY: cancel the pending I/O and block until the kernel completes cancellation so `ov`
-    // and caller buffers remain valid until the kernel is done with them.
-    unsafe {
-        CancelIoEx(pipe, &raw const *ov);
-        GetOverlappedResult(pipe, &raw const *ov, &raw mut transferred, 1);
+    pipe.write_all(&request.encode(), deadline)?;
+    let mut ack = [0u8];
+    pipe.read_exact(&mut ack, deadline)?;
+    if matches!(ack[0], ACK_TAKEN | ACK_EXITING) {
+        Ok(ack[0])
+    } else {
+        Err(io::Error::other("the running Synk refused the request"))
     }
-    Err(io::Error::new(
-        io::ErrorKind::TimedOut,
-        "hand-off pipe timed out",
-    ))
-}
-
-fn read_exact_until(
-    pipe: HANDLE,
-    mut buf: &mut [u8],
-    event: HANDLE,
-    deadline: Instant,
-) -> io::Result<()> {
-    while !buf.is_empty() {
-        if remaining_ms(deadline).is_none() {
-            return Err(io::Error::new(
-                io::ErrorKind::TimedOut,
-                "hand-off pipe timed out",
-            ));
-        }
-        // SAFETY: `event` is a live manual-reset event.
-        unsafe { ResetEvent(event) };
-        // SAFETY: zero-initialized OVERLAPPED with valid manual-reset event.
-        let mut ov: OVERLAPPED = unsafe { std::mem::zeroed() };
-        ov.hEvent = event;
-        let want = len_u32(buf.len().min(1 << 20));
-        // SAFETY: `buf` stays alive until `GetOverlappedResult` completes (or cancellation finishes).
-        let ok = unsafe { ReadFile(pipe, buf.as_mut_ptr(), want, null_mut(), &raw mut ov) };
-        let read = if ok != 0 {
-            let mut n = 0u32;
-            // SAFETY: operation completed synchronously; read byte count from `ov`.
-            if unsafe { GetOverlappedResult(pipe, &raw const ov, &raw mut n, 0) } == 0 {
-                return Err(io::Error::last_os_error());
-            }
-            n
-        } else {
-            // SAFETY: reads last error from `ReadFile`.
-            let err = unsafe { GetLastError() };
-            if err != ERROR_IO_PENDING {
-                return Err(io::Error::from_raw_os_error(
-                    i32::try_from(err).unwrap_or(i32::MAX),
-                ));
-            }
-            wait_overlapped(pipe, &mut ov, deadline)?
-        };
-        if read == 0 {
-            return Err(io::Error::new(
-                io::ErrorKind::UnexpectedEof,
-                "hand-off pipe closed before reply",
-            ));
-        }
-        buf = &mut buf[read as usize..];
-    }
-    Ok(())
-}
-
-fn write_all_until(
-    pipe: HANDLE,
-    mut buf: &[u8],
-    event: HANDLE,
-    deadline: Instant,
-) -> io::Result<()> {
-    while !buf.is_empty() {
-        if remaining_ms(deadline).is_none() {
-            return Err(io::Error::new(
-                io::ErrorKind::TimedOut,
-                "hand-off pipe timed out",
-            ));
-        }
-        // SAFETY: `event` is a live manual-reset event.
-        unsafe { ResetEvent(event) };
-        // SAFETY: zero-initialized OVERLAPPED with valid manual-reset event.
-        let mut ov: OVERLAPPED = unsafe { std::mem::zeroed() };
-        ov.hEvent = event;
-        let want = len_u32(buf.len().min(1 << 20));
-        // SAFETY: `buf` stays alive until `GetOverlappedResult` completes (or cancellation finishes).
-        let ok = unsafe { WriteFile(pipe, buf.as_ptr(), want, null_mut(), &raw mut ov) };
-        let written = if ok != 0 {
-            let mut n = 0u32;
-            // SAFETY: operation completed synchronously; read byte count from `ov`.
-            if unsafe { GetOverlappedResult(pipe, &raw const ov, &raw mut n, 0) } == 0 {
-                return Err(io::Error::last_os_error());
-            }
-            n
-        } else {
-            // SAFETY: reads last error from `WriteFile`.
-            let err = unsafe { GetLastError() };
-            if err != ERROR_IO_PENDING {
-                return Err(io::Error::from_raw_os_error(
-                    i32::try_from(err).unwrap_or(i32::MAX),
-                ));
-            }
-            wait_overlapped(pipe, &mut ov, deadline)?
-        };
-        if written == 0 {
-            return Err(io::Error::new(
-                io::ErrorKind::WriteZero,
-                "hand-off pipe accepted zero bytes",
-            ));
-        }
-        buf = &buf[written as usize..];
-    }
-    Ok(())
 }
 
 fn read_exact(pipe: HANDLE, mut buf: &mut [u8]) -> io::Result<()> {
@@ -938,27 +636,46 @@ fn close(handle: HANDLE) {
     }
 }
 
-/// # Safety
-/// `text` must point to a NUL-terminated UTF-16 string.
-unsafe fn from_wide_ptr(text: *const u16) -> String {
-    let mut len = 0;
-    // SAFETY: the caller promises a NUL terminator.
-    while unsafe { *text.add(len) } != 0 {
-        len += 1;
-    }
-    // SAFETY: `len` units were just read.
-    String::from_utf16_lossy(unsafe { std::slice::from_raw_parts(text, len) })
-}
-
 const NO_ANSWER_TEXT: &str = "Synk is already running, but it did not answer. An older version may still be running.\n\n\
      To quit it, find the Synk icon in the system tray (bottom-right corner; it may be under the ^ arrow), right-click it and choose Quit. Then start Synk again.";
+const ADMINISTRATOR_LAUNCH_TEXT: &str = "Synk is already running. To control administrator windows and UAC prompts from your phone, turn that on in Synk's Settings. Synk does not need to run as administrator.";
 const LOCK_FAILED_TEXT: &str =
     "Synk could not start: Windows refused to create its single-instance lock.\n\n\
      Check the Synk log for details, then start Synk again.";
 
+/// Tell the user who starts Synk as administrator while a normal one runs that this does not make
+/// the running one control administrator windows, and what does. Says nothing when the helper is
+/// already on, or when there is none to turn on.
+pub(crate) fn explain_administrator_launch() {
+    if !helper::AVAILABLE || !synk_is_above_normal() {
+        return;
+    }
+    let (Ok(pipe), Ok(me)) = (pipe_name(), user_sid()) else {
+        return;
+    };
+    if runs_below(&pipe, &me, synk_outranks_process) && helper::installed_revision(&me).is_none() {
+        show_dialog(ADMINISTRATOR_LAUNCH_TEXT);
+    }
+}
+
+/// Whether a Synk of the user `me` serves the pipe `name` and `outranked` says that its process
+/// runs below this one. That Synk
+/// sees a connection that asks for nothing and ignores it.
+fn runs_below(name: &str, me: &str, outranked: impl FnOnce(u32) -> bool) -> bool {
+    let Ok(pipe) = Pipe::open(name) else {
+        return false;
+    };
+    let is_mine = pipe_users(&pipe).is_ok_and(|(owner, server)| owner == me && server == me);
+    let mut pid = 0;
+    // SAFETY: `pipe` is an open client handle; the out-pointer is valid.
+    let served =
+        unsafe { GetNamedPipeServerProcessId(pipe.as_handle().as_raw_handle(), &raw mut pid) } != 0;
+    is_mine && served && outranked(pid)
+}
+
 fn show_dialog(text: &str) {
-    let title = to_wide_null("Synk");
-    let body = to_wide_null(text);
+    let title = wide("Synk");
+    let body = wide(text);
     // SAFETY: both strings are NUL-terminated UTF-16 that outlive the call; there is no owner window.
     unsafe {
         MessageBoxW(
@@ -968,12 +685,6 @@ fn show_dialog(text: &str) {
             MB_OK | MB_ICONINFORMATION,
         );
     }
-}
-
-fn to_wide_null(s: &str) -> Vec<u16> {
-    let mut out: Vec<u16> = s.encode_utf16().collect();
-    out.push(0);
-    out
 }
 
 #[cfg(test)]

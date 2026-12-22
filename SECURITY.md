@@ -23,6 +23,25 @@ patched.
 - When the fixed release is out, the advisory is published, with credit to you unless you prefer
   otherwise.
 
+## The admin helper
+
+The optional helper (Settings > **Control administrator windows and UAC prompts**, off by default) is
+the only part of Synk that runs with system rights. What it is meant to hold against, and what not:
+
+- Another user of the PC, a sandboxed program and anything on the network cannot use it. It serves
+  only the users it was turned on for, each in their own session.
+- It accepts pointer and key events of a fixed size and nothing else: no path, command, name or
+  setting. A way to make it do anything more is a vulnerability.
+- It injects nothing while the PC is locked, apart from letting go of what it had pressed. A way
+  around that is a vulnerability. (Input that is on its way at the very moment the PC locks can
+  still arrive.)
+- Its program and its settings can be changed only by administrators.
+- A program that already runs under the same Windows account **can** use it while it is on, for
+  example to approve a UAC prompt. That is a known limit, stated next to the switch, not a
+  vulnerability.
+
+Its source is in [crates/synk-helper](crates/synk-helper).
+
 ## Checking a download
 
 Every release from 0.5.0 on lists the SHA-256 of each file in `SHA256SUMS`, and the apps carry a
