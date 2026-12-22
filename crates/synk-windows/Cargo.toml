@@ -51,7 +51,7 @@ windows = { version = "0.62", features = [
 ] }
 # The `windows` crate's own core, already in the build: its `#[implement]` (the Recycle Bin's
 # progress sink) names it directly.
-windows-core = "0.62"
+windows-core = "0.101"
 windows-sys = { workspace = true, features = [
     "Win32_Foundation",
     "Win32_Globalization",
