@@ -39,7 +39,7 @@ tauri-build = { version = "2", features = [] }
 [target.'cfg(windows)'.dependencies]
 # COM for the Send to shortcut, the native pickers, the Recycle Bin and the network facts
 # (firewall, network list, Windows Security); the version Tauri already uses.
-windows = { version = "0.62", features = [
+windows = { version = "0.101", features = [
     "Win32_Foundation",
     "Win32_NetworkManagement_WindowsFirewall",
     "Win32_Networking_NetworkListManager",
