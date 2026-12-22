@@ -37,7 +37,9 @@ updates:
     ignore:
       - dependency-name: "*"
         update-types: ["version-update:semver-major"]
-      # Kotlin and core-ktx move with Gradle, the Android plugin and the SDK.
+      # The Android plugin, Kotlin and core-ktx move with Gradle and the SDK.
+      - dependency-name: com.android.application
+        update-types: ["version-update:semver-minor"]
       - dependency-name: org.jetbrains.kotlin.android
         update-types: ["version-update:semver-minor"]
       - dependency-name: androidx.core:core-ktx
