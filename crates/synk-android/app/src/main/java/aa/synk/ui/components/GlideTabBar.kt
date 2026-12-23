@@ -133,6 +133,11 @@ class GlideTabBar(context: Context, labels: List<String>, private val icons: Lis
         select(index, animate = isLaidOut && isShown && ValueAnimator.areAnimatorsEnabled())
     }
 
+    /** Shows or hides the "new" dot on icon option [index]. */
+    fun setNew(index: Int, shown: Boolean) {
+        (getChildAt(index) as IconOptionView).setNew(shown)
+    }
+
     private fun select(index: Int, animate: Boolean) {
         if (icons == null || width == 0) glide.select(index, animate) else layoutIcons(index, animate)
         styleOptions()
@@ -326,7 +331,7 @@ class GlideTabBar(context: Context, labels: List<String>, private val icons: Lis
      */
     private class IconOptionView(
         context: Context,
-        labelText: String,
+        private val labelText: String,
         iconRes: Int,
         private val iconPx: Int,
         private val labelGapPx: Int,
@@ -352,6 +357,11 @@ class GlideTabBar(context: Context, labels: List<String>, private val icons: Lis
             isFocusable = true
             addView(icon)
             addView(label)
+        }
+
+        fun setNew(shown: Boolean) {
+            SynkTheme.setNewDot(icon, shown)
+            contentDescription = if (shown) "$labelText, new" else labelText
         }
 
         override fun onMeasure(widthMeasureSpec: Int, heightMeasureSpec: Int) {

@@ -46,6 +46,27 @@ class TransferNotifierTest {
     }
 
     @Test
+    fun onlyResultsAreClearedOnceTheUserLooks() {
+        assertTrue(TransferNotifier.isResult(3000))
+        assertTrue(TransferNotifier.isResult(3999))
+        assertFalse("progress stays", TransferNotifier.isResult(2999))
+        assertFalse("the service's own", TransferNotifier.isResult(SynkForegroundService.NOTIF_ID))
+    }
+
+    @Test
+    fun onlyAReceivedFileThatWasSavedHasTheOpenButton() {
+        fun button(row: RowView, appLock: Boolean = false) = TransferNotifier.resultContent(row, appLock).openButton
+        val received = row(outgoing = false, state = TransferState.DONE)
+        assertTrue(button(received))
+        assertFalse("app lock", button(received, appLock = true))
+        assertFalse("nowhere to open", button(received.copy(uri = null)))
+        assertFalse("a folder", button(received.copy(category = Category.FOLDERS)))
+        assertFalse("sent", button(received.copy(outgoing = true)))
+        assertFalse("failed", button(received.copy(state = TransferState.FAILED)))
+        assertFalse("in progress", TransferNotifier.progressContent(received.copy(state = TransferState.ACTIVE), 42, appLock = false).openButton)
+    }
+
+    @Test
     fun ac13AppLockOnNamesNoFileInAnyNotificationAndAppLockOffDoes() {
         val secret = "secret-plan"
         fun all(appLock: Boolean, category: Category, files: Int): List<TransferNotifier.Companion.Content> {
@@ -64,7 +85,7 @@ class TransferNotifierTest {
             for (content in locked) {
                 assertFalse("title names the file: ${content.title}", content.title.contains(secret))
                 assertFalse("text names the file: ${content.text}", content.text.orEmpty().contains(secret))
-                assertFalse("a received file opens without Synk's lock", content.openFileDirectly)
+                assertFalse("a received file opens without Synk's lock", content.openButton)
             }
             assertTrue(all(appLock = false, category, files).all { it.title.contains(secret) || it.text.orEmpty().contains(secret) })
         }
@@ -75,6 +96,5 @@ class TransferNotifierTest {
         assertEquals("Receiving 3 files", label(true, false, TransferState.ACTIVE, Category.DOCUMENTS, 3).title)
         assertEquals("Sent 1 folder", label(true, true, TransferState.DONE, Category.FOLDERS, 3).title)
         assertEquals("Received 1 file", label(true, false, TransferState.DONE, Category.DOCUMENTS, 1).title)
-        assertTrue(TransferNotifier.resultContent(row(outgoing = false, state = TransferState.DONE, name = "$secret.pdf"), appLock = false).openFileDirectly)
     }
 }

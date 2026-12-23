@@ -15,8 +15,10 @@ import android.text.Spanned
 import android.text.style.ScaleXSpan
 import android.text.style.TypefaceSpan
 import android.util.TypedValue
+import android.view.Gravity
 import android.view.MotionEvent
 import android.view.View
+import android.widget.ImageView
 import android.widget.TextView
 import androidx.core.graphics.toColorInt
 
@@ -59,6 +61,8 @@ object SynkTheme {
 
     /** Corner radius of cards, bars and dialogs; a container padded by 4 dp around a control, so the corners nest. */
     const val RADIUS_CARD_DP = 16
+
+    private const val NEW_DOT_DP = 10
 
     private var medium: Typeface? = null
     private var semiBold: Typeface? = null
@@ -130,6 +134,23 @@ object SynkTheme {
     /** [drawable] drawn smaller by the given insets, so its view keeps a larger touch area than the tile shows. */
     fun inset(ctx: Context, drawable: Drawable, horizontalDp: Int, verticalDp: Int): InsetDrawable =
         InsetDrawable(drawable, dp(ctx, horizontalDp), dp(ctx, verticalDp), dp(ctx, horizontalDp), dp(ctx, verticalDp))
+
+    /** Puts the green "new" dot on [icon]'s top corner, or takes it away. */
+    fun setNewDot(icon: ImageView, shown: Boolean) {
+        if (shown == (icon.foreground != null)) return
+        icon.foregroundGravity = Gravity.TOP or Gravity.END
+        icon.foreground = if (!shown) {
+            null
+        } else {
+            GradientDrawable().apply {
+                shape = GradientDrawable.OVAL
+                setSize(dp(icon.context, NEW_DOT_DP), dp(icon.context, NEW_DOT_DP))
+                setColor(STATUS_GREEN)
+                // A rim in the page's colour keeps the dot apart from the icon's own lines.
+                setStroke(dp(icon.context, 1) * 3 / 2, BG_CANVAS)
+            }
+        }
+    }
 
     /** Subtle tactile press scale micro-animation matching our Windows UI feel. */
     fun animatePress(view: View, pressed: Boolean) {

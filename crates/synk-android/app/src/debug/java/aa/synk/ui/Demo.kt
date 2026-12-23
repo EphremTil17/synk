@@ -176,6 +176,14 @@ object Demo {
                 if (ticking && value != null) main.postDelayed(tick, 250)
             }
 
+        // The newest received rows are new.
+        override var viewedAt = System.currentTimeMillis() / 1000 - 4_000
+            private set
+
+        override fun markViewed() {
+            viewedAt = System.currentTimeMillis() / 1000
+        }
+
         override fun sendDocuments(uris: List<Uri>) = Unit
 
         override fun sendFolder(tree: Uri) = Unit
@@ -192,11 +200,6 @@ object Demo {
                     listener?.invoke(null)
                 }
             }
-        }
-
-        override fun clearFinished() {
-            list.removeAll { it.state == TransferState.DONE || it.state == TransferState.FAILED || it.state == TransferState.CANCELLED }
-            listener?.invoke(null)
         }
 
         override fun remove(ids: Collection<String>) {

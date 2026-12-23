@@ -4,6 +4,7 @@ import aa.synk.R
 import aa.synk.files.Category
 import aa.synk.files.RowView
 import aa.synk.files.TransferState
+import aa.synk.ui.FilesRequest
 import aa.synk.ui.MainActivity
 import android.app.Notification
 import android.app.NotificationChannel
@@ -16,12 +17,13 @@ import android.os.SystemClock
 
 /**
  * One notification per transfer row: progress while it is active ("Sending" or "Receiving"), and
- * the result once it ends ("Received <name>", which opens the file when tapped). Progress is
+ * the result once it ends ("Received <name>", with a button that opens the file). A tap opens Synk
+ * on the Files tab, and the results go once the user looks there ([clearResults]). Progress is
  * posted at most once a second per row, and the result is a new notification under its own id
  * (the progress one is cancelled first), so Android's limit on notification updates can never
  * swallow it or leave a "Transferring" notification behind. While [appLock] is on (Synk's "Lock
  * when the screen turns off"), no text names a file or folder, because Android shows notifications
- * in full on the lock screen by default, and a received file opens through Synk. Main thread only.
+ * in full on the lock screen by default, and none opens a file past the lock. Main thread only.
  */
 class TransferNotifier(
     private val context: Context,
@@ -36,19 +38,22 @@ class TransferNotifier(
         private const val SENT_TIMEOUT_MS = 8_000L
         private const val PROGRESS_INTERVAL_MS = 1_000L
 
-        /** A transfer notification's text, and whether tapping a received file opens it directly. */
-        data class Content(val title: String, val text: String?, val openFileDirectly: Boolean)
+        /** A transfer notification's text, and whether it has the Open button. */
+        data class Content(val title: String, val text: String?, val openButton: Boolean = false)
 
         /** Whether notification [id] is a transfer's progress (not its result, nor another of the app's). */
         fun isProgress(id: Int): Boolean = id in BASE_ID until BASE_ID + SLOTS
 
+        /** Whether notification [id] is a transfer's result. */
+        fun isResult(id: Int): Boolean = isProgress(id - RESULT_ID_OFFSET)
+
         /** Progress text; with [appLock] on it names no file or folder. */
         fun progressContent(row: RowView, percent: Int, appLock: Boolean): Content {
             val what = if (appLock) count(row) else row.name
-            return Content(if (row.outgoing) "Sending $what" else "Receiving $what", "$percent%", openFileDirectly = false)
+            return Content(if (row.outgoing) "Sending $what" else "Receiving $what", "$percent%")
         }
 
-        /** Result text; with [appLock] on it names no file or folder, and a tap opens Synk first. */
+        /** Result text; with [appLock] on it names no file or folder, and there is no Open button. */
         fun resultContent(row: RowView, appLock: Boolean): Content {
             val ok = row.state == TransferState.DONE
             return when {
@@ -59,11 +64,14 @@ class TransferNotifier(
                         row.reason.isNullOrBlank() -> row.name
                         else -> "${row.name}: ${row.reason}"
                     },
-                    openFileDirectly = false,
                 )
-                row.outgoing -> Content(title = "Sent ${if (appLock) count(row) else row.name}", text = null, openFileDirectly = false)
-                appLock -> Content(title = "Received ${count(row)}", text = "Tap to open Synk", openFileDirectly = false)
-                else -> Content(title = "Received ${row.name}", text = row.reason ?: "Tap to open", openFileDirectly = row.uri != null)
+                row.outgoing -> Content(title = "Sent ${if (appLock) count(row) else row.name}", text = null)
+                appLock -> Content(title = "Received ${count(row)}", text = "Tap to open Synk")
+                else -> Content(
+                    title = "Received ${row.name}",
+                    text = row.reason ?: "Tap to open Synk",
+                    openButton = row.uri != null && row.category != Category.FOLDERS,
+                )
             }
         }
 
@@ -108,9 +116,14 @@ class TransferNotifier(
         }
     }
 
-    /** Removes the progress notifications: the engine stopped, and those transfers with it. */
+    /** Removes the progress notifications; one still running comes back with its next progress. */
     fun cancelInProgress() {
         progressUp.takeAll().forEach { manager?.cancel(it) }
+    }
+
+    /** Removes the results. */
+    fun clearResults() {
+        manager?.activeNotifications?.filter { isResult(it.id) }?.forEach { manager.cancel(it.id) }
     }
 
     private fun progress(id: Int, row: RowView) {
@@ -123,7 +136,6 @@ class TransferNotifier(
             .setProgress(100, percent, row.totalBytes <= 0)
             .setOngoing(true)
             .setOnlyAlertOnce(true)
-            .setContentIntent(openApp(id))
             .build()
         manager?.notify(id, notification)
     }
@@ -139,10 +151,8 @@ class TransferNotifier(
         val builder = builder()
             .setAutoCancel(true)
             .setContentTitle(content.title)
-            .setContentIntent(
-                if (content.openFileDirectly) row.uri?.let { open(id, Uri.parse(it)) } ?: openApp(id) else openApp(id),
-            )
         content.text?.let { builder.setContentText(it) }
+        if (content.openButton) builder.addAction(Notification.Action.Builder(null, "Open", open(id, Uri.parse(row.uri))).build())
         if (ok && row.outgoing) builder.setTimeoutAfter(SENT_TIMEOUT_MS)
         manager?.notify(id + RESULT_ID_OFFSET, builder.build())
     }
@@ -154,15 +164,15 @@ class TransferNotifier(
         return PendingIntent.getActivity(context, id, view, PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE)
     }
 
-    private fun openApp(id: Int): PendingIntent = PendingIntent.getActivity(
+    private fun showFiles(): PendingIntent = PendingIntent.getActivity(
         context,
-        id,
-        Intent(context, MainActivity::class.java),
+        0,
+        Intent(context, MainActivity::class.java).setAction(FilesRequest.ACTION),
         PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
     )
 
     private fun builder(): Notification.Builder =
-        Notification.Builder(context, CHANNEL_ID).setSmallIcon(R.drawable.ic_synk_mark)
+        Notification.Builder(context, CHANNEL_ID).setSmallIcon(R.drawable.ic_synk_mark).setContentIntent(showFiles())
 
     // Row ids are "t-<n>", counting up, so a thousand rows in a row never share a slot.
     private fun idFor(rowId: String): Int = BASE_ID + (rowId.substringAfter('-').toLongOrNull() ?: rowId.hashCode().toLong()).mod(SLOTS.toLong()).toInt()

@@ -43,7 +43,7 @@ class TrackpadView(context: Context) : View(context) {
 
     companion object {
         private const val HINT_FADE_MS = 160L
-        private const val HINT_ICON_ALPHA = 128
+        private const val HINT_ICON_ALPHA = 160
         private const val MAX_FINGERS = 5
 
         // The offline banner covers the top 12 + 48 dp of the pad; the hint stays below it.
@@ -147,7 +147,7 @@ class TrackpadView(context: Context) : View(context) {
     }
 
     // A decorative hint of a hand on a touchpad, in the muted grey.
-    private val hintIcon = resources.getDrawable(R.drawable.ic_hand, context.theme).mutate().apply { setTint(SynkTheme.TEXT_MUTED) }
+    private val hintIcon = resources.getDrawable(R.drawable.ic_trackpad_hint, context.theme).mutate().apply { setTint(SynkTheme.TEXT_MUTED) }
     private var hintAlpha = 1f
     private var hintFade: ValueAnimator? = null
     private var hintTopReserveDp = HINT_TOP_RESERVE_DP

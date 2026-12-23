@@ -43,7 +43,6 @@ class TransferRowView(
         private set
 
     private val icon = ImageView(context).apply {
-        importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO
         layoutParams = LayoutParams(dp(L.ICON_DP), dp(L.ICON_DP)).apply { marginEnd = dp(L.ICON_GAP_DP) }
     }
     private val name = oneLine(L.NAME_SP, L.NAME_LINE_RATIO, SynkTheme.TEXT_PRIMARY, TextUtils.TruncateAt.MIDDLE)
@@ -59,6 +58,7 @@ class TransferRowView(
 
     private val mark = CheckMark(resources.displayMetrics.density)
     private var checkShown = false
+    private var isNew = false
 
     private var shownActions: List<TransferAction>? = null
     private var shownCategory: Category? = null
@@ -100,8 +100,11 @@ class TransferRowView(
         addView(meta)
     }
 
-    fun bind(next: TransferRow) {
+    /** Shows [next], with a dot on its icon while it [isNew]. */
+    fun bind(next: TransferRow, isNew: Boolean) {
         row = next
+        this.isNew = isNew
+        bindDot()
         if (shownCategory != next.category) {
             shownCategory = next.category
             if (!checkShown) icon.setImageResource(categoryIcon(next.category))
@@ -141,6 +144,7 @@ class TransferRowView(
         checkShown = check
         mark.checked = ticked
         if (check) icon.setImageDrawable(mark) else icon.setImageResource(categoryIcon(shown.category))
+        bindDot()
         setBackgroundColor(if (ticked) SynkTheme.BG_BADGE else Color.TRANSPARENT)
         stateDescription = if (!check) null else if (ticked) "Selected" else "Not selected"
         bindActions(shown)
@@ -149,6 +153,13 @@ class TransferRowView(
             icon.scaleY = PULSE_FROM
             icon.animate().scaleX(1f).scaleY(1f).setInterpolator(OvershootInterpolator(PULSE_OVERSHOOT)).setDuration(PULSE_MS).start()
         }
+    }
+
+    // The checkbox takes the icon's place, and its dot's.
+    private fun bindDot() {
+        val shown = isNew && !checkShown
+        SynkTheme.setNewDot(icon, shown)
+        icon.contentDescription = if (shown) "New" else null
     }
 
     // While selecting, a finished row reads as a checkbox and its tap as Select or Deselect;

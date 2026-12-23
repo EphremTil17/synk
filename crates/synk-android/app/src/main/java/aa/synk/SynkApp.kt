@@ -197,7 +197,10 @@ class SynkApp : Application() {
 
     var relockOnScreenOff: Boolean
         get() = prefs.getBoolean("relock_screen_off", true)
-        set(value) = prefs.edit().putBoolean("relock_screen_off", value).apply()
+        set(value) {
+            prefs.edit().putBoolean("relock_screen_off", value).apply()
+            if (value) hub.clearNotifications()
+        }
 
     var debugLoggingEnabled: Boolean
         get() = prefs.getBoolean("debug_logging", false)

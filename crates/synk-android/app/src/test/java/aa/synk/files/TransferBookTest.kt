@@ -425,7 +425,7 @@ class TransferBookTest {
 
         book.act(done.id, TransferAction.REMOVE)
         assertEquals(listOf(done.id), dropped)
-        book.clearFinished()
+        book.remove(book.rows().map { it.id })
         assertEquals(listOf(done.id, failed.id, cancelled.id), dropped)
     }
 

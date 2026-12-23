@@ -31,7 +31,14 @@ data class TransferRow(
     /** Unix seconds. */
     val startedAt: Long,
     val finishedAt: Long?,
-)
+) {
+    /**
+     * Whether this was received after the user last looked at the list, at [viewedAt]. A time still
+     * to come is from before the clock was set back: no look could ever get past it.
+     */
+    fun isNew(viewedAt: Long): Boolean = !outgoing && state == TransferState.DONE &&
+        (finishedAt ?: 0L) in viewedAt + 1..System.currentTimeMillis() / 1000
+}
 
 enum class Category { VIDEOS, PICTURES, DOCUMENTS, PROGRAMS, COMPRESSED, MUSIC, FOLDERS, OTHER }
 
@@ -73,14 +80,17 @@ interface TransferHub {
     /** Called on the main thread with the row that changed, or null when rows were removed. */
     var listener: ((TransferRow?) -> Unit)?
 
+    /** When the user last looked at the list, in unix seconds (see [TransferRow.isNew]). */
+    val viewedAt: Long
+
+    /** The user is looking at the list: what finished until now is viewed, and its notifications go. */
+    fun markViewed()
+
     fun sendDocuments(uris: List<Uri>)
 
     fun sendFolder(tree: Uri)
 
     fun act(id: String, action: TransferAction)
-
-    /** Removes done, failed and cancelled rows. */
-    fun clearFinished()
 
     /** Takes the finished rows [ids] off the list; no file is touched. */
     fun remove(ids: Collection<String>)
@@ -121,13 +131,15 @@ object NoTransfers : TransferHub {
 
     override var listener: ((TransferRow?) -> Unit)? = null
 
+    override val viewedAt = 0L
+
+    override fun markViewed() = Unit
+
     override fun sendDocuments(uris: List<Uri>) = Unit
 
     override fun sendFolder(tree: Uri) = Unit
 
     override fun act(id: String, action: TransferAction) = Unit
-
-    override fun clearFinished() = Unit
 
     override fun remove(ids: Collection<String>) = Unit
 

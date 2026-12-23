@@ -16,7 +16,7 @@ import android.widget.TextView
 import aa.synk.ui.views.FilesLayout as L
 
 /**
- * The Files tab's top bar while rows are selected, in place of the Send buttons: close, the
+ * The Files tab's top bar while rows are selected, in place of its top line: close, the
  * count and Select all, then the actions as icons (Show in folder for one received item, Remove
  * from list, and Move to Trash or Delete permanently when something received is selected), with a
  * line under them stating what deleting does to each kind of row. The close button's and the last
@@ -57,7 +57,7 @@ class SelectionBar(
 
     init {
         orientation = VERTICAL
-        // Same edges as the Send buttons it replaces; the bottom pad completes the gap to the first section.
+        // Same edges as the rows; the bottom pad completes the gap to the first section.
         setPadding(dp(L.EDGE_DP), 0, dp(L.EDGE_DP), dp(L.ROW_PAD_DP))
         val head = LinearLayout(context).apply {
             orientation = HORIZONTAL

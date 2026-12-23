@@ -60,6 +60,7 @@ class SynkTransferHub(private val app: SynkApp) : TransferHub {
     private val saved = File(app.filesDir, "transfers.txt")
     private val spool = File(app.cacheDir, "shares")
     private val notifier = TransferNotifier(app) { app.relockOnScreenOff }
+    private val viewed = Viewed(app.prefs) { System.currentTimeMillis() / 1000 }
 
     private val book = TransferBook(
         engine = AsyncFinishEngine(NativeEngine, { main.post(it) }, ::onGroupFinished),
@@ -116,6 +117,19 @@ class SynkTransferHub(private val app: SynkApp) : TransferHub {
 
     override fun rows(): List<TransferRow> = book.rows().map(::toRow)
 
+    override val viewedAt: Long get() = viewed.at
+
+    override fun markViewed() {
+        viewed.mark()
+        notifier.clearResults()
+    }
+
+    /** The app lock was turned on: no notification from before may name a file or open one. */
+    fun clearNotifications() {
+        notifier.clearResults()
+        notifier.cancelInProgress()
+    }
+
     override fun sendDocuments(uris: List<Uri>) {
         io.execute {
             val entries = uris.mapNotNull { uri -> prepare(uri, null, null) }
@@ -147,8 +161,6 @@ class SynkTransferHub(private val app: SynkApp) : TransferHub {
     }
 
     override fun act(id: String, action: TransferAction) = book.act(id, action)
-
-    override fun clearFinished() = book.clearFinished()
 
     override fun remove(ids: Collection<String>) {
         book.remove(ids)

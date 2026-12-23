@@ -102,7 +102,7 @@ object SettingsView {
         col.addView(
             SynkRows.toggleRow(
                 ctx = ctx,
-                iconRes = R.drawable.ic_hand,
+                iconRes = R.drawable.ic_pinch,
                 title = "Pinch to zoom",
                 subtitle = "Spread or close two fingers to zoom on the PC",
                 checked = app.choices.pinchToZoom,

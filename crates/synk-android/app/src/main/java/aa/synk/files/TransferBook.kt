@@ -576,11 +576,6 @@ class TransferBook(
         onChange(job)
     }
 
-    /** Removes done, failed and cancelled rows. */
-    fun clearFinished() {
-        drop(jobs.filter { it.finished })
-    }
-
     /** Removes the finished rows among [ids] and returns them. */
     fun remove(ids: Collection<String>): List<Job> {
         val wanted = ids.toSet()

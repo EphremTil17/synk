@@ -3,6 +3,7 @@ package aa.synk.ui
 import aa.synk.PairingInfo
 import aa.synk.R
 import aa.synk.SynkApp
+import aa.synk.files.TransferFilter
 import aa.synk.files.TransferHub
 import aa.synk.nativebridge.SynkNative
 import aa.synk.security.BiometricGate
@@ -73,11 +74,16 @@ class MainActivity : Activity() {
         commit = { showTab(it) },
     )
 
+    private val filesRequest = FilesRequest()
     private var engineReady = false
     private var resumed = false
     private var currentTab = Tab.TRACKPAD
     private var switchOnConnect = false
     private var trackpad: TrackpadScreen.Built? = null
+    private var filesView: FilesView? = null
+
+    // What the Files tab lists, kept until the app is opened afresh.
+    private var filesFilter = TransferFilter.ALL
     private var tabBuilt = false
     private var refreshSaveTo: (() -> Unit)? = null
     private var refreshUpdate: (() -> Unit)? = null
@@ -117,12 +123,14 @@ class MainActivity : Activity() {
         window.setDecorFitsSystemWindows(false)
         requestRuntimePermissions()
 
+        filesRequest.launched(intent.action, intent.flags, recreated = savedInstanceState != null)
         demoHub = Demo.hub(intent)
         engineReady = app.ensureEngine()
         if (engineReady) {
             SynkForegroundService.start(this)
             val saved = savedInstanceState?.getString(STATE_TAB)?.let { name -> Tab.entries.firstOrNull { it.name == name } }
-            currentTab = Tab.start(app.connectedHost != null, pairedCount(), saved ?: Demo.tab(intent))
+            val asked = if (filesRequest.take()) Tab.FILES else Demo.tab(intent)
+            currentTab = Tab.start(app.connectedHost != null, pairedCount(), saved ?: asked)
             setContentView(buildShellLayout())
         } else {
             setContentView(engineFailureView())
@@ -131,6 +139,7 @@ class MainActivity : Activity() {
 
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
+        filesRequest.launched(intent.action, intent.flags)
         val demo = Demo.hub(intent) ?: return
         demoHub = demo
         if (engineReady) showTab(Demo.tab(intent) ?: currentTab)
@@ -236,6 +245,12 @@ class MainActivity : Activity() {
 
     private fun revealContent() {
         contentContainer.visibility = View.VISIBLE
+        if (filesRequest.take()) {
+            // The tab changes as if the user had tapped it; with no tab built yet, Files is simply the first.
+            filesFilter = TransferFilter.ALL
+            filesView?.restartVisit()
+            if (tabBuilt) navBar.userSelect(Tab.FILES.ordinal) else currentTab = Tab.FILES
+        }
         if (Tab.shouldRebuild(tabBuilt, app.uiStale, currentTab)) {
             showTab(currentTab)
         }
@@ -256,7 +271,7 @@ class MainActivity : Activity() {
         }
     }
 
-    // Wi-Fi locks and the latency poll follow what is actually on screen.
+    // Wi-Fi locks, the latency poll and what counts as viewed follow what is actually on screen.
     private fun syncVisibility() {
         val visible = resumed && app.isSessionUnlocked
         val onTrackpad = visible && currentTab == Tab.TRACKPAD
@@ -264,11 +279,19 @@ class MainActivity : Activity() {
         // The trackpad holds the multicast lock too, so the devices list is already filled when the user opens it.
         app.netLocks.setDiscoveryWanted(visible && (currentTab == Tab.TRACKPAD || currentTab == Tab.DEVICES))
 
+        filesView?.setOnScreen(visible)
+        updateNewDot()
+
         main.removeCallbacks(latencyPoll)
         if (onTrackpad) {
             updateHeaderStatus()
             main.postDelayed(latencyPoll, LATENCY_POLL_MS)
         }
+    }
+
+    private fun updateNewDot() {
+        val viewedAt = hub.viewedAt
+        navBar.setNew(Tab.FILES.ordinal, currentTab != Tab.FILES && hub.rows().any { it.isNew(viewedAt) })
     }
 
     private fun buildShellLayout(): View {
@@ -403,6 +426,8 @@ class MainActivity : Activity() {
             moveTo(currentTab.ordinal)
             onUserSelect = { index ->
                 switchOnConnect = false
+                // A tab picked while the content was still locked wins over an earlier notification.
+                filesRequest.take()
                 currentTab = Tab.entries[index]
                 tabSwitch.request(currentTab)
             }
@@ -472,8 +497,11 @@ class MainActivity : Activity() {
         currentTab = tab
         tabBuilt = true
         pageTitle.text = tab.label
+        // Files has its choices in the title's place.
+        pageTitle.visibility = if (tab == Tab.FILES) View.GONE else View.VISIBLE
         navBar.moveTo(tab.ordinal)
         trackpad = null
+        filesView = null
         refreshSaveTo = null
         refreshUpdate = null
 
@@ -506,9 +534,11 @@ class MainActivity : Activity() {
                 this,
                 hub,
                 saveRootLabel = { SettingsView.saveToLabel(this, hub.saveTree) },
+                filter = filesFilter,
+                onFilter = { filesFilter = it },
                 onSendFiles = { pick(REQ_SEND_FILES) },
                 onSendFolder = { pick(REQ_SEND_FOLDER) },
-            )
+            ).also { filesView = it }
             Tab.SETTINGS -> SettingsView.build(this, app, hub, onPickSaveTo = { pick(REQ_SAVE_TREE) }) {
                 app.lockSession()
                 contentContainer.visibility = View.INVISIBLE
@@ -589,6 +619,7 @@ class MainActivity : Activity() {
         when (ev.optString("type")) {
             "HostsChanged", SynkApp.CONNECT_HELP_CHANGED, SynkApp.HOST_STATUS_CHANGED -> refreshDevices()
             SynkApp.HOST_NOTICE_CHANGED -> showHostNotice()
+            "TransferStatus" -> updateNewDot()
             "PairingPrompt", "PairingResolved" -> showPendingPairing()
             "Connected" -> {
                 Toasts.show(this, "Connected to ${ev.optString("host_name")}")
