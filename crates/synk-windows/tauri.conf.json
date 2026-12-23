@@ -17,6 +17,7 @@
         "height": 640,
         "minWidth": 380,
         "minHeight": 540,
+        "browserAcceleratorKeys": false,
         "resizable": true,
         "decorations": false,
         "transparent": false,

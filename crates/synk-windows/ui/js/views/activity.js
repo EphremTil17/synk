@@ -1,6 +1,6 @@
 import { icons, sized } from "../icons.js";
 import { formatClock, html, keepFocus, reconcile, setParts, setText } from "../dom.js";
-import { IN_PROGRESS, actionIcon, actionLabel, actionsFor, createTransferRow, setSelected, updateTransferRow } from "./transfer_row.js";
+import { IN_PROGRESS, actionIcon, actionLabel, actionsFor, createTransferRow, isNew, setSelected, updateTransferRow } from "./transfer_row.js";
 
 // The tab last shown, kept while the app runs.
 let openTab = "transfers";
@@ -12,6 +12,16 @@ const ACTIVITY_ICONS = {
   input: icons.shieldAlert,
   error: icons.alert,
 };
+
+// What the Transfers tab can be narrowed to, by a row's direction.
+const FILTERS = [
+  { direction: null, label: "All", icon: icons.list, empty: "Nothing sent or received yet. Drop files on Home to send them to your phone." },
+  { direction: "out", label: "Sent", icon: icons.upload, empty: "Nothing sent yet." },
+  { direction: "in", label: "Received", icon: icons.download, empty: "Nothing received yet." },
+];
+
+// The filter last chosen, kept while the window is open.
+let filter = FILTERS[0];
 
 const items = (count) => (count === 1 ? "item" : "items");
 
@@ -61,9 +71,14 @@ export function createActivityView(handlers) {
             <button class="back-btn" type="button" aria-label="Back">${icons.back}</button>
             <h1 class="page-title">Activity</h1>
           </div>
-          <button class="icon-btn" type="button" id="btn-received" aria-label="Open received files" title="Open received files">
-            ${icons.download}
-          </button>
+          <div class="head-actions">
+            <button class="btn-text btn-filter" type="button" id="btn-filter" aria-haspopup="menu" aria-expanded="false">
+              <span></span>${sized(icons.chevDown, 16)}
+            </button>
+            <button class="icon-btn" type="button" id="btn-received" aria-label="Open received files" title="Open received files">
+              ${icons.download}
+            </button>
+          </div>
         </div>
         <div class="page-header select-head" id="head-select" hidden>
           <div class="page-title-group">
@@ -92,11 +107,11 @@ export function createActivityView(handlers) {
           <section class="section" id="sec-finished">
             <div class="section-head">
               <div class="section-label">Finished</div>
-              <button class="btn-text" type="button" id="btn-clear">Clear finished</button>
+              <button class="btn-text" type="button" id="btn-clear"></button>
             </div>
             <div class="t-list" id="list-finished"></div>
           </section>
-          <div class="empty-note" id="transfers-empty">Nothing sent or received yet. Drop files on Home to send them to your phone.</div>
+          <div class="empty-note" id="transfers-empty"></div>
         </div>
         <div data-panel="other">
           <div class="section-head" id="events-head">
@@ -115,10 +130,17 @@ export function createActivityView(handlers) {
   const finishedList = $("#list-finished");
   const scroller = $(".view-scroll");
 
+  // When the user last looked, as it was when this page opened: what is new stays marked while the page is open.
+  let viewedAt = null;
+  const updateRow = (el, row) => updateTransferRow(el, row, isNew(row, viewedAt));
+
   // The selection: ids of finished rows, and the row a Shift-click range starts from.
   const selected = new Set();
   let anchor = null;
   let finished = [];
+
+  let transfers = [];
+  const matches = (t) => !filter.direction || t.direction === filter.direction;
 
   // Finished rows in the order shown.
   const finishedIds = () => finished.map((t) => t.id);
@@ -225,10 +247,12 @@ export function createActivityView(handlers) {
     if (await deleting(() => handlers.deleteTransfers([id], true))) keepFocus(() => checkboxAt(place));
   }
 
-  // The More menu of one row: the actions that do not fit on it. Arrow keys move through it; Esc, Tab, a click
-  // elsewhere or a scroll close it.
+  // The menu of the button that opened it: a row's More, or the filter. Arrow keys move through it; Esc, Tab, a
+  // click elsewhere or a scroll close it.
   const menu = $("#row-menu");
   let menuOwner = null;
+  // A running row has no More: a right-click on it hangs the menu on its last button, which opens nothing itself.
+  const setExpanded = (button, open) => button.hasAttribute("aria-haspopup") && button.setAttribute("aria-expanded", String(open));
 
   function closeMenu(refocus) {
     if (!menuOwner) return;
@@ -236,39 +260,74 @@ export function createActivityView(handlers) {
     menuOwner = null;
     menu.hidden = true;
     menu.replaceChildren();
-    owner.setAttribute("aria-expanded", "false");
-    owner.closest(".t-row")?.classList.remove("menu-open");
+    setExpanded(owner, false);
+    el.querySelector(".menu-open")?.classList.remove("menu-open");
     if (refocus && owner.isConnected) owner.focus();
   }
 
-  function openMenu(button, id) {
-    const row = button.closest(".t-row")?._row;
-    if (!row) return;
+  // `entries`: { icon, label, run }, and `checked` where one of them is the current choice. It opens under the
+  // button, or at the pointer for a right-click (`point`).
+  function openMenu(button, label, entries, point) {
     const reopen = menuOwner === button;
     closeMenu(false);
-    if (reopen) return;
+    if (reopen && !point) return;
     menu.replaceChildren(
-      ...actionsFor(row).more.map((action) => {
-        const item = html(`<button class="menu-item" type="button" role="menuitem" tabindex="-1">${sized(actionIcon(action), 16)}<span></span></button>`);
-        item.lastElementChild.textContent = actionLabel(row, action);
+      ...entries.map((entry) => {
+        const item = html(`<button class="menu-item" type="button" role="menuitem" tabindex="-1">${sized(entry.icon, 16)}<span></span></button>`);
+        item.lastElementChild.textContent = entry.label;
+        if (entry.checked !== undefined) {
+          item.setAttribute("role", "menuitemradio");
+          item.setAttribute("aria-checked", String(entry.checked));
+          if (entry.checked) item.append(html(sized(icons.check, 16)));
+        }
         item.addEventListener("click", () => {
           closeMenu(true);
-          onAction(id, action);
+          entry.run();
         });
         return item;
       })
     );
     menuOwner = button;
-    button.setAttribute("aria-expanded", "true");
-    button.closest(".t-row").classList.add("menu-open");
-    menu.setAttribute("aria-label", `More actions for ${row.name}`);
+    setExpanded(button, true);
+    button.closest(".t-row")?.classList.add("menu-open");
+    menu.setAttribute("aria-label", label);
     menu.hidden = false;
-    const at = button.getBoundingClientRect();
+    const at = point ? new DOMRect(point.x + menu.offsetWidth, point.y) : button.getBoundingClientRect();
     const height = menu.offsetHeight;
     const below = at.bottom + 4 + height <= window.innerHeight - 8;
-    menu.style.left = `${Math.max(8, at.right - menu.offsetWidth)}px`;
+    menu.style.left = `${Math.max(8, Math.min(at.right, window.innerWidth - 8) - menu.offsetWidth)}px`;
     menu.style.top = `${below ? at.bottom + 4 : Math.max(8, at.top - 4 - height)}px`;
-    menu.firstElementChild?.focus();
+    (menu.querySelector('[aria-checked="true"]') || menu.firstElementChild)?.focus();
+  }
+
+  // More holds what is not on the row; a right-click offers everything.
+  function openRowMenu(button, point) {
+    const row = button.closest(".t-row")?._row;
+    if (!row) return;
+    const { shown, more } = actionsFor(row);
+    const entries = (point ? [...shown, ...more] : more).map((action) => ({
+      icon: actionIcon(action),
+      label: actionLabel(row, action),
+      run: () => onAction(row.id, action),
+    }));
+    openMenu(button, `More actions for ${row.name}`, entries, point);
+  }
+
+  function setFilter(next) {
+    filter = next;
+    const button = $("#btn-filter");
+    button.firstElementChild.textContent = filter.direction ? filter.label : "Filter";
+    button.setAttribute("aria-label", `Filter: ${filter.label}`);
+    button.classList.toggle("is-on", Boolean(filter.direction));
+    $("#btn-clear").textContent = filter.direction ? `Clear ${filter.label.toLowerCase()}` : "Clear finished";
+    $("#transfers-empty").textContent = filter.empty;
+    renderTransfers(transfers);
+    scroller.scrollTop = 0;
+  }
+
+  function chooseFilter(next) {
+    setFilter(next);
+    handlers.transfersShown();
   }
 
   menu.addEventListener("keydown", (event) => {
@@ -289,10 +348,18 @@ export function createActivityView(handlers) {
   menu.addEventListener("focusout", (event) => {
     if (menuOwner && !menu.contains(event.relatedTarget) && event.relatedTarget !== menuOwner) closeMenu(false);
   });
+  // The click that closes the menu does nothing else in the list: the row under it must not open.
+  let dismissed = false;
   el.addEventListener("pointerdown", (event) => {
-    if (menuOwner && !menu.contains(event.target) && !menuOwner.contains(event.target)) closeMenu(false);
+    dismissed = Boolean(menuOwner) && !menu.contains(event.target) && !menuOwner.contains(event.target);
+    if (dismissed) closeMenu(false);
   });
+  scroller.addEventListener("click", (event) => dismissed && event.detail && event.stopPropagation(), true);
   scroller.addEventListener("scroll", () => closeMenu(false), { passive: true });
+  scroller.addEventListener("contextmenu", (event) => {
+    const button = event.target.closest(".t-row")?.querySelector(".t-actions button:last-child");
+    if (button && !selected.size) openRowMenu(button, { x: event.clientX, y: event.clientY });
+  });
 
   // After a row leaves the list, the focus goes where that row was.
   async function removeRow(id) {
@@ -302,7 +369,7 @@ export function createActivityView(handlers) {
   }
 
   function onAction(id, action, button) {
-    if (action === "more") openMenu(button, id);
+    if (action === "more") openRowMenu(button);
     else if (action === "delete") deleteRow(id);
     else if (action === "remove") removeRow(id);
     else handlers.transferAction(id, action);
@@ -313,12 +380,21 @@ export function createActivityView(handlers) {
     openTab = name;
     for (const tab of el.querySelectorAll("[data-tab]")) tab.setAttribute("aria-pressed", String(tab.dataset.tab === name));
     for (const panel of el.querySelectorAll("[data-panel]")) panel.hidden = panel.dataset.panel !== name;
+    $("#btn-filter").hidden = name !== "transfers";
     scroller.scrollTop = 0;
   }
 
   $(".back-btn").addEventListener("click", handlers.goHome);
   $("#btn-received").addEventListener("click", handlers.openDownloads);
-  $("#btn-clear").addEventListener("click", handlers.clearTransfers);
+  $("#btn-filter").addEventListener("click", (event) => {
+    const entries = FILTERS.map((each) => ({ ...each, checked: each === filter, run: () => chooseFilter(each) }));
+    openMenu(event.currentTarget, "Filter transfers", entries);
+  });
+  // Clears what is listed: with a filter on, the rows it hides stay.
+  $("#btn-clear").addEventListener("click", async () => {
+    await (filter.direction ? handlers.deleteTransfers(finishedIds(), false) : handlers.clearTransfers());
+    keepFocus(backButton);
+  });
   $("#btn-clear-events").addEventListener("click", async () => {
     await handlers.clearActivity();
     keepFocus(backButton);
@@ -327,25 +403,36 @@ export function createActivityView(handlers) {
   $("#btn-select-all").addEventListener("click", selectAll);
   $("#btn-unlist").addEventListener("click", () => deleteSelected(false));
   $("#btn-recycle").addEventListener("click", () => deleteSelected(true));
-  for (const tab of el.querySelectorAll("[data-tab]")) tab.addEventListener("click", () => showTab(tab.dataset.tab));
+  for (const tab of el.querySelectorAll("[data-tab]")) {
+    tab.addEventListener("click", () => {
+      showTab(tab.dataset.tab);
+      handlers.transfersShown();
+    });
+  }
   showTab(openTab);
+  setFilter(filter);
 
   function syncMenuOwner() {
-    if (menuOwner && (!menuOwner.isConnected || !finishedList.contains(menuOwner))) closeMenu(false);
+    if (!menuOwner || menuOwner.isConnected) return;
+    const row = el.querySelector(".menu-open");
+    closeMenu(false);
+    keepFocus(() => row?.querySelector(".t-actions button:last-child") ?? backButton());
   }
 
-  function renderTransfers(transfers) {
-    const progress = transfers.filter((t) => IN_PROGRESS.has(t.state));
-    finished = transfers.filter((t) => !IN_PROGRESS.has(t.state));
+  function renderTransfers(all) {
+    transfers = all;
+    const listed = transfers.filter(matches);
+    const progress = listed.filter((t) => IN_PROGRESS.has(t.state));
+    finished = listed.filter((t) => !IN_PROGRESS.has(t.state));
     for (const [list, rows] of [
       [progressList, progress],
       [finishedList, finished],
     ]) {
-      reconcile(list, rows, (t) => t.id, () => createTransferRow(onAction, onSelect), updateTransferRow);
+      reconcile(list, rows, (t) => t.id, () => createTransferRow(onAction, onSelect), updateRow);
     }
     $("#sec-progress").hidden = progress.length === 0;
     $("#sec-finished").hidden = finished.length === 0;
-    $("#transfers-empty").hidden = transfers.length > 0;
+    $("#transfers-empty").hidden = listed.length > 0;
     renderSelection();
     syncMenuOwner();
   }
@@ -353,7 +440,15 @@ export function createActivityView(handlers) {
   return {
     el,
 
+    showTransfers() {
+      showTab("transfers");
+      setFilter(FILTERS[0]);
+    },
+    // Only once they are listed: the page takes what is new from the first snapshot. "Sent" hides what is new.
+    showsTransfers: () => viewedAt !== null && openTab === "transfers" && filter.direction !== "out",
+
     update(snapshot) {
+      viewedAt ??= snapshot.transfers_viewed_at;
       renderTransfers(snapshot.transfers || []);
       const events = Array.isArray(snapshot.recent_activity) ? snapshot.recent_activity : [];
 
@@ -375,10 +470,11 @@ export function createActivityView(handlers) {
     // A progress event patches its row in place; a new row or one that changed section goes through the
     // keyed update, which keeps every other row's element.
     transfer(row, snapshot, added) {
+      if (!matches(row)) return;
       const list = IN_PROGRESS.has(row.state) ? progressList : finishedList;
       const el = !added && list._rows?.get(row.id);
       if (el) {
-        updateTransferRow(el, row);
+        updateRow(el, row);
         syncMenuOwner();
       } else {
         renderTransfers(snapshot.transfers || []);

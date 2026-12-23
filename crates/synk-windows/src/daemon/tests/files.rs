@@ -421,7 +421,7 @@ async fn w2_files_and_a_folder_reach_the_phone_with_their_paths() {
 /// W3: sends wait while no phone is live, say for whom, and start by themselves when it connects.
 #[tokio::test(flavor = "multi_thread")]
 async fn w3_sends_wait_for_the_phone_and_start_when_it_connects() {
-    let told = Arc::new(Said::default());
+    let told = Arc::new(Told::default());
     let mut services = isolated(&RecordingSink::default());
     services.notifier = told.clone();
     let h = files_harness("w3", services).await;
@@ -438,7 +438,13 @@ async fn w3_sends_wait_for_the_phone_and_start_when_it_connects() {
         assert_eq!(r.state, RowState::Queued);
         assert_eq!(r.reason.as_deref(), Some("Waiting for Test Phone"));
     }
-    assert_eq!(told.texts(), ["Will send 2 files when Test Phone connects"]);
+    let sends = |lines: &[&str]| -> Vec<Note> {
+        (lines.iter().map(|line| Note::Send((*line).into()))).collect()
+    };
+    assert_eq!(
+        *lock(&told.0),
+        sends(&["Will send 2 files when Test Phone connects"])
+    );
 
     let (phone, _) = h.connect().await.unwrap();
     let phone_root = h.dir.0.join("phone");
@@ -454,32 +460,14 @@ async fn w3_sends_wait_for_the_phone_and_start_when_it_connects() {
         files_under(&phone_root),
         ["Documents/one.txt", "Documents/two.pdf"]
     );
-    wait_for("the last notification", || told.texts().len() == 3).await;
+    wait_for("the last notification", || lock(&told.0).len() == 3).await;
     assert_eq!(
-        told.texts()[1..],
-        [
+        lock(&told.0)[1..],
+        sends(&[
             "Sending 2 files to Test Phone",
             "Sent 2 files to Test Phone"
-        ]
+        ])
     );
-}
-
-/// A notifier that keeps what it was asked to say.
-#[derive(Default)]
-struct Said(StdMutex<Vec<String>>);
-
-impl Said {
-    fn texts(&self) -> Vec<String> {
-        lock(&self.0).clone()
-    }
-}
-
-impl Notifier for Said {
-    fn received(&self, _what: Received) {}
-
-    fn say(&self, text: &str) {
-        lock(&self.0).push(text.to_owned());
-    }
 }
 
 /// Wait until `wire` has not grown for a while, and return it.
@@ -810,6 +798,8 @@ async fn w6_phone_files_and_folders_land_in_their_places() {
     let mut services = isolated(&RecordingSink::default());
     services.clipboard = clipboard.clone();
     let h = files_harness("w6", services).await;
+    let told = Arc::new(Told::default());
+    h.state.set_notifier(told.clone());
     let (mut phone, _) = h.connect().await.unwrap();
     wait_for("the session", || h.state.sessions.is_active()).await;
 
@@ -891,8 +881,13 @@ async fn w6_phone_files_and_folders_land_in_their_places() {
     }
 
     let rows = h.state.transfer_rows();
-    let names: Vec<&str> = rows.iter().map(|r| r.name.as_str()).collect();
-    assert_eq!(names, ["Album (2)", "Album", "IMG_1.jpg", "report.pdf"]);
+    let names = ["Album (2)", "Album", "IMG_1.jpg", "report.pdf"];
+    assert!(rows.iter().map(|r| r.name.as_str()).eq(names));
+    let announced = names.map(|name| arrived(&h, name));
+    assert!(
+        lock(&told.0).iter().eq(announced.iter().rev()),
+        "each file and each folder once"
+    );
     for r in &rows {
         assert_eq!(
             (r.direction, r.state),
@@ -2111,10 +2106,13 @@ async fn a_finished_folder_from_the_phone_frees_its_name() {
 }
 
 /// W6c: an empty folder from the phone arrives as an empty folder with its time, in a row that
-/// points at it; directories that come after a folder's files do not reopen its finished row.
+/// points at it; directories that come after a folder's files do not reopen its finished row, nor
+/// announce it again.
 #[tokio::test(flavor = "multi_thread")]
 async fn an_empty_folder_from_the_phone_arrives_and_late_directories_keep_a_row_done() {
+    let told = Arc::new(Told::default());
     let h = files_harness("empty-in", isolated(&RecordingSink::default())).await;
+    h.state.set_notifier(told.clone());
     let (mut phone, _) = h.connect().await.unwrap();
     wait_for("the session", || h.state.sessions.is_active()).await;
     let when = 1_600_000_000_000;
@@ -2150,6 +2148,7 @@ async fn an_empty_folder_from_the_phone_arrives_and_late_directories_keep_a_row_
     tokio::time::sleep(Duration::from_millis(200)).await;
     let id = row(&h, "Late").id;
     assert_eq!(states_of(&h, &id), [RowState::Active, RowState::Done]);
+    assert_eq!(*lock(&told.0), [arrived(&h, "Empty"), arrived(&h, "Late")]);
 }
 
 /// Core Decision 22: a phone file whose verdict was lost to a disconnect, offered again, is

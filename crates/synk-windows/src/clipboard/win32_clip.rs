@@ -1,5 +1,7 @@
 //! Raw Win32 clipboard access. Every function here is blocking; call from `spawn_blocking` or a dedicated thread.
 
+use std::os::windows::ffi::OsStrExt;
+use std::path::PathBuf;
 use std::ptr::{copy_nonoverlapping, null_mut};
 use std::sync::OnceLock;
 use std::thread;
@@ -23,6 +25,7 @@ use super::dib;
 
 const CF_DIB: u32 = 8;
 const CF_UNICODETEXT: u32 = 13;
+pub(super) const CF_HDROP: u32 = 15;
 const OPEN_ATTEMPTS: u32 = 10;
 const OPEN_RETRY_DELAY: Duration = Duration::from_millis(15);
 /// A DIB is uncompressed, so its raw size is a multiple of the PNG it converts to.
@@ -399,16 +402,42 @@ pub(super) fn set_text(text: &str, sensitive: bool) -> SynkResult<Write> {
 
 /// Write a sanitized image as both `"PNG"` (modern apps) and `CF_DIB` (classic Win32 apps).
 pub(super) fn set_image(img: &SanitizedImage) -> SynkResult<Write> {
+    write_clipboard(|| put_image(img))
+}
+
+fn put_image(img: &SanitizedImage) -> SynkResult<()> {
     let pixels = img
         .rgba8_pixels
         .as_deref()
         .ok_or_else(|| SynkError::Sanitize("sanitized image has no pixel data".into()))?;
-    write_clipboard(|| {
-        put_bytes(formats().png, &img.png_bytes)?;
-        put_with(CF_DIB, dib::dib_len(img.width, img.height), |dst| {
-            dib::write_dib(dst, img.width, img.height, pixels);
-        })
+    put_bytes(formats().png, &img.png_bytes)?;
+    put_with(CF_DIB, dib::dib_len(img.width, img.height), |dst| {
+        dib::write_dib(dst, img.width, img.height, pixels);
     })
+}
+
+/// Write files and folders as Explorer's Copy does (`CF_HDROP`), with `picture` beside them.
+pub(super) fn set_files(paths: &[PathBuf], picture: Option<&SanitizedImage>) -> SynkResult<Write> {
+    write_clipboard(|| {
+        put_bytes(CF_HDROP, &drop_files(paths))?;
+        picture.map_or(Ok(()), put_image)
+    })
+}
+
+/// A `DROPFILES` header followed by the paths in UTF-16, each NUL-terminated, and one more NUL.
+fn drop_files(paths: &[PathBuf]) -> Vec<u8> {
+    const HEADER_BYTES: u32 = 20;
+    const WIDE: u32 = 1;
+    let header = [HEADER_BYTES, 0, 0, 0, WIDE];
+    let names = paths
+        .iter()
+        .flat_map(|path| path.as_os_str().encode_wide().chain([0]))
+        .chain([0]);
+    header
+        .into_iter()
+        .flat_map(u32::to_ne_bytes)
+        .chain(names.flat_map(u16::to_ne_bytes))
+        .collect()
 }
 
 #[cfg(test)]
@@ -422,6 +451,24 @@ mod tests {
         assert!(within_cap(100, 100));
         assert!(!within_cap(101, 100));
         assert!(!within_cap(usize::MAX, 100));
+    }
+
+    #[test]
+    fn a_file_list_holds_every_path_in_utf16_and_ends_twice() {
+        let paths = [r"C:\a b.txt", r"C:\Fotos\été 日本 😀.jpg"];
+        let bytes = drop_files(&paths.map(PathBuf::from));
+        let (header, names) = bytes.split_at(20);
+        let header: Vec<u32> = (header.as_chunks().0.iter())
+            .map(|word| u32::from_ne_bytes(*word))
+            .collect();
+        assert_eq!(header, [20, 0, 0, 0, 1], "names start at 20 and are wide");
+        let names: Vec<u16> = (names.as_chunks().0.iter())
+            .map(|unit| u16::from_ne_bytes(*unit))
+            .collect();
+        assert_eq!(
+            String::from_utf16(&names).unwrap(),
+            format!("{}\0{}\0\0", paths[0], paths[1])
+        );
     }
 
     #[test]

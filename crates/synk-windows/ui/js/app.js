@@ -106,6 +106,7 @@ const ACTION_ERRORS = {
   remove: "Could not remove",
   open: "Could not open the file",
   reveal: "Could not show the file",
+  copy: "Could not copy",
 };
 
 // A delete is running.
@@ -132,7 +133,11 @@ const handlers = {
   openSettings: () => showView("settings", "forward"),
   openAdminHelper: () => showView("settings", "forward", "#tgl-admin-helper"),
   openRemoteInput: () => showView("settings", "forward", '[data-setting="remote_input_enabled"]'),
-  openActivity: () => showView("activity", "forward"),
+  openActivity: () => {
+    showView("activity", "forward");
+    markViewed();
+  },
+  transfersShown: () => markViewed(),
   goHome: () => showView("home", "back"),
   updateSettings: (patch) => applyResult(api.updateSettings(patch), "Could not save the setting"),
   setPairingMode: (enabled) => applyResult(api.setPairingMode(enabled)),
@@ -144,7 +149,9 @@ const handlers = {
   pickAndSend: (folder) => guarded(api.pickAndSend(folder), "Could not send"),
   transferAction: async (id, action) => {
     const done = await guarded(api.transferAction(id, action), ACTION_ERRORS[action]);
-    if (done !== undefined && action === "remove") dropTransfers((t) => t.id !== id);
+    if (done === undefined) return;
+    if (action === "remove") dropTransfers((t) => t.id !== id);
+    if (action === "copy") showToast(`Copied ${snapshot.transfers.find((t) => t.id === id)?.name ?? ""}`, true);
   },
   // What finished rows received goes to the Recycle Bin with `recycle`; the rows leave the list. One at a time:
   // a call while one runs (a double click) does nothing. Resolves to the daemon's { removed, kept, notice },
@@ -206,7 +213,8 @@ let current = null;
 
 // `direction` picks the entrance: forward slides in from the right, back from the left. Going back puts
 // focus on the control that opened the view; opening a view puts it on the back button, or on `focus` (a
-// selector) when given, scrolled into view.
+// selector) when given, scrolled into view. The pairing dialog keeps the focus: a notification can open a view
+// behind it.
 function showView(name, direction, focus) {
   const from = current;
   current = name;
@@ -218,8 +226,24 @@ function showView(name, direction, focus) {
   if (snapshot) view.update(snapshot);
   const target = focus && view.el.querySelector(focus);
   const focusTarget = target || (name === "home" ? view.el.querySelector(`[data-opens="${from}"]`) : view.el.querySelector(".back-btn"));
-  if (direction) focusTarget?.focus();
+  if (direction && !modal.open()) focusTarget?.focus();
   target?.scrollIntoView({ block: "center" });
+}
+
+// While the user looks at the transfers, nothing in them is new and the notifications about them go.
+function markViewed() {
+  if (view.showsTransfers?.() && document.hasFocus()) guarded(api.markTransfersViewed());
+}
+
+window.addEventListener("focus", markViewed);
+
+// A notification asked for the transfers. The daemon keeps the request until it is taken here, so it reaches a
+// window that is only just starting too: that one opens on them, an open one goes there as with the Activity button.
+async function goWhereAsked() {
+  if (!(await guarded(api.takeTransfersAsked()))) return;
+  if (current !== "activity") showView("activity", current && "forward");
+  view.showTransfers();
+  markViewed();
 }
 
 function apply(next) {
@@ -256,6 +280,7 @@ function patchTransfer(row) {
     list[index] = row;
   }
   view.transfer?.(row, snapshot, index === -1);
+  if (row.state === "done") markViewed();
 }
 
 async function refresh() {
@@ -276,6 +301,9 @@ document.addEventListener("keydown", (event) => {
   else if (event.key === "Escape" && current !== "home") handlers.goHome();
 });
 
+// The web page's own menu (Refresh, Print, Save as) has no place in an app. Activity opens its own.
+document.addEventListener("contextmenu", (event) => event.preventDefault());
+
 // Files dragged over the window: Tauri reports them as window events (the webview sees no DOM drag
 // events). Only Home takes a drop.
 const onHome = () => current === "home";
@@ -290,8 +318,12 @@ guarded(
 );
 
 // Event-driven updates; the only timer is the countdown ticker above.
-const start = new URLSearchParams(location.search).get("view");
-showView(VIEWS[start] ? start : "home");
-refresh();
+await guarded(api.listen("synk://show-transfers", goWhereAsked));
+await goWhereAsked();
+if (!current) {
+  const start = new URLSearchParams(location.search).get("view");
+  showView(VIEWS[start] ? start : "home");
+}
+refresh().then(markViewed);
 guarded(api.listen("synk://state", apply));
 guarded(api.listen("synk://transfer", patchTransfer));

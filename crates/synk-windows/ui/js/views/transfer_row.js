@@ -7,8 +7,9 @@ import { SEP, formatClock, html, setParts, setText } from "../dom.js";
 const MIB = 1024 * 1024;
 const UNITS = ["B", "KB", "MB", "GB", "TB"];
 
-// Actions per state: at most two shown on the row, the rest behind More. `reveal` and `delete` (to the Recycle
-// Bin) only for rows this PC received; a received folder has no Show in folder, since Open shows it.
+// Actions per state: at most two shown on the row, since a third wraps its meta line in a narrow window; the rest
+// behind More. A click on a done row opens it, so Open is in More, for the keyboard. `copy` and `delete` (to the
+// Recycle Bin) only for rows this PC received.
 const RUNNING = {
   queued: ["cancel"],
   active: ["pause", "cancel"],
@@ -21,6 +22,7 @@ const ACTION_UI = {
   cancel: [icons.x, "Cancel"],
   retry: [icons.retry, "Retry"],
   remove: [icons.listX, "Remove from list"],
+  copy: [icons.copy, "Copy"],
   open: [icons.open, "Open"],
   reveal: [icons.folderOpen, "Show in folder"],
   delete: [icons.trash, "Move to the Recycle Bin"],
@@ -34,9 +36,11 @@ export function actionsFor(row) {
   const received = row.direction === "in";
   const more = received ? ["delete", "remove"] : ["remove"];
   if (row.state !== "done") return { shown: ["retry"], more };
-  if (!received) return { shown: ["open"], more };
-  return { shown: row.category === "folders" ? ["open"] : ["open", "reveal"], more };
+  return { shown: received ? ["copy", "reveal"] : ["reveal"], more: ["open", ...more] };
 }
+
+// A row that arrived since the user last looked at the transfers (`viewedAt`, unix seconds).
+export const isNew = (row, viewedAt) => row.direction === "in" && row.state === "done" && row.finished_at > viewedAt;
 
 export const actionLabel = (row, action) => (action === "delete" ? deleteLabel(row) : ACTION_UI[action][1]);
 
@@ -116,14 +120,16 @@ function metaParts(row) {
   return time ? [...statusParts(row), SEP, [time]] : statusParts(row);
 }
 
-// A finished row can be selected: `onSelect(id, event)` gets a click on the row or its checkbox (the
-// category icon gives way to the checkbox on hover, on focus and while anything is selected). `onAction(id,
-// action, button)` gets each action button, More included.
+// `onAction(id, action, button)` gets each action button, More included, and "open" for a click on a row that is
+// done. With `onSelect(id, event)` finished rows can be selected: it gets a click on the icon (which gives way to a
+// checkbox on hover, on focus and while anything is selected), one with Shift or Ctrl, and every click while
+// anything is selected. Without it the row has no checkbox and no More.
 export function createTransferRow(onAction, onSelect) {
   const el = html(`
     <div class="t-row">
       <div class="row-icon t-icon">
         <span class="t-glyph"></span>
+        <span class="new-dot" role="img" aria-label="New" hidden></span>
         <button class="t-check" type="button" role="checkbox" aria-checked="false" hidden><span class="t-box">${icons.check}</span></button>
       </div>
       <div class="t-name"><span class="t-name-text"></span><span class="t-count"></span></div>
@@ -133,6 +139,7 @@ export function createTransferRow(onAction, onSelect) {
     </div>`);
   el._parts = {
     glyph: el.querySelector(".t-glyph"),
+    dot: el.querySelector(".new-dot"),
     check: el.querySelector(".t-check"),
     name: el.querySelector(".t-name-text"),
     count: el.querySelector(".t-count"),
@@ -146,10 +153,40 @@ export function createTransferRow(onAction, onSelect) {
     const button = event.target.closest("button[data-action]");
     if (button) onAction(el.dataset.id, button.dataset.action, button);
   });
-  el.addEventListener("click", (event) => {
-    if (el.classList.contains("is-selectable") && !event.target.closest(".t-actions")) onSelect(el.dataset.id, event);
+  el._selectable = Boolean(onSelect);
+  // Pressing a button and sliding off it to take that back ends as a click on the row, which must not open it.
+  const control = (event) => event.target.closest(".t-actions, .t-icon");
+  let pressed = null;
+  el.addEventListener("pointerdown", (event) => {
+    pressed = control(event);
   });
+  el.addEventListener("click", (event) => {
+    const clicked = control(event);
+    if (clicked === el._parts.actions || (event.detail && pressed && pressed !== clicked)) return;
+    const selects = clicked || event.shiftKey || event.ctrlKey || el.closest(".is-selecting");
+    if (onSelect && selects) {
+      if (el.classList.contains("is-selectable")) onSelect(el.dataset.id, event);
+    } else if (el.dataset.state === "done" && event.detail < 2) {
+      // The second click of a double click does not open it again.
+      onAction(el.dataset.id, "open");
+    }
+  });
+  if (!onSelect) {
+    el._parts.name.addEventListener("keydown", (event) => {
+      if (event.key !== "Enter" && event.key !== " ") return;
+      event.preventDefault();
+      if (!event.repeat) onAction(el.dataset.id, "open");
+    });
+  }
   return el;
+}
+
+// The one row Home shows: what is moving now, else the newest, or the one that finished last when that is over too
+// (a long transfer ends after a short one that began later).
+export function latestTransfer(transfers) {
+  const latest = transfers.find((t) => t.state === "active") ?? transfers[0];
+  if (!latest?.finished_at) return latest;
+  return transfers.reduce((last, t) => (t.finished_at > last.finished_at ? t : last));
 }
 
 export function setSelected(el, selected) {
@@ -169,7 +206,7 @@ function renderActions(el, row) {
   const hadFocus = actions.contains(document.activeElement);
   const { shown, more } = actionsFor(row);
   const buttons = shown.map((action) => actionButton(action, actionLabel(row, action), actionIcon(action), row.name));
-  if (more.length) {
+  if (more.length && el._selectable) {
     const button = actionButton("more", "More actions", icons.more, `for ${row.name}`);
     button.setAttribute("aria-haspopup", "menu");
     button.setAttribute("aria-expanded", "false");
@@ -179,8 +216,9 @@ function renderActions(el, row) {
   if (hadFocus) actions.firstElementChild?.focus();
 }
 
-export function updateTransferRow(el, row) {
+export function updateTransferRow(el, row, fresh) {
   const p = el._parts;
+  p.dot.hidden = !fresh;
   el.dataset.id = row.id;
   el._row = row;
   const actionsKey = `${row.state}|${row.direction}|${row.category}|${row.name}`;
@@ -191,9 +229,16 @@ export function updateTransferRow(el, row) {
   if (el.dataset.state !== row.state || el.dataset.direction !== row.direction) {
     el.dataset.state = row.state;
     el.dataset.direction = row.direction;
-    const selectable = !IN_PROGRESS.has(row.state);
-    el.classList.toggle("is-selectable", selectable);
-    p.check.hidden = !selectable;
+    const finished = !IN_PROGRESS.has(row.state);
+    el.classList.toggle("is-finished", finished);
+    el.classList.toggle("is-selectable", finished && el._selectable);
+    p.check.hidden = !(finished && el._selectable);
+    // Without a More menu to hold Open, the name opens the row from the keyboard.
+    if (row.state === "done" && !el._selectable) {
+      p.name.tabIndex = 0;
+      p.name.setAttribute("role", "button");
+      p.name.setAttribute("aria-label", `Open ${row.name}`);
+    }
   }
   if (el.dataset.category !== row.category) {
     el.dataset.category = row.category;

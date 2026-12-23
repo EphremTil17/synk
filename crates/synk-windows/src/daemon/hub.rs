@@ -32,6 +32,7 @@ use crate::files::receiver::{
 };
 use crate::files::scan::{scan, LazyFile, Scan};
 use crate::files::PARTIAL_MAX_AGE;
+use crate::notify::Note;
 
 /// Rows kept, newest first; the oldest finished ones go first. Unfinished rows are never dropped:
 /// a send or a phone's file that would make more than this many unfinished is refused.
@@ -205,6 +206,12 @@ impl Entry {
                 .path
                 .as_deref()
                 .and_then(|path| identify(Path::new(path)).ok());
+        }
+        if state == RowState::Done && self.source.is_none() {
+            fx.notes.push(Note::Received {
+                id: self.row.id.clone(),
+                name: self.row.name.clone(),
+            });
         }
         self.dirty = false;
         self.shown_at = Some(Instant::now());
@@ -547,7 +554,7 @@ struct Effects {
     stops: Vec<(Direction, u64, StopTarget, bool)>,
     /// Requests to the phone about its sends: file or folder key, whole folder, what to do.
     asks: Vec<([u8; 16], bool, AskAction)>,
-    notes: Vec<String>,
+    notes: Vec<Note>,
     /// Folders from the phone that have arrived: their names no longer reserve the folder.
     arrived: Vec<[u8; 16]>,
     /// The list changed without a row event: push a full snapshot.
@@ -568,6 +575,8 @@ pub(crate) struct Book {
     /// What deletes left for later in save roots that could not be cleaned at once.
     cleanups: Vec<Cleanup>,
     batches: Vec<Batch>,
+    /// When the user last looked at the transfers (unix seconds): what arrived since is new.
+    viewed_at: u64,
     save_due: bool,
     last_save: Option<Instant>,
 }
@@ -576,6 +585,9 @@ pub(crate) struct Book {
 struct Stored {
     #[serde(default)]
     next_row: u64,
+    /// A list from before 0.6.1 counts as seen.
+    #[serde(default = "now_secs")]
+    viewed_at: u64,
     #[serde(default)]
     rows: Vec<StoredRow>,
     #[serde(default)]
@@ -610,6 +622,7 @@ impl Book {
         };
         let mut book = Self {
             next_row: stored.next_row,
+            viewed_at: stored.viewed_at,
             cleanups: stored.cleanups,
             ..Self::default()
         };
@@ -678,6 +691,7 @@ impl Book {
     fn stored(&self) -> Stored {
         Stored {
             next_row: self.next_row,
+            viewed_at: self.viewed_at,
             cleanups: self.cleanups.clone(),
             rows: self
                 .entries
@@ -794,8 +808,11 @@ impl Book {
                 .collect();
             if !batch.started && rows.iter().any(|(s, _)| *s == RowState::Active) {
                 batch.started = true;
-                fx.notes
-                    .push(format!("Sending {} to {}", describe(&rows), batch.peer));
+                fx.notes.push(Note::Send(format!(
+                    "Sending {} to {}",
+                    describe(&rows),
+                    batch.peer
+                )));
             }
             if rows.is_empty() {
                 return false;
@@ -809,14 +826,17 @@ impl Book {
                 .filter(|(s, _)| *s != RowState::Done)
                 .collect();
             if failed.is_empty() {
-                fx.notes
-                    .push(format!("Sent {} to {}", describe(&rows), batch.peer));
+                fx.notes.push(Note::Send(format!(
+                    "Sent {} to {}",
+                    describe(&rows),
+                    batch.peer
+                )));
             } else {
-                fx.notes.push(format!(
+                fx.notes.push(Note::Send(format!(
                     "Could not send {} to {}",
                     describe(&failed),
                     batch.peer
-                ));
+                )));
             }
             false
         });
@@ -947,7 +967,7 @@ impl DaemonState {
             let refused = scans.len().saturating_sub(room);
             scans.truncate(room);
             if refused > 0 && announce {
-                fx.notes.push(full_list(refused));
+                fx.notes.push(Note::Send(full_list(refused)));
             }
             let mut nums = Vec::new();
             for (path, found) in scans {
@@ -1013,10 +1033,10 @@ impl DaemonState {
                         .filter(|e| nums.contains(&e.num))
                         .map(|e| (e.row.state, u64::from(e.folder())))
                         .collect();
-                    fx.notes.push(format!(
+                    fx.notes.push(Note::Send(format!(
                         "Will send {} when {target} connects",
                         describe(&rows)
-                    ));
+                    )));
                 }
                 book.batches.push(Batch {
                     rows: nums.clone(),
@@ -1606,8 +1626,12 @@ impl DaemonState {
         self.apply(fx);
     }
 
-    /// `pause`, `resume`, `cancel`, `retry`, `remove`, `open` or `reveal` the row `id`.
+    /// `pause`, `resume`, `cancel`, `retry`, `remove`, `open`, `reveal` or `copy` the row `id`.
+    /// Blocking: a copied picture is decoded here.
     pub(crate) fn transfer_action(self: &Arc<Self>, id: &str, action: &str) -> Result<(), String> {
+        if action == "copy" {
+            return self.copy_received(&[id.to_owned()]);
+        }
         let live_session = self.sessions.is_active();
         let waiting_for = self.waiting_for();
         let mut fx = Effects::default();
@@ -1701,17 +1725,14 @@ impl DaemonState {
                     fx.refresh = true;
                     fx.save = true;
                 }
-                ("open", RowState::Done) => {
+                ("open" | "reveal", RowState::Done) => {
                     let path = e
                         .row
                         .path
                         .clone()
                         .map(PathBuf::from)
                         .or_else(|| e.source.clone());
-                    open = Some((false, path));
-                }
-                ("reveal", RowState::Done) if direction == Direction::In => {
-                    open = Some((true, e.row.path.clone().map(PathBuf::from)));
+                    open = Some((action == "reveal", path));
                 }
                 _ => {
                     let state = format!("{state:?}").to_lowercase();
@@ -1727,6 +1748,11 @@ impl DaemonState {
         }
         if let Some((reveal, path)) = open {
             let path = path.ok_or("The file's location is unknown")?;
+            // Explorer opens and closes a window when the path is gone, and says nothing.
+            if !path.exists() {
+                let name = path.file_name().unwrap_or(path.as_os_str());
+                return Err(super::received::missing(&name.to_string_lossy()));
+            }
             crate::commands::open_path(&path, reveal).map_err(|err| err.to_string())?;
         }
         Ok(())
@@ -2002,6 +2028,40 @@ impl DaemonState {
         self.notify_ui();
     }
 
+    /// The received row `id` once it is done; without a path when another item took its place.
+    pub(crate) fn received_row(&self, id: &str) -> Option<TransferRow> {
+        let book = lock(&self.transfers);
+        let done = |e: &&Entry| {
+            e.row.id == id && e.row.direction == Direction::In && e.row.state == RowState::Done
+        };
+        book.entries.iter().find(done).map(|e| TransferRow {
+            path: e.row.path.clone().filter(|_| !e.replaced),
+            ..e.row.clone()
+        })
+    }
+
+    /// When the user last looked at the transfers (unix seconds).
+    pub(crate) fn transfers_viewed_at(&self) -> u64 {
+        lock(&self.transfers).viewed_at
+    }
+
+    /// The user is looking at the transfers: nothing in the list is new any more, and the
+    /// notifications about transfers go.
+    pub(crate) fn mark_transfers_viewed(&self) {
+        let mut book = lock(&self.transfers);
+        // A row can have finished later than now: the clock was moved back since.
+        let finished = book.entries.iter().filter_map(|e| e.row.finished_at);
+        let seen = finished.fold(now_secs(), u64::max);
+        let moved = book.viewed_at != seen;
+        book.viewed_at = seen;
+        book.save_due |= moved;
+        drop(book);
+        self.notifier().tell(Note::Viewed);
+        if moved {
+            self.notify_ui();
+        }
+    }
+
     /// The rows for the snapshot, newest first.
     pub(crate) fn transfer_rows(&self) -> Vec<TransferRow> {
         lock(&self.transfers)
@@ -2061,6 +2121,13 @@ impl DaemonState {
     }
 
     fn apply(self: &Arc<Self>, fx: Effects) {
+        // Before the rows: the window answers a row it shows with `Note::Viewed`.
+        if !fx.notes.is_empty() {
+            let notifier = self.notifier();
+            for note in fx.notes {
+                notifier.tell(note);
+            }
+        }
         for row in &fx.rows {
             self.emit_transfer(row);
         }
@@ -2104,12 +2171,6 @@ impl DaemonState {
         }
         for num in fx.launch {
             self.launch(num);
-        }
-        if !fx.notes.is_empty() {
-            let notifier = self.notifier();
-            for note in &fx.notes {
-                notifier.say(note);
-            }
         }
         if fx.refresh {
             self.notify_ui();
@@ -2183,6 +2244,7 @@ mod tests {
 
     use super::*;
     use crate::files::identity::missing_drive;
+    use crate::notify::Click;
 
     struct TempDir(PathBuf);
 
@@ -2246,6 +2308,7 @@ mod tests {
         fs::create_dir_all(&data).unwrap();
         let stored = Stored {
             next_row: 10,
+            viewed_at: 0,
             rows,
             cleanups: Vec::new(),
         };
@@ -2270,6 +2333,130 @@ mod tests {
         assert_eq!(*lock(&bin.1), Vec::<PathBuf>::new());
         assert_eq!(fs::read(&path).unwrap(), b"NEW");
         assert_eq!(state.transfer_rows().len(), 1);
+    }
+
+    fn new_rows(state: &DaemonState) -> Vec<String> {
+        let viewed_at = state.transfers_viewed_at();
+        (state.transfer_rows().into_iter())
+            .filter(|r| r.state == RowState::Done && r.finished_at > Some(viewed_at))
+            .map(|r| r.id)
+            .collect()
+    }
+
+    /// What arrived since the user last looked stays new across restarts, until the user looks; a
+    /// list from before 0.6.1 has nothing new.
+    #[test]
+    fn a_received_row_is_new_until_the_transfers_are_viewed_across_restarts() {
+        let dir = temp("viewed");
+        let path = dir.0.join("a.pdf");
+        let mut row = received(1, &path, 3);
+        row.row.finished_at = Some(now_secs() - 60);
+        let state = daemon(&dir.0, vec![row]);
+        let restart = |state: &DaemonState| {
+            state.save_transfers().unwrap();
+            DaemonState::with_dirs(dir.0.join("data"), dir.0.join("downloads")).unwrap()
+        };
+        assert_eq!(new_rows(&state), ["t-1"]);
+        let state = restart(&state);
+        assert_eq!(new_rows(&state), ["t-1"]);
+
+        let told = Arc::new(Told::default());
+        state.set_notifier(told.clone());
+        state.mark_transfers_viewed();
+        assert_eq!(*lock(&told.0), [Note::Viewed]);
+        assert_eq!(new_rows(&state), Vec::<String>::new());
+        assert_eq!(
+            state.snapshot().transfers_viewed_at,
+            state.transfers_viewed_at()
+        );
+        assert_eq!(new_rows(&restart(&state)), Vec::<String>::new());
+
+        let file = dir.0.join("data").join(TRANSFERS_FILE);
+        let text = fs::read_to_string(&file).unwrap();
+        let line = format!("viewed_at = {}\n", state.transfers_viewed_at());
+        assert!(text.contains(&line));
+        fs::write(&file, text.replace(&line, "")).unwrap();
+        let old = DaemonState::with_dirs(dir.0.join("data"), dir.0.join("downloads")).unwrap();
+        assert_eq!(new_rows(&old), Vec::<String>::new());
+    }
+
+    /// A row that finished before the clock was moved back is seen once the user looked, not new for
+    /// as long as the clock was ahead.
+    #[test]
+    fn a_row_from_before_the_clock_moved_back_is_seen_too() {
+        let dir = temp("clock");
+        let mut row = received(1, &dir.0.join("a.pdf"), 3);
+        row.row.finished_at = Some(now_secs() + 3600);
+        let state = daemon(&dir.0, vec![row]);
+        assert_eq!(new_rows(&state), ["t-1"]);
+        state.mark_transfers_viewed();
+        assert_eq!(new_rows(&state), Vec::<String>::new());
+    }
+
+    #[derive(Default)]
+    struct Told(Mutex<Vec<Note>>);
+
+    impl crate::notify::Notifier for Told {
+        fn tell(&self, note: Note) {
+            lock(&self.0).push(note);
+        }
+    }
+
+    /// Whatever a notification names, only received rows that are done and still have their own file
+    /// are acted on; anything else opens the window on the transfers, once.
+    #[test]
+    fn a_click_acts_on_received_rows_that_are_still_there_and_otherwise_shows_the_transfers() {
+        let dir = temp("click");
+        let path = dir.0.join("gone.pdf");
+        let mut sent = received(2, &dir.0, 3);
+        sent.row.direction = Direction::Out;
+        sent.source = Some(dir.0.to_string_lossy().into_owned());
+        let mut taken = received(4, &dir.0, 3);
+        taken.replaced = true;
+        let mut sent_and_gone = received(5, &path, 3);
+        sent_and_gone.row.direction = Direction::Out;
+        sent_and_gone.row.path = None;
+        sent_and_gone.source = Some(path.to_string_lossy().into_owned());
+        let rows = vec![
+            received(1, &path, 3),
+            sent,
+            failed(3, &[]),
+            taken,
+            sent_and_gone,
+        ];
+        let state = daemon(&dir.0, rows);
+        for (id, why) in [
+            ("t-1", "gone.pdf may have been renamed or deleted"),
+            ("t-2", "That transfer is no longer listed"),
+            ("t-3", "That transfer is no longer listed"),
+            ("t-9", "That transfer is no longer listed"),
+            ("", "That transfer is no longer listed"),
+            (r"C:\Windows", "That transfer is no longer listed"),
+        ] {
+            assert_eq!(state.copy_received(&[id.into()]).unwrap_err(), why, "{id}");
+            for click in [Click::Copy(vec![id.into()]), Click::Folder(vec![id.into()])] {
+                state.on_click(&click);
+                assert!(state.take_transfers_asked(), "{click:?}");
+                assert!(!state.take_transfers_asked(), "asked once");
+            }
+        }
+        let replaced = state.transfer_action("t-4", "copy").unwrap_err();
+        assert!(
+            replaced.ends_with("may have been renamed or deleted"),
+            "{replaced}"
+        );
+        for id in ["t-1", "t-5"] {
+            for action in ["open", "reveal"] {
+                assert_eq!(
+                    state.transfer_action(id, action).unwrap_err(),
+                    "gone.pdf may have been renamed or deleted"
+                );
+            }
+        }
+        state.on_click(&Click::Open);
+        assert!(!state.take_transfers_asked());
+        state.on_click(&Click::Transfers);
+        assert!(state.take_transfers_asked());
     }
 
     /// A failed received file as the list keeps it, with the save roots its attempts used.
@@ -2335,6 +2522,7 @@ mod tests {
         fs::create_dir_all(&data).unwrap();
         let stored = Stored {
             next_row: 10,
+            viewed_at: 0,
             rows: vec![failed(2, &[&again])],
             cleanups: vec![
                 left(&back, 1, now_secs()),

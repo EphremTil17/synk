@@ -60,15 +60,6 @@ function section(id, title, purpose, rows) {
     </section>`;
 }
 
-const CHIPS = [
-  ["sec-phone", "Phone"],
-  ["sec-clipboard", "Clipboard"],
-  ["sec-files", "Files"],
-  ["sec-updates", "Updates"],
-  ["sec-advanced", "Advanced"],
-  ["sec-help", "Help"],
-];
-
 export function createSettingsView(handlers) {
   const el = html(`
     <div class="view">
@@ -79,9 +70,6 @@ export function createSettingsView(handlers) {
             <h1 class="page-title">Settings</h1>
           </div>
         </div>
-        <nav class="chips" aria-label="Settings sections">
-          ${CHIPS.map(([id, label]) => `<button class="chip" type="button" data-jump="${id}">${label}</button>`).join("")}
-        </nav>
       </div>
 
       <div class="view-scroll">
@@ -310,30 +298,6 @@ export function createSettingsView(handlers) {
     });
   }
 
-  // Jump chips: a click scrolls to the section; the chip of the section at the top shows as current.
-  const sections = CHIPS.map(([id]) => $(`#${id}`));
-  const smooth = () => (matchMedia("(prefers-reduced-motion: reduce)").matches ? "auto" : "smooth");
-  for (const chip of el.querySelectorAll("[data-jump]")) {
-    chip.addEventListener("click", () => {
-      const target = $(`#${chip.dataset.jump}`);
-      scroller.scrollTo({ top: target.offsetTop - scroller.offsetTop - 8, behavior: smooth() });
-    });
-  }
-
-  function markChip() {
-    const top = scroller.scrollTop + scroller.offsetTop + 24;
-    const atEnd = scroller.scrollTop + scroller.clientHeight >= scroller.scrollHeight - 2;
-    let current = sections[0];
-    for (const s of sections) if (!s.hidden && s.offsetTop <= top) current = s;
-    if (atEnd) current = sections.at(-1);
-    for (const chip of el.querySelectorAll("[data-jump]")) {
-      if (chip.dataset.jump === current.id) chip.setAttribute("aria-current", "true");
-      else chip.removeAttribute("aria-current");
-    }
-  }
-  scroller.addEventListener("scroll", markChip, { passive: true });
-  markChip();
-
   return {
     el,
 
@@ -389,7 +353,6 @@ export function createSettingsView(handlers) {
         range.value = sensitivity.toFixed(1);
         showSensitivity(sensitivity);
       }
-      markChip();
     },
 
     // Esc closes the administrator disclosure first; the focus goes back to its button.

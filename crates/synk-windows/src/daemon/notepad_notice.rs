@@ -10,6 +10,7 @@ use synk_core::SynkResult;
 use tracing::warn;
 
 use super::{lock, DaemonState, NotepadNotice};
+use crate::notify::Note;
 
 const NOTIFICATION: &str = "Text garbled in Notepad? Open Synk to fix it.";
 
@@ -57,7 +58,7 @@ impl DaemonState {
             warn!(error = %err, "could not save the Notepad notice; it is not shown");
             return;
         }
-        self.notifier().say(NOTIFICATION);
+        self.notifier().tell(Note::Say(NOTIFICATION.into()));
         self.notify_ui();
     }
 

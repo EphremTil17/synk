@@ -129,7 +129,7 @@ fix: Show today's activity times in the locale's own format
 | Job | Checks |
 | --- | --- |
 | Rust on Linux | `cargo fmt --check`; clippy `-D warnings` and tests for `synk-core` and `synk-ffi`; clippy for the phone's target (`aarch64-linux-android`); dependency advisories and licenses with `cargo deny check advisories licenses sources` (`deny.toml`) |
-| Windows app | clippy `-D warnings` and `cargo test --workspace`; store build check, clippy and updater stub tests (`--features store`); Inno Setup compilation of `installer/synk.iss` |
+| Windows app | clippy `-D warnings` and `cargo test --workspace`; store build check, clippy and updater stub tests (`--features store`); Inno Setup compilation of `installer/synk.iss`, and an install and uninstall of a renamed copy (`scripts/test-installer.ps1`) |
 | Update signing | Runs `release.yml`'s OpenSSL 3 `sign` and `verify` steps against a stand-in installer using the committed test key (`crates/synk-windows/tests/test-update-key.pem`) and proves a mismatched key is rejected |
 | Android app | ktlint on all Kotlin; `gradle testDebugUnitTest`; `gradle lintDebug`, which fails on lint errors not listed in `app/lint-baseline.xml` |
 
@@ -195,12 +195,17 @@ cargo build --release --locked -p synk-windows -p synk-helper
 ISCC.exe /DMyAppVersion=<version> /DBuildDir=..\target\release /DOutputDir=..\dist installer\synk.iss
 ```
 
-Note: uninstalling Synk removes the program folder, shortcuts, Start menu and Send to entries, and
-the per-user `Run` startup value. Interactive uninstall asks once whether to remove Synk's Windows
-Firewall rule (running `synk-windows.exe --fix-firewall remove` with administrator permission before
-files are deleted); silent uninstall leaves the firewall rule untouched. When the admin helper is
-installed, interactive uninstall also asks whether to remove it, again with administrator permission;
-silent uninstall leaves it, and it can be removed in Settings > Apps > Synk Helper.
+Uninstalling always removes the program, its shortcuts and Send to entry, its startup and
+notification entries in the registry, downloaded updates, and what Windows recorded under Synk's own
+name (tray icon, notifications, Start menu). An interactive uninstall shows one window that also
+offers to remove Synk's data, its Windows Firewall rule (`synk-windows.exe --fix-firewall remove`)
+and, when installed, the admin helper; Windows asks for administrator permission for the last two. A
+silent uninstall keeps these three; the helper can be removed in Settings > Apps > Synk Helper.
+Received files are never deleted.
+
+`pwsh scripts/test-installer.ps1` installs and uninstalls a renamed copy ("SynkTest") built around
+stub programs and checks what is left. It does not touch an installed Synk and never asks for
+administrator permission, but its windows appear on the screen for a few seconds.
 
 Local release builds use the same key when the same variables are set (`SYNK_KEYSTORE_FILE` may
 point at the keystore instead of `SYNK_KEYSTORE_BASE64`), or from an untracked

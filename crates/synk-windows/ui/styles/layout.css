@@ -641,6 +641,33 @@
   margin-bottom: 28px;
 }
 
+.section:last-child {
+  margin-bottom: 0;
+}
+
+/* Home: the latest transfer. As tall as a running row whatever its state, so the space above and below it is the
+   same in the default window and nothing moves when it finishes. */
+.section:has(+ #latest) {
+  margin-bottom: 19px;
+}
+
+#latest .section-label {
+  margin-bottom: 5px;
+}
+
+#latest-row {
+  min-height: 69px;
+  justify-content: center;
+}
+
+#latest .t-name-text {
+  -webkit-line-clamp: 1;
+}
+
+.view-scroll:has(> #latest) {
+  padding-bottom: 10px;
+}
+
 .section-label {
   font-size: 12px;
   font-weight: 600;
@@ -960,6 +987,7 @@
   color: var(--danger);
   font-size: 13px;
   line-height: 1.4;
+  overflow-wrap: anywhere;
   user-select: text;
   animation: view-fade 160ms var(--ease-smooth);
 }
@@ -1098,6 +1126,19 @@
 
 .bar-btn:active {
   transform: scale(0.97);
+}
+
+/* Something arrived that the user has not seen: on the corner of a transfer's icon, and beside "2 new" on Home. */
+.new-dot {
+  flex-shrink: 0;
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  background: var(--status-connected);
+}
+
+.bar-btn .new-dot {
+  margin-right: -4px;
 }
 
 .bar-summary {
@@ -1398,22 +1439,22 @@
 
 /* A finished row: name and meta line in the text column, its time at the end of the meta line, the actions
    centred at the right of both. */
-.t-row.is-selectable .t-icon {
+.t-row.is-finished .t-icon {
   align-self: start;
 }
 
-.t-row.is-selectable .t-meta {
+.t-row.is-finished .t-meta {
   grid-column: 2;
   grid-row: 2;
   margin-top: 3px;
 }
 
-.t-row.is-selectable .t-status {
+.t-row.is-finished .t-status {
   white-space: normal;
   overflow-wrap: anywhere;
 }
 
-.t-row.is-selectable .t-actions {
+.t-row.is-finished .t-actions {
   grid-row: 1 / span 2;
   margin: 0 -6px 0 0;
 }
@@ -1459,7 +1500,7 @@
 
 .t-row[data-state="done"]:hover .t-actions,
 .t-row[data-state="cancelled"]:hover .t-actions,
-.t-row:focus-within .t-actions,
+.t-row:has(:focus-visible) .t-actions,
 .t-row.menu-open .t-actions {
   opacity: 1;
 }
@@ -1468,14 +1509,23 @@
   color: var(--danger);
 }
 
-/* Selection. A finished row is selectable: it lights up under the pointer, and its category icon gives way to
-   a checkbox on hover, on focus and while anything is selected. Selected rows next to each other read as one
-   block. */
-.t-row.is-selectable {
-  transition: background 140ms ease;
+/* A finished row lights up under the pointer; one that is done opens with a click and gives under it. */
+.t-row.is-finished {
+  transition: background 140ms ease, transform 120ms ease;
 }
 
-.t-row.is-selectable:hover,
+.t-row[data-state="done"] {
+  cursor: pointer;
+}
+
+.t-row[data-state="done"]:active:not(:has(.t-actions:active, .t-icon:active)) {
+  background: var(--bg-active);
+  transform: scale(0.98);
+}
+
+/* Selection: a finished row's category icon gives way to a checkbox on hover, on focus and while anything is
+   selected. Selected rows next to each other read as one block. */
+.t-row.is-finished:hover,
 .t-row.menu-open,
 .t-row.is-selected,
 .t-row.is-selected:hover {
@@ -1499,6 +1549,13 @@
 .t-glyph {
   display: flex;
   transition: opacity 120ms ease, transform 160ms var(--ease-smooth);
+}
+
+.t-icon .new-dot {
+  position: absolute;
+  top: -3px;
+  right: -3px;
+  box-shadow: 0 0 0 2px var(--bg-canvas);
 }
 
 /* A 32 px target centred on the 20 px icon slot. */
@@ -1598,11 +1655,40 @@
   color: var(--text-secondary);
 }
 
-/* Activity: the More menu of a row */
+/* Activity: the filter in the header */
+.head-actions {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+}
+
+.btn-filter {
+  margin-right: 0;
+}
+
+.btn-filter.is-on,
+.btn-filter[aria-expanded="true"] {
+  background: var(--bg-active);
+  color: var(--text-primary);
+}
+
+.btn-filter > svg {
+  width: 16px;
+  height: 16px;
+  transition: transform 160ms var(--ease-smooth);
+}
+
+.btn-filter[aria-expanded="true"] > svg {
+  transform: rotate(180deg);
+}
+
+/* Activity: the menu of a row's More button and of the filter */
 .menu {
   position: fixed;
   z-index: 40;
-  width: 220px;
+  width: max-content;
+  min-width: 160px;
+  max-width: calc(100vw - 16px);
   padding: 4px;
   background: var(--bg-badge);
   border: 1px solid var(--border-strong);
@@ -1633,6 +1719,10 @@
   flex: none;
 }
 
+.menu-item > svg:last-child {
+  margin-left: auto;
+}
+
 .menu-item:hover,
 .menu-item:focus {
   background: var(--bg-active);
@@ -1656,36 +1746,7 @@
   line-height: 19px;
 }
 
-/* Settings: jump chips, then section cards */
-.chips {
-  margin-top: 8px;
-  display: flex;
-  gap: 6px;
-}
-
-.chip {
-  height: 28px;
-  padding: 0 10px;
-  border: 1px solid var(--border-subtle);
-  border-radius: var(--radius-pill);
-  background: transparent;
-  color: var(--text-secondary);
-  font-size: 13px;
-  font-weight: 500;
-  white-space: nowrap;
-  cursor: pointer;
-  transition: background 140ms ease, color 140ms ease;
-}
-
-.chip:hover {
-  color: var(--text-primary);
-}
-
-.chip[aria-current="true"] {
-  background: var(--bg-active);
-  color: var(--text-primary);
-}
-
+/* Settings: section cards */
 .set-section + .set-section {
   margin-top: 24px;
 }

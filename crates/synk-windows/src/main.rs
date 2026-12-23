@@ -60,7 +60,8 @@ fn startup_failed(problem: &str, log_dir: Option<&Path>) -> ! {
     std::process::exit(1)
 }
 
-/// What Synk was started with: `--minimized` (the login start), `--quit` (ask any running Synk to
+/// What Synk was started with: `--minimized` (the login start), `-Embedding` (Windows, to deliver a
+/// click on a notification: a quiet start too), `--quit` (ask any running Synk to
 /// exit cleanly and exit at once), `--update-failed[=<version>]` (restarted by a failed silent
 /// installer so the update banner reports `failed`), `--send <paths...>` (Explorer's Send to,
 /// which appends the selected paths). Relative paths are made absolute here, against this launch's
@@ -82,7 +83,7 @@ impl Args {
         let mut parsed = Self::default();
         let mut args = args.into_iter();
         while let Some(arg) = args.next() {
-            if arg == "--minimized" {
+            if arg == "--minimized" || arg == notify::EMBEDDING_ARG {
                 parsed.minimized = true;
             } else if arg == "--quit" {
                 parsed.quit = true;
@@ -238,6 +239,8 @@ fn main() {
             commands::transfer_action,
             commands::delete_transfers,
             commands::clear_transfers,
+            commands::mark_transfers_viewed,
+            commands::take_transfers_asked,
             commands::clear_activity,
             commands::dismiss_crash_notice,
             commands::dismiss_notepad_notice,
@@ -254,7 +257,12 @@ fn main() {
         .setup(move |app| {
             daemon_state.attach_app_handle(app.handle().clone());
             // Before anything can send: a hand-off's "Will send ..." must be shown too.
-            daemon_state.set_notifier(Arc::new(NativeNotifier::start(app.handle().clone())));
+            let clicked = Arc::downgrade(&daemon_state);
+            daemon_state.set_notifier(Arc::new(NativeNotifier::start(Arc::new(move |click| {
+                if let Some(state) = clicked.upgrade() {
+                    state.on_click(&click);
+                }
+            }))));
 
             // Spawn pure-Rust LAN discovery, mTLS control, UDP input, and clipboard loops.
             let runtime_state = Arc::clone(&daemon_state);
@@ -325,9 +333,11 @@ mod tests {
         let parse = |args: &[&str]| Args::parse(args.iter().map(OsString::from));
         assert_eq!(parse(&[]).request(), Some(Request::Show));
         assert_eq!(parse(&["--minimized"]).request(), None);
+        assert_eq!(parse(&["-Embedding"]), parse(&["--minimized"]));
         assert!(parse(&[]).is_plain());
         for args in [
             &["--minimized"][..],
+            &["-Embedding"],
             &["--quit"],
             &["--send", "C:\\x"],
             &["--update-failed=0.5.1"],

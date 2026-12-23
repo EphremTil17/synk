@@ -28,7 +28,7 @@ use super::{lock, DaemonState};
 use crate::clipboard::WindowsClipboard;
 use crate::files::receiver::DiskPartial;
 use crate::files::{image_extension, save_whole, DiskSink};
-use crate::notify::Received;
+use crate::notify::Note;
 
 pub(super) const MB: u64 = 1024 * 1024;
 
@@ -216,8 +216,8 @@ impl HostSink {
     }
 }
 
-/// A file was saved at `path`: show it, announce it, and put a marked picture on the clipboard
-/// too when clipboard images are received.
+/// A file was saved at `path`: show it (a file or folder is announced when its row is done), and put
+/// a marked picture on the clipboard too when clipboard images are received.
 fn report_saved(
     state: &DaemonState,
     services: &Services,
@@ -236,11 +236,10 @@ fn report_saved(
                 "image",
                 format!("Saved image {name} ({kb} KB): too large for the clipboard"),
             );
-            services.notifier.received(Received::Image);
+            services.notifier.tell(Note::Image);
         }
         Saved::File { to_clipboard } => {
             state.on_saved(id, path);
-            services.notifier.received(Received::File);
             if !to_clipboard {
                 return;
             }
@@ -543,7 +542,7 @@ fn apply_image(state: &DaemonState, services: &Services, raw: &[u8]) {
                     "image",
                     format!("Image copied to clipboard ({} KB)", written / 1024),
                 );
-                services.notifier.received(Received::Image);
+                services.notifier.tell(Note::Image);
                 return;
             }
             // Another program holds the clipboard open: that passes.
@@ -571,7 +570,7 @@ fn apply_image(state: &DaemonState, services: &Services, raw: &[u8]) {
                 "image",
                 format!("Saved image {saved} ({} KB): {why}", raw.len() / 1024),
             );
-            services.notifier.received(Received::Image);
+            services.notifier.tell(Note::Image);
         }
         Err(save_err) => {
             warn!(error = %save_err, "could not keep a received image");

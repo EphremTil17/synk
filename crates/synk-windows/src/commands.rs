@@ -1,6 +1,7 @@
 //! Thin Tauri IPC command layer exposing daemon actions to the minimal UI.
 
 use std::ffi::OsString;
+use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::Arc;
@@ -119,15 +120,18 @@ pub(crate) async fn open_downloads_folder(
 
 /// Open `path` the way Explorer would, or with `reveal` show it selected in its folder.
 pub(crate) fn open_path(path: &Path, reveal: bool) -> std::io::Result<()> {
-    let mut explorer = Command::new("explorer.exe");
-    if reveal {
-        let mut arg = OsString::from("/select,");
-        arg.push(path);
-        explorer.arg(arg);
-    } else {
-        explorer.arg(path);
-    }
-    explorer.spawn().map(drop)
+    Command::new("explorer.exe")
+        .raw_arg(explorer_argument(path, reveal))
+        .spawn()
+        .map(drop)
+}
+
+/// Always quoted: Explorer ends an unquoted path at a comma.
+fn explorer_argument(path: &Path, reveal: bool) -> OsString {
+    let mut argument = OsString::from(if reveal { "/select,\"" } else { "\"" });
+    argument.push(path);
+    argument.push("\"");
+    argument
 }
 
 /// The main window's handle, for a dialog that must sit on top of it (0 when it is closed).
@@ -172,18 +176,37 @@ pub(crate) async fn pick_and_send(
     .map_err(|err| err.to_string())?
 }
 
-/// `pause`, `resume`, `cancel`, `retry`, `remove`, `open` or `reveal` one transfer row.
+/// `pause`, `resume`, `cancel`, `retry`, `remove`, `open`, `reveal` or `copy` one transfer row.
+#[tauri::command]
+pub(crate) async fn transfer_action(
+    state: State<'_, Arc<DaemonState>>,
+    id: String,
+    action: String,
+) -> Result<(), String> {
+    let state = Arc::clone(state.inner());
+    tauri::async_runtime::spawn_blocking(move || state.transfer_action(&id, &action))
+        .await
+        .map_err(|err| err.to_string())?
+}
+
+/// The user is looking at Activity > Transfers.
 #[tauri::command]
 #[expect(
     clippy::needless_pass_by_value,
     reason = "Tauri injects `State` by value"
 )]
-pub(crate) fn transfer_action(
-    state: State<'_, Arc<DaemonState>>,
-    id: String,
-    action: String,
-) -> Result<(), String> {
-    state.transfer_action(&id, &action)
+pub(crate) fn mark_transfers_viewed(state: State<'_, Arc<DaemonState>>) {
+    state.mark_transfers_viewed();
+}
+
+/// Whether a notification asked for Activity > Transfers since the window last looked.
+#[tauri::command]
+#[expect(
+    clippy::needless_pass_by_value,
+    reason = "Tauri injects `State` by value"
+)]
+pub(crate) fn take_transfers_asked(state: State<'_, Arc<DaemonState>>) -> bool {
+    state.take_transfers_asked()
 }
 
 /// Take finished rows off the list; with `recycle`, what done rows received goes to the Recycle
@@ -357,7 +380,8 @@ fn open_uri(uri: &str) -> std::io::Result<()> {
 }
 
 /// Let the user choose where received files go until Synk restarts; the picker opens at
-/// Downloads. Returns the new folder, or `None` when dismissed.
+/// Downloads. Returns the new folder, or `None` when dismissed. The folders the uninstaller deletes
+/// with Synk's data are refused: received files are never deleted.
 #[tauri::command]
 pub(crate) async fn pick_save_dir(
     app: AppHandle,
@@ -368,14 +392,37 @@ pub(crate) async fn pick_save_dir(
     tauri::async_runtime::spawn_blocking(move || {
         let start = state.default_save_root.parent().map(Path::to_path_buf);
         let picked = shell::pick(owner, true, start.as_deref()).map_err(|err| err.to_string())?;
-        Ok(picked.into_iter().next().map(|dir| {
-            let shown = dir.to_string_lossy().into_owned();
-            state.set_save_root(dir);
-            shown
-        }))
+        let Some(dir) = picked.into_iter().next() else {
+            return Ok(None);
+        };
+        let webview = app
+            .path()
+            .app_local_data_dir()
+            .map_err(|err| err.to_string())?;
+        // The uninstaller can delete these: Synk's data, its window's, and where old versions kept theirs.
+        let legacy = app
+            .path()
+            .data_dir()
+            .map_err(|err| err.to_string())?
+            .join("Synk");
+        if [&state.data_dir, &webview, &legacy]
+            .into_iter()
+            .any(|own| is_within(&dir, own))
+        {
+            return Err("Synk keeps its own data there. Choose another folder.".into());
+        }
+        let shown = dir.to_string_lossy().into_owned();
+        state.set_save_root(dir);
+        Ok(Some(shown))
     })
     .await
     .map_err(|err| err.to_string())?
+}
+
+/// Whether `dir` is `folder` or lies inside it, without regard to case.
+fn is_within(dir: &Path, folder: &Path) -> bool {
+    let lower = |path: &Path| PathBuf::from(path.to_string_lossy().to_lowercase());
+    lower(dir).starts_with(lower(folder))
 }
 
 /// Receive into the default `Downloads\Synk` again; returns it.
@@ -432,9 +479,7 @@ pub(crate) async fn export_bug_report(
         let report_path = state.data_dir.join("logs").join("synk-bug-report.txt");
         let written = write_daemon_bug_report(&state, log_file.as_deref(), &report_path)?;
 
-        let _ = Command::new("explorer.exe")
-            .arg(format!("/select,{}", written.display()))
-            .spawn();
+        let _ = open_path(&written, true);
 
         Ok(written.display().to_string())
     })
@@ -445,6 +490,33 @@ pub(crate) async fn export_bug_report(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn explorer_gets_the_path_in_quotes() {
+        let path = Path::new(r"C:\in\a,b.jpg");
+        assert_eq!(explorer_argument(path, true), r#"/select,"C:\in\a,b.jpg""#);
+        assert_eq!(explorer_argument(path, false), r#""C:\in\a,b.jpg""#);
+    }
+
+    #[test]
+    fn a_folder_is_within_itself_and_its_parents_but_not_its_namesakes() {
+        let data = Path::new(r"C:\Users\me\AppData\Local\Synk");
+        for own in [
+            r"C:\Users\me\AppData\Local\Synk",
+            r"c:\users\ME\appdata\local\SYNK\",
+            r"C:\Users\me\AppData\Local\synk\logs\old",
+        ] {
+            assert!(is_within(Path::new(own), data), "{own}");
+        }
+        for other in [
+            r"C:\Users\me\AppData\Local\Synk files",
+            r"C:\Users\me\AppData\Local",
+            r"C:\Users\me\Downloads\Synk",
+            r"D:\Users\me\AppData\Local\Synk",
+        ] {
+            assert!(!is_within(Path::new(other), data), "{other}");
+        }
+    }
 
     #[test]
     fn only_the_listed_pages_open() {

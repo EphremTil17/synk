@@ -44,7 +44,7 @@ use crate::clipboard::monitor::spawn_clipboard_listener;
 use crate::clipboard::{LocalClipboardItem, WindowsClipboard};
 use crate::files::{sweep_partials, volume_of, FreeSpace, PARTIAL_MAX_AGE};
 use crate::helper::{HelperSystem, LinkState, LinkView};
-use crate::notify::Notifier;
+use crate::notify::{Note, Notifier};
 
 /// Connections that may be in the handshake at the same time; further ones are closed at once.
 const MAX_CONCURRENT_HANDSHAKES: usize = 4;
@@ -1152,7 +1152,9 @@ async fn should_refresh_network(state: &Arc<DaemonState>) -> bool {
 /// The one notice of a block episode: a warn line, a Windows notification and an activity entry.
 pub(super) fn report_block(state: &DaemonState, value: u8) {
     warn!(input_block = value, "Windows is blocking injected input");
-    state.notifier().say(blocked::notification(value));
+    state
+        .notifier()
+        .tell(Note::Say(blocked::notification(value).into()));
     state.push_activity("input", blocked::activity(value));
 }
 
@@ -1283,15 +1285,11 @@ mod tests {
     /// also ends it.
     #[test]
     fn pauses_in_typing_keep_one_blocked_episode_until_accepted_or_thirty_seconds_idle() {
-        use crate::notify::Notifier;
-
         #[derive(Default)]
-        struct CountingNotifier(Mutex<Vec<String>>);
+        struct CountingNotifier(Mutex<Vec<Note>>);
         impl Notifier for CountingNotifier {
-            fn received(&self, _: crate::notify::Received) {}
-
-            fn say(&self, message: &str) {
-                lock(&self.0).push(message.to_owned());
+            fn tell(&self, note: Note) {
+                lock(&self.0).push(note);
             }
         }
 

@@ -30,7 +30,7 @@ use super::*;
 use crate::clipboard::LocalClipboardItem;
 use crate::firewall::Elevated;
 use crate::helper::link::tests::Fake;
-use crate::notify::{Notifier, Received};
+use crate::notify::{Note, Notifier};
 
 struct TempDir(PathBuf);
 
@@ -650,10 +650,9 @@ async fn an_invalid_settings_patch_changes_nothing() {
 struct Notifications(AtomicU64);
 
 impl Notifier for Notifications {
-    fn received(&self, _: Received) {}
-
-    fn say(&self, text: &str) {
-        assert_eq!(text, "Text garbled in Notepad? Open Synk to fix it.");
+    fn tell(&self, note: Note) {
+        let text = "Text garbled in Notepad? Open Synk to fix it.";
+        assert_eq!(note, Note::Say(text.into()));
         self.0.fetch_add(1, Ordering::SeqCst);
     }
 }
@@ -1976,14 +1975,20 @@ async fn a_text_stops_when_input_goes_off_or_the_session_is_replaced_or_ends() {
 
 /// A notifier that remembers what it was told.
 #[derive(Default)]
-struct Told(StdMutex<Vec<Received>>);
+struct Told(StdMutex<Vec<Note>>);
 
 impl Notifier for Told {
-    fn received(&self, what: Received) {
-        lock(&self.0).push(what);
+    fn tell(&self, note: Note) {
+        lock(&self.0).push(note);
     }
+}
 
-    fn say(&self, _text: &str) {}
+/// The note that announces the received row `name`.
+fn arrived(h: &Harness, name: &str) -> Note {
+    Note::Received {
+        id: files::row(h, name).id,
+        name: name.into(),
+    }
 }
 
 /// Every file under `root` (outside the partial area), as `/`-separated paths, sorted.
@@ -2063,7 +2068,7 @@ async fn an_image_the_clipboard_cannot_take_is_saved_as_a_file_and_the_phone_hea
     })
     .await;
     wait_for("both notifications", || lock(&told.0).len() == 2).await;
-    assert_eq!(*lock(&told.0), [Received::Image, Received::Image]);
+    assert_eq!(*lock(&told.0), [Note::Image, Note::Image]);
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -2093,15 +2098,14 @@ async fn an_image_over_the_clipboard_limit_but_within_the_file_limit_is_received
     );
     assert!(lock(&clipboard.images).is_empty());
     wait_for("the notification", || !lock(&told.0).is_empty()).await;
-    assert_eq!(*lock(&told.0), [Received::Image]);
+    assert_eq!(*lock(&told.0), [Note::Image]);
 }
 
 #[tokio::test(flavor = "multi_thread")]
 async fn a_received_file_is_announced_with_a_notification() {
     let told = Arc::new(Told::default());
-    let mut services = isolated(&RecordingSink::default());
-    services.notifier = told.clone();
-    let h = harness_with("file-notice", true, services).await;
+    let h = harness("file-notice", true).await;
+    h.state.set_notifier(told.clone());
     let (mut phone, _) = h.connect().await.unwrap();
     wait_for("the session", || h.state.sessions.is_active()).await;
 
@@ -2110,7 +2114,7 @@ async fn a_received_file_is_announced_with_a_notification() {
         (true, String::new())
     );
     wait_for("the notification", || !lock(&told.0).is_empty()).await;
-    assert_eq!(*lock(&told.0), [Received::File]);
+    assert_eq!(*lock(&told.0), [arrived(&h, "a.txt")]);
 }
 
 #[tokio::test(flavor = "multi_thread")]

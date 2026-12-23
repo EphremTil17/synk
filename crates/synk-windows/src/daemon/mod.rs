@@ -8,6 +8,7 @@ mod net;
 pub(crate) mod network;
 mod notepad_notice;
 pub(crate) mod pairing;
+mod received;
 pub(crate) mod server;
 pub(crate) mod sessions;
 mod transfers;
@@ -218,6 +219,8 @@ pub(crate) struct DaemonSnapshot {
     pub config: ConfigView,
     /// Newest first, at most `hub::MAX_ROWS`.
     pub transfers: Vec<TransferRow>,
+    /// When the user last looked at the transfers (unix seconds): a row received since is new.
+    pub transfers_viewed_at: u64,
     pub app: AppIdentity,
     /// What stands between a phone and this PC on the network (`network.rs`).
     pub network: NetworkView,
@@ -404,6 +407,8 @@ pub(crate) struct DaemonState {
     server_config: Mutex<Option<CachedServerConfig>>,
     recent_activity: Mutex<VecDeque<ActivityItem>>,
     ui_handle: RwLock<Option<AppHandle>>,
+    /// The window is to open on Activity > Transfers; it takes this when it starts and when told.
+    transfers_asked: AtomicBool,
     next_transfer_id: AtomicU64,
     listen_error: Mutex<Option<String>>,
     /// When each kind of rate-limited report was last shown.
@@ -577,6 +582,7 @@ impl DaemonState {
             server_config: Mutex::new(None),
             recent_activity: Mutex::new(VecDeque::with_capacity(MAX_RECENT_EVENTS)),
             ui_handle: RwLock::new(None),
+            transfers_asked: AtomicBool::new(false),
             next_transfer_id: AtomicU64::new(first_transfer_id()),
             listen_error: Mutex::new(None),
             notices: Mutex::new([None; NOTICE_KINDS]),
@@ -700,6 +706,24 @@ impl DaemonState {
         let _ = app.run_on_main_thread(move || crate::tray::show_main_window(&handle));
     }
 
+    /// Create or focus the main window on Activity > Transfers.
+    pub(crate) fn show_transfers(&self) {
+        self.transfers_asked.store(true, Ordering::Release);
+        let Some(app) = read_lock(&self.ui_handle).clone() else {
+            return;
+        };
+        let handle = app.clone();
+        let _ = app.run_on_main_thread(move || {
+            crate::tray::show_main_window(&handle);
+            let _ = handle.emit("synk://show-transfers", ());
+        });
+    }
+
+    /// Whether the window is to go to Activity > Transfers; true once per `show_transfers`.
+    pub(crate) fn take_transfers_asked(&self) -> bool {
+        self.transfers_asked.swap(false, Ordering::AcqRel)
+    }
+
     pub(crate) fn config_snapshot(&self) -> SynkConfig {
         read_lock(&self.config).clone()
     }
@@ -775,6 +799,7 @@ impl DaemonState {
             recent_activity: recent,
             config,
             transfers: self.transfer_rows(),
+            transfers_viewed_at: self.transfers_viewed_at(),
             app: crash::app_identity(),
             input_block: self.input_block.load(Ordering::Relaxed),
             network,

@@ -17,6 +17,7 @@ export const icons = {
   update: icon(`<circle cx="12" cy="12" r="9"/><path d="M12 7.5v8m0 0-3.5-3.5M12 15.5l3.5-3.5"/>`),
   info: icon(`<circle cx="12" cy="12" r="9"/><path d="M12 11v5.5M12 7.5h.01"/>`),
   more: icon(`<circle cx="5.5" cy="12" r="1"/><circle cx="12" cy="12" r="1"/><circle cx="18.5" cy="12" r="1"/>`),
+  list: icon(`<path d="M3 5h18"/><path d="M3 12h18"/><path d="M3 19h18"/>`),
   chevDown: icon(`<path d="m6 9 6 6 6-6"/>`),
   chevUp: icon(`<path d="m6 15 6-6 6 6"/>`),
   link: icon(
@@ -76,6 +77,7 @@ export const icons = {
     `<path d="M10 11v6"/><path d="M14 11v6"/><path d="M19 6v14a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V6"/><path d="M3 6h18"/><path d="M8 6V4a2 2 0 0 1 2-2h4a2 2 0 0 1 2 2v2"/>`
   ),
   check: icon(`<path d="M20 6 9 17l-5-5"/>`),
+  copy: icon(`<rect width="14" height="14" x="8" y="8" rx="2" ry="2"/><path d="M4 16c-1.1 0-2-.9-2-2V4c0-1.1.9-2 2-2h10c1.1 0 2 .9 2 2"/>`),
   open: icon(`<path d="M15 3h6v6"/><path d="M10 14 21 3"/><path d="M18 13v6a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h6"/>`),
   folderOpen: icon(
     `<path d="m6 14 1.5-2.9A2 2 0 0 1 9.24 10H20a2 2 0 0 1 1.94 2.5l-1.54 6a2 2 0 0 1-1.95 1.5H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h3.9a2 2 0 0 1 1.69.9l.81 1.2a2 2 0 0 0 1.67.9H18a2 2 0 0 1 2 2v2"/>`

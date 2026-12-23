@@ -1,4 +1,4 @@
-//! Windows native clipboard branch: text, sensitive-copy privacy, PNG + `CF_DIB` images, zero-poll listener.
+//! Windows native clipboard branch: text, sensitive-copy privacy, PNG + `CF_DIB` images, copied files, zero-poll listener.
 
 mod dib;
 pub(crate) mod monitor;
@@ -6,12 +6,14 @@ pub(crate) mod monitor;
 mod tests;
 pub(crate) mod win32_clip;
 
+use std::path::PathBuf;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
 use synk_core::error::{SynkError, SynkResult};
 use synk_core::sanitize::{
     sanitize_clipboard_image, sanitize_clipboard_image_rgba, sanitize_clipboard_text,
+    SanitizedImage,
 };
 use tracing::{debug, info, warn};
 
@@ -199,6 +201,18 @@ impl WindowsClipboard {
             "wrote sanitized remote image to Windows clipboard"
         );
         Ok(clean.png_bytes.len())
+    }
+
+    /// Put files and folders on the clipboard, and `picture` beside them for programs that paste
+    /// pictures. Blocking.
+    pub(crate) fn write_files(
+        &self,
+        paths: &[PathBuf],
+        picture: Option<&SanitizedImage>,
+    ) -> SynkResult<()> {
+        let mut seen = lock(&self.seen);
+        let write = win32_clip::set_files(paths, picture)?;
+        seen.record_own(write, false)
     }
 
     /// Read the current Windows clipboard.

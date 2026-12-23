@@ -4,7 +4,9 @@
 
 use std::time::Duration;
 
-use super::win32_clip::{self, formats, put_with, ClipboardGuard};
+use synk_core::sanitize::sanitize_clipboard_image_rgba;
+
+use super::win32_clip::{self, formats, put_with, ClipboardGuard, CF_HDROP};
 use super::{dib, LocalClipboardItem, WindowsClipboard};
 
 const MAX_IMAGE: usize = 1024 * 1024;
@@ -242,13 +244,61 @@ async fn listener_signals_a_clipboard_change() {
 #[ignore = "touches the real clipboard"]
 fn own_image_write_is_not_echoed() {
     let _restore = RestoreText::capture();
-    let mut png = Vec::new();
-    image::RgbaImage::from_pixel(3, 2, image::Rgba([10, 20, 30, 255]))
-        .write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png)
-        .expect("encode png");
+    let png = small_png();
 
     let cb = WindowsClipboard::new();
     let png_len = cb.write_remote_image(&png, MAX_IMAGE).expect("write image");
     assert!(png_len > 0);
     assert!(read(&cb).is_none(), "own image write must be skipped");
+}
+
+fn small_png() -> Vec<u8> {
+    let mut png = Vec::new();
+    image::RgbaImage::from_pixel(3, 2, image::Rgba([10, 20, 30, 255]))
+        .write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png)
+        .expect("encode png");
+    png
+}
+
+/// The files on the clipboard, as Windows reads them for a paste.
+fn files_back() -> Vec<String> {
+    use windows_sys::Win32::System::DataExchange::GetClipboardData;
+    use windows_sys::Win32::UI::Shell::DragQueryFileW;
+    let _guard = ClipboardGuard::open().expect("open clipboard");
+    // SAFETY: the clipboard is open under `_guard`, so its handle stays valid; each name is read into
+    // a buffer of the length passed.
+    unsafe {
+        let drop = GetClipboardData(CF_HDROP);
+        let count = DragQueryFileW(drop, u32::MAX, std::ptr::null_mut(), 0);
+        (0..count)
+            .map(|index| {
+                let mut name = [0u16; 512];
+                let length = DragQueryFileW(drop, index, name.as_mut_ptr(), 512) as usize;
+                String::from_utf16_lossy(&name[..length])
+            })
+            .collect()
+    }
+}
+
+#[test]
+#[ignore = "touches the real clipboard"]
+fn copied_files_and_pictures_paste_as_files_and_are_not_echoed() {
+    let _restore = RestoreText::capture();
+    let cb = WindowsClipboard::new();
+    let paths = [r"C:\Synk\été 日本.jpg", r"C:\Synk\Trip"];
+    cb.write_files(&paths.map(Into::into), None).expect("write");
+    assert_eq!(files_back(), paths);
+    assert!(read(&cb).is_none(), "own files are skipped");
+
+    let picture = sanitize_clipboard_image_rgba(&small_png(), MAX_IMAGE).expect("a picture");
+    cb.write_files(&[paths[0].into()], Some(&picture))
+        .expect("write");
+    assert_eq!(files_back(), paths[..1]);
+    assert!(read(&cb).is_none(), "own picture is skipped");
+    match read(&WindowsClipboard::new()) {
+        Some(LocalClipboardItem::ImagePng(png)) => {
+            assert_eq!(image::load_from_memory(&png).expect("png").width(), 3);
+        }
+        other => panic!("another program finds the picture, got {other:?}"),
+    }
 }

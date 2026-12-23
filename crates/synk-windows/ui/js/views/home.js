@@ -1,7 +1,7 @@
 import { icons, sized } from "../icons.js";
 import { SEP, formatCountdown, html, keepFocus, reconcile, setParts, setText } from "../dom.js";
 import { delayParts, inputBlockText, networkNotices, notepadNoticeText, offersAdminHelper, peerStatusText, updateBanner } from "../status.js";
-import { formatRate } from "./transfer_row.js";
+import { createTransferRow, formatRate, isNew, latestTransfer, updateTransferRow } from "./transfer_row.js";
 
 const FLASH_MS = 2400;
 
@@ -28,8 +28,9 @@ function isActive(peer, snapshot) {
   return peer.active ?? peer.device_id === snapshot.connected_peer?.device_id;
 }
 
-// What the Activity button says about transfers that are not finished, as setParts parts.
-function transferSummary(transfers) {
+// What the Activity button says, as setParts parts: the transfers that are not finished, else (`fresh`) how many
+// arrived since the user last looked.
+export function transferSummary({ transfers, transfers_viewed_at: viewedAt }) {
   let active = 0;
   let rate = 0;
   let queued = 0;
@@ -41,10 +42,11 @@ function transferSummary(transfers) {
     } else if (t.state === "queued") queued += 1;
     else if (t.state === "paused") paused += 1;
   }
-  if (active) return [[String(active)], " active", SEP, [formatRate(rate)]];
-  if (queued) return [[String(queued)], " waiting"];
-  if (paused) return [[String(paused)], " paused"];
-  return [];
+  if (active) return { parts: [[String(active)], " active", SEP, [formatRate(rate)]] };
+  if (queued) return { parts: [[String(queued)], " waiting"] };
+  if (paused) return { parts: [[String(paused)], " paused"] };
+  const fresh = transfers.filter((t) => isNew(t, viewedAt)).length;
+  return fresh ? { parts: [[String(fresh)], " new"], fresh: true } : { parts: [] };
 }
 
 function inputParts(snapshot) {
@@ -347,12 +349,18 @@ export function createHomeView(handlers, countdowns) {
             <button class="btn-primary" type="button" id="btn-pair-first">Pair new phone</button>
           </div>
         </section>
+
+        <section class="section" id="latest" hidden>
+          <div class="section-label">Latest transfer</div>
+          <div class="t-list" id="latest-row"></div>
+        </section>
       </div>
 
       <footer class="view-bar">
         <button class="bar-btn" type="button" id="btn-activity" data-opens="activity">
           ${icons.history}
           <span>Activity</span>
+          <span class="new-dot" id="activity-dot" aria-hidden="true" hidden></span>
           <span class="bar-summary" id="activity-summary"></span>
         </button>
         <button class="icon-btn" type="button" id="btn-settings" data-opens="settings" aria-label="Settings" title="Settings">
@@ -405,6 +413,23 @@ export function createHomeView(handlers, countdowns) {
     notesButton.setAttribute("aria-expanded", String(notesOpen));
     $("#update-notes").hidden = !notesOpen;
   });
+
+  function renderLatest(snapshot) {
+    const row = latestTransfer(snapshot.transfers || []);
+    const box = $("#latest-row");
+    const hadFocus = box.contains(document.activeElement);
+    $("#latest").hidden = !row;
+    reconcile(box, row ? [row] : [], (t) => t.id, () => createTransferRow(handlers.transferAction), (el, t) =>
+      updateTransferRow(el, t, isNew(t, snapshot.transfers_viewed_at))
+    );
+    if (hadFocus) keepFocus(() => $("#btn-activity"));
+  }
+
+  function renderSummary(snapshot) {
+    const { parts, fresh } = transferSummary(snapshot);
+    setParts(summary, parts);
+    $("#activity-dot").hidden = !fresh;
+  }
 
   function renderPairingRow() {
     const row = peerList.querySelector(".is-pairing");
@@ -579,11 +604,13 @@ export function createHomeView(handlers, countdowns) {
       $("#peer-empty").hidden = rows.length > 0;
       $("#btn-pair").hidden = pairing || peers.length === 0;
 
-      setParts(summary, transferSummary(snapshot.transfers));
+      renderSummary(snapshot);
+      renderLatest(snapshot);
     },
 
     transfer(_row, snapshot) {
-      setParts(summary, transferSummary(snapshot.transfers));
+      renderSummary(snapshot);
+      renderLatest(snapshot);
     },
 
     dragState(paths) {
