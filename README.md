@@ -2,6 +2,17 @@
 
 Lean, encrypted, LAN-only companion between **Windows** and **Android** built on a shared Rust core.
 
+## Download
+
+| | Download | Needs |
+| :-- | :-- | :-- |
+| **Windows** | [**Synk-setup.exe**](https://github.com/EphremTil17/synk/releases/latest/download/Synk-setup.exe) | Windows 10 or 11, 64-bit (x64) |
+| **Android** | [**Synk-android.apk**](https://github.com/EphremTil17/synk/releases/latest/download/Synk-android.apk) | Android 11 or later, 64-bit (arm64) |
+
+Install both, then pair the phone with the PC once. These links always fetch the newest version.
+
+The [release notes](docs/release-notes/) say when both have to be updated together, and the other files of a release are for Synk's own updater and for [checking a download](SECURITY.md). Uninstalling Synk on the PC removes everything it put there, offers to remove its settings, firewall rule and admin helper too, and never deletes the files you received.
+
 ## What It Does
 
 - **Ultra-low-latency Remote Trackpad & Live Keyboard** — Unpacks Android's full touch digitizer history into 38-byte ChaCha20-Poly1305 UDP packets (`IP_TOS` low-delay QoS + `WIFI_MODE_FULL_LOW_LATENCY`), with reliable mTLS 1.3 delivery for clicks, live-streaming keystrokes, and Gboard voice dictation.
@@ -30,10 +41,6 @@ If text from the phone comes out garbled in a program, such as Windows 11's Note
 Synk uses your local network only for everything between your PC and phone, and sends zero telemetry, crash uploads, or analytics. While Synk runs on the PC, it announces the PC's name and a random Synk device id on the local network (UDP port `41720`) so your phone can find it, and never sends them beyond the local network.
 
 On Windows desktop builds, opening the main window checks GitHub Releases for a newer version with one HTTPS request (`api.github.com`, with downloads pinned to GitHub's release hosts and sent only a generic `Synk/<version>` `User-Agent` — no machine, user, or device identifiers). After a successful check it checks again **at most once every 24 hours** (sooner only when an update failed and its details were lost); after a failed check (no network, a captive portal, or a release it cannot read) the next window open retries, at most once every 15 minutes while Synk keeps running (a restart allows the next open to retry at once). It never runs on a background timer or while Synk is closed to the tray, can be turned off in **Settings** (`Check for updates when Synk opens`), and verifies every installer's Ed25519 signature before launching it. Store builds contain no updater.
-
-## Download
-
-Each release on the GitHub Releases page carries the per-user Windows installer (`Synk-<version>-setup.exe`) and its Ed25519 signature (`Synk-<version>-setup.exe.sig`), the Android app (`Synk-<version>-android-arm64.apk`), and the full changelog; the two apps are also attached as `Synk-setup.exe` (`Synk-setup.exe.sig`) and `Synk-android.apk`, so `releases/latest/download/<name>` always fetches the newest. Install the same version on both sides: the release notes say when an update must be installed on the PC and the phone together. Every release's notes and changelog are also in [`docs/release-notes/`](docs/release-notes/) and [`docs/changelog/`](docs/changelog/). Uninstalling Synk on the PC removes everything it put there, offers to remove its settings, firewall rule and admin helper too, and never deletes the files you received. How to check a download, and how to report a vulnerability, is in [SECURITY.md](SECURITY.md).
 
 ## Tree-Branch Workspace
 

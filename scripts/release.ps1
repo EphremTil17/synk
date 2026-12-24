@@ -160,10 +160,15 @@ function New-ReleaseNotes([string]$Ver, [object[]]$Commits, [bool]$Downloads, [b
         foreach ($c in $lists[$title]) { [void]$out.AppendLine("- $($c.Text)") }
     }
     if ($Downloads) {
-        [void]$out.AppendLine().AppendLine("## Install").AppendLine()
-        [void]$out.AppendLine("- Windows: run ``Synk-$Ver-setup.exe`` to install or update Synk.")
-        [void]$out.AppendLine("- Android: open ``Synk-$Ver-android-arm64.apk`` on the phone to install it.")
-        [void]$out.AppendLine().AppendLine("Every change is listed in ``Synk-$Ver-changelog.md``.")
+        $files = "https://github.com/EphremTil17/synk/releases/download/v$Ver"
+        # Last: Synk shows the start of this text, as it is, in its update message.
+        [void]$out.AppendLine().AppendLine("## Download").AppendLine()
+        [void]$out.AppendLine("| | Download | Needs |")
+        [void]$out.AppendLine("| :-- | :-- | :-- |")
+        [void]$out.AppendLine("| **Windows** | [**Synk-$Ver-setup.exe**]($files/Synk-$Ver-setup.exe) | Windows 10 or 11, 64-bit (x64) |")
+        [void]$out.AppendLine("| **Android** | [**Synk-$Ver-android-arm64.apk**]($files/Synk-$Ver-android-arm64.apk) | Android 11 or later, 64-bit (arm64) |")
+        [void]$out.AppendLine().AppendLine("Already have Synk? On the PC, click Update when Synk offers it. On the phone, open the new file: it updates the app and keeps your paired PCs.")
+        [void]$out.AppendLine().AppendLine("``Synk-setup.exe`` and ``Synk-android.apk`` below are the same two files under names that never change. The rest is for Synk's own updater and for checking a download. Every change is listed in ``Synk-$Ver-changelog.md``.")
     }
     $out.ToString()
 }
