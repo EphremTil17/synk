@@ -77,6 +77,8 @@ Building, testing, the pre-commit hook, the commit-message format and what CI ch
 
 ## License
 
+Copyright (C) 2026 EphremTil17
+
 Synk is free software under the GNU General Public License, version 3 only (`GPL-3.0-only`); see [LICENSE](LICENSE).
 
 Bundled third-party assets keep their own licenses, shipped next to them:
