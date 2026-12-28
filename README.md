@@ -2,6 +2,8 @@
 
 Lean, encrypted, LAN-only companion between **Windows** and **Android** built on a shared Rust core.
 
+<img width="3840" height="2160" alt="Synk: a folder on its way from the PC to the phone, every piece checked and encrypted. Up to 200 MB/s on 6 GHz Wi-Fi, 7x faster for small files than one at a time, under 3 ms from finger to PC." src="https://github.com/user-attachments/assets/53a93636-d429-4e34-978f-35d9b3fd0988" />
+
 https://github.com/user-attachments/assets/5d7b67eb-80cb-4055-8acf-b8aac25727d2
 
 ## Download
