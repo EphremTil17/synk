@@ -2,8 +2,6 @@
 
 Lean, encrypted, LAN-only companion between **Windows** and **Android** built on a shared Rust core.
 
-## Demo Video
-
 https://github.com/user-attachments/assets/5d7b67eb-80cb-4055-8acf-b8aac25727d2
 
 ## Download
